@@ -1,0 +1,328 @@
+/*
+ * AMP Tauri 预加载兼容层
+ *
+ * 由 Rust 在页面脚本之前注入（WebviewWindowBuilder::initialization_script）。
+ * 目标：让上游 AlgerMusicPlayer 的渲染层代码在不改动调用点的前提下跑在 Tauri 里。
+ *
+ * 约定：
+ *  - window.__AMP_BOOTSTRAP__ 由 Rust 注入，含 set/shortcuts/ports/version 等。
+ *  - 所有 Electron IPC 通道名保持不变，统一转成 Tauri 命令/事件：
+ *      ipcRenderer.send(channel, ...args)  -> invoke('ipc_send', { channel, args })
+ *      ipcRenderer.invoke(channel, ...args) -> invoke('ipc_invoke', { channel, args })
+ *      ipcRenderer.on(channel, cb)         -> listen(`ipc:${channel}`, cb)
+ *  - sendSync 没有对应物，从启动配置的内存镜像同步返回。
+ */
+(function () {
+  'use strict';
+
+  if (window.__AMP_SHIM__) return;
+
+  const boot = window.__AMP_BOOTSTRAP__ || {};
+  const T = window.__TAURI_INTERNALS__;
+  const hasTauri = !!(T && typeof T.invoke === 'function');
+  const currentWindowLabel =
+    (T && T.metadata && T.metadata.currentWindow && T.metadata.currentWindow.label) || 'main';
+
+  /* ------------------------------------------------------------------ */
+  /* 基础调用                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function invoke(cmd, args) {
+    if (!hasTauri) return Promise.resolve(null);
+    return T.invoke(cmd, args === undefined ? {} : args).catch((err) => {
+      console.warn('[amp-shim] invoke failed:', cmd, err);
+      return null;
+    });
+  }
+
+  function send(channel, ...args) {
+    void invoke('ipc_send', { channel: channel, args: args });
+  }
+
+  function invokeChannel(channel, ...args) {
+    return invoke('ipc_invoke', { channel: channel, args: args });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 事件：Electron ipcRenderer.on -> Tauri 事件 `ipc:<channel>`         */
+  /* ------------------------------------------------------------------ */
+
+  const channelListeners = new Map(); // channel -> Set<callback>
+  const channelUnlisten = new Map(); // channel -> unlisten fn
+
+  function ensureEventChannel(channel) {
+    if (!hasTauri || channelUnlisten.has(channel)) return;
+    let handlerId = null;
+    try {
+      handlerId = T.transformCallback(function (evt) {
+        const payload = evt && Object.prototype.hasOwnProperty.call(evt, 'payload') ? evt.payload : evt;
+        const set = channelListeners.get(channel);
+        if (!set) return;
+        set.forEach((cb) => {
+          try {
+            cb(payload);
+          } catch (err) {
+            console.error('[amp-shim] listener error:', channel, err);
+          }
+        });
+      }, false);
+    } catch (err) {
+      console.warn('[amp-shim] transformCallback 不可用:', err);
+      return;
+    }
+
+    invoke('plugin:event|listen', {
+      event: 'ipc:' + channel,
+      target: { kind: 'Any' },
+      handler: handlerId
+    })
+      .then((eventId) => {
+        channelUnlisten.set(channel, function () {
+          invoke('plugin:event|unlisten', { event: 'ipc:' + channel, eventId: eventId });
+        });
+      })
+      .catch((err) => console.warn('[amp-shim] listen failed:', channel, err));
+  }
+
+  function onChannel(channel, callback) {
+    if (!channelListeners.has(channel)) channelListeners.set(channel, new Set());
+    channelListeners.get(channel).add(callback);
+    ensureEventChannel(channel);
+    return () => removeChannelListener(channel, callback);
+  }
+
+  function removeChannelListener(channel, callback) {
+    const set = channelListeners.get(channel);
+    if (!set) return;
+    set.delete(callback);
+    if (set.size === 0) {
+      channelListeners.delete(channel);
+      const unlisten = channelUnlisten.get(channel);
+      if (unlisten) {
+        channelUnlisten.delete(channel);
+        unlisten();
+      }
+    }
+  }
+
+  function removeAllChannelListeners(channel) {
+    if (channel) {
+      channelListeners.delete(channel);
+      const unlisten = channelUnlisten.get(channel);
+      if (unlisten) {
+        channelUnlisten.delete(channel);
+        unlisten();
+      }
+      return;
+    }
+    channelListeners.clear();
+    channelUnlisten.forEach((fn) => fn());
+    channelUnlisten.clear();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 同步读取配置（Electron 的 sendSync 替代）                            */
+  /* ------------------------------------------------------------------ */
+
+  function readPath(obj, path) {
+    if (!path) return obj;
+    return String(path)
+      .split('.')
+      .reduce((cur, key) => (cur == null ? cur : cur[key]), obj);
+  }
+
+  function sendSync(channel, ...args) {
+    switch (channel) {
+      case 'get-store-value': {
+        const value = readPath(boot, args[0]);
+        return value === undefined ? '' : value;
+      }
+      case 'get-platform':
+        return 'win32';
+      case 'get-arch':
+        return 'x64';
+      default:
+        console.debug('[amp-shim] sendSync 未处理:', channel, args);
+        return '';
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 窗口能力                                                            */
+  /* ------------------------------------------------------------------ */
+
+  const win = {
+    minimize: () => send('minimize-window'),
+    maximize: () => send('maximize-window'),
+    unmaximize: () => invokeChannel('unmaximize-window'),
+    isMaximized: () => invokeChannel('is-window-maximized').then((v) => !!v),
+    toggleFullScreen: () => invokeChannel('toggle-fullscreen'),
+    isFullScreen: () => invokeChannel('is-fullscreen').then((v) => !!v),
+    close: () => send('close-window'),
+    quitApp: () => send('quit-app'),
+    restart: () => invokeChannel('restart'),
+    dragStart: () => invoke('plugin:window|start_dragging', { label: currentWindowLabel }),
+    miniTray: () => send('mini-tray'),
+    miniWindow: () => send('mini-window'),
+    restore: () => send('restore-window'),
+    resizeWindow: (width, height) => invokeChannel('resize-window', width, height),
+    resizeMiniWindow: (showPlaylist) => invokeChannel('resize-mini-window', showPlaylist)
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* window.api（上游 preload 暴露的具名接口）                            */
+  /* ------------------------------------------------------------------ */
+
+  const apiImpl = {
+    ...win,
+    onWindowMaximizedState: (cb) => onChannel('window-maximized-state', cb),
+    onWindowFullScreenState: (cb) => onChannel('window-fullscreen-state', cb),
+    openLyric: () => send('open-lyric'),
+    sendLyric: (data) => send('send-lyric', data),
+    sendSong: (data) => send('update-current-song', data),
+    onLyricWindowClosed: (cb) => onChannel('lyric-window-closed', cb),
+    onLyricWindowReady: (cb) => onChannel('lyric-window-ready', cb),
+    onLanguageChanged: (cb) => onChannel('language-changed', cb),
+    getSearchSuggestions: (keyword) => invokeChannel('get-search-suggestions', keyword),
+    getAppUpdateState: () => invokeChannel('app-update:get-state'),
+    checkAppUpdate: (manual) => invokeChannel('app-update:check', manual === true),
+    downloadAppUpdate: () => invokeChannel('app-update:download'),
+    installAppUpdate: () => invokeChannel('app-update:quit-and-install'),
+    openAppUpdatePage: () => invokeChannel('app-update:open-release-page'),
+    onAppUpdateState: (cb) => onChannel('app-update:state', cb),
+    removeAppUpdateListeners: () => removeAllChannelListeners('app-update:state'),
+    unblockMusic: (id, data, sources) => invokeChannel('unblock-music', id, data, sources),
+    importCustomApiPlugin: () => invokeChannel('import-custom-api-plugin'),
+    importLxMusicScript: () => invokeChannel('import-lx-music-script'),
+    importMusicSourcePlugin: () => invokeChannel('import-music-source-plugin'),
+    fetchMusicSourcePlugin: (url) => invokeChannel('fetch-music-source-plugin', url),
+    lxMusicHttpRequest: (req) => invokeChannel('lx-music-http-request', req),
+    lxMusicHttpCancel: (requestId) => invokeChannel('lx-music-http-cancel', requestId),
+    scanLocalMusic: (folder) => invokeChannel('scan-local-music', folder),
+    scanLocalMusicWithStats: (folder) => invokeChannel('scan-local-music-with-stats', folder),
+    parseLocalMusicMetadata: (paths) => invokeChannel('parse-local-music-metadata', paths)
+  };
+
+  // 尚未逐条实现的接口统一走通用通道，返回 null，便于后续按里程碑补齐。
+  const api = new Proxy(apiImpl, {
+    get(target, prop) {
+      if (typeof prop !== 'string') return target[prop];
+      if (prop in target) return target[prop];
+      if (prop.startsWith('on') && prop.length > 2) return () => () => {};
+      if (prop.startsWith('remove')) return () => {};
+      return (...args) => invoke('ipc_invoke', { channel: 'api:' + prop, args: args });
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* 暴露全局（与上游 contextBridge 的形状对齐）                          */
+  /* ------------------------------------------------------------------ */
+
+  const ipcRenderer = {
+    send: (channel, ...args) => send(channel, ...args),
+    sendSync: (channel, ...args) => sendSync(channel, ...args),
+    invoke: (channel, ...args) => invokeChannel(channel, ...args),
+    on: (channel, listener) => onChannel(channel, listener),
+    once: (channel, listener) => {
+      const off = onChannel(channel, (...a) => {
+        off();
+        listener(...a);
+      });
+    },
+    off: (channel, listener) => removeChannelListener(channel, listener),
+    removeListener: (channel, listener) => removeChannelListener(channel, listener),
+    removeAllListeners: (channel) => removeAllChannelListeners(channel)
+  };
+
+  const electron = {
+    ipcRenderer: ipcRenderer,
+    process: { platform: 'win32', versions: {} },
+    webFrame: { setZoomFactor: () => {}, setZoomLevel: () => {} }
+  };
+
+  Object.defineProperty(window, 'electron', { value: electron, writable: false, configurable: true });
+  Object.defineProperty(window, 'ipcRenderer', { value: ipcRenderer, writable: false, configurable: true });
+  Object.defineProperty(window, 'api', { value: api, writable: false, configurable: true });
+
+  window.__AMP_SHIM__ = {
+    version: boot.version || '0.0.0',
+    isDev: !!boot.isDev,
+    ports: boot.ports || {},
+    configPath: boot.appDataDir || ''
+  };
+
+  console.info('[amp-shim] ready', window.__AMP_SHIM__);
+  // 给 Rust 侧一个端到端信号：页面脚本已执行且 invoke 通道可用。
+  void invoke('shim_ready', {
+    payload: {
+      version: window.__AMP_SHIM__.version,
+      isDev: window.__AMP_SHIM__.isDev,
+      hasTauri: hasTauri,
+      href: location.href
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* 自检：错误上报 + 首屏探针（无 DevTools 环境下的证据来源）             */
+  /* ------------------------------------------------------------------ */
+
+  let reported = 0;
+  const MAX_REPORTS = 20;
+
+  function reportError(kind, message, extra) {
+    if (reported >= MAX_REPORTS) return;
+    reported += 1;
+    void invoke('ui_error', {
+      err: { kind: kind, message: String(message).slice(0, 1000), extra: extra || null }
+    });
+  }
+
+  window.addEventListener('error', (e) => {
+    reportError('window.error', (e && e.message) || 'unknown', e && e.filename);
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const reason = e && e.reason;
+    reportError('unhandledrejection', (reason && (reason.stack || reason.message)) || String(reason));
+  });
+
+  const originalConsoleError = console.error.bind(console);
+  console.error = function (...args) {
+    try {
+      reportError(
+        'console.error',
+        args
+          .map((a) => (a && a.stack ? a.stack : typeof a === 'object' ? JSON.stringify(a) : String(a)))
+          .join(' ')
+      );
+    } catch (_) {
+      /* 忽略 */
+    }
+    originalConsoleError(...args);
+  };
+
+  function probe() {
+    try {
+      const root = document.getElementById('app');
+      const text = (document.body && document.body.innerText) || '';
+      void invoke('ui_probe', {
+        probe: {
+          title: document.title,
+          route: location.hash || location.pathname,
+          appChildren: root ? root.childElementCount : -1,
+          nodes: document.querySelectorAll('*').length,
+          buttons: document.querySelectorAll('button, .n-button').length,
+          textLength: text.replace(/\s+/g, ' ').trim().length,
+          textSample: text.replace(/\s+/g, ' ').trim().slice(0, 160)
+        }
+      });
+    } catch (err) {
+      reportError('probe', err && err.message);
+    }
+  }
+
+  if (document.readyState === 'complete') {
+    setTimeout(probe, 3000);
+  } else {
+    window.addEventListener('load', () => setTimeout(probe, 3000), { once: true });
+  }
+})();

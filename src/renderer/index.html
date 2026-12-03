@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" href="/favicon.ico" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+
+    <!-- SEO 元数据 -->
+    <title>AMP Tauri</title>
+    <meta
+      name="description"
+      content="AlgerMusicPlayer 音乐播放器，支持在线播放、歌词显示、音乐下载等功能。提供海量音乐资源，让您随时随地享受音乐。"
+    />
+    <meta
+      name="keywords"
+      content="AlgerMusic, AlgerMusicPlayer, 音乐播放器, 在线音乐, 歌词显示, 音乐下载, AlgerKong, algerkong"
+    />
+
+    <!-- 作者信息 -->
+    <meta name="author" content="algerkong" />
+    <meta name="author-url" content="https://github.com/algerkong" />
+
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+
+    <!-- 资源预加载 -->
+    <link rel="preload" href="./assets/icon/iconfont.css" as="style" />
+    <link rel="preload" href="./assets/css/base.css" as="style" />
+
+    <!-- 样式表 -->
+    <link rel="stylesheet" href="./assets/icon/iconfont.css" />
+    <link rel="stylesheet" href="./assets/css/base.css" />
+
+    <!-- AMP-PATCH: 移除百度统计，本地桌面应用不上报 -->
+    <!-- 动画配置 -->
+    <style>
+      :root {
+        --animate-delay: 0.5s;
+      }
+    </style>
+  </head>
+
+  <body>
+    <div id="app"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

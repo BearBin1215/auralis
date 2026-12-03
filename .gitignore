@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.upstream/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/
+*.local
+.DS_Store
+
+# 自动生成
+src/renderer/auto-imports.d.ts
+src/renderer/components.d.ts
+
+# 本地日志
+docs/logs/
