@@ -6,6 +6,10 @@
 //!
 //! 状态放在进程级静态变量里（不改 `AppState`）：队列是渲染层的镜像，跟窗口生命周期无关。
 //! 界面重建后渲染层会立刻重新同步一次，覆盖旧快照。
+//!
+//! 「渲染层不在」有两种：默认 `destroy` 策略下 WebView 被销毁；`suspend` 策略下窗口
+//! 保留但 WebView 被 TrySuspend 挂起（JS 冻结，收不到 `end`）。后者不能只看窗口是否存在，
+//! 统一用 `webview_ext::renderer_available` 判断。
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -14,6 +18,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::audio::AudioEngine;
+use crate::webview_ext;
 use crate::{desktop, AppState};
 
 /// 单次切歌最多试几首（列表里可能有版权/需要解析音源的歌，取不到地址就跳过继续下一首）。
@@ -33,6 +38,55 @@ struct QueueSnapshot {
     level: String,
     /// 网易云 cookie（`localStorage.token`），没登录时为 None。
     cookie: Option<String>,
+    /// 播放模式（0 列表循环 / 1 单曲循环 / 2 随机 / 3 心动），与 `playlist.playMode` 一致。
+    mode: u8,
+    /// 是否正在播私人 FM（`playerCore.isFmPlaying`）：队列只有 1 首，播完要再取一首。
+    is_fm: bool,
+}
+
+/// 后台播完一首后要做什么。
+///
+/// 抽成纯函数是为了能单测：真实分支里混着 HTTP 取地址和音频内核调用，不好覆盖。
+/// 优先级与渲染层 `MusicHook.ts` 里 `audioService.on('end')` 完全一致：
+/// 先看单曲循环，再看私人 FM，最后才按列表推进。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NextAction {
+    /// 队列为空，没有可播的。
+    Stop,
+    /// 重播当前曲（单曲循环；队列只剩一首时也这样，等价于列表循环）。
+    Replay,
+    /// 顺序推进一首（列表循环 / 随机 / 心动；末首回绕到列表头）。
+    Step,
+    /// 私人 FM：再向本地 API 要一首。
+    FetchFm,
+}
+
+/// 只看模式、索引、队列长度和 FM 标志，决定播完做什么。
+///
+/// 与渲染层 `playlist.ts::_nextPlay` + `MusicHook.ts` 的 end 分支保持一致：
+/// - 顺序播放（mode 0）播到最后一首就停，不回绕；
+/// - 随机（mode 2）时列表已经被渲染层洗过牌，后台只需要顺着往后走；
+/// - 心动（mode 3）同样按列表推进。
+fn next_action(mode: u8, index: usize, len: usize, is_fm: bool) -> NextAction {
+    if len == 0 {
+        return NextAction::Stop;
+    }
+    // 渲染层的顺序是先判单曲循环、再判 FM；两者同时为真时按单曲循环重播。
+    if mode == 1 {
+        return NextAction::Replay;
+    }
+    if is_fm {
+        return NextAction::FetchFm;
+    }
+    if mode == 0 && index >= len - 1 {
+        // 与渲染层 `if (playMode === 0 && index >= len - 1) 停止播放` 对齐。
+        return NextAction::Stop;
+    }
+    if len == 1 {
+        // 随机/心动模式下只有一首：回绕等于重播，托盘才不会一首一停。
+        return NextAction::Replay;
+    }
+    NextAction::Step
 }
 
 static QUEUE: OnceLock<Mutex<QueueSnapshot>> = OnceLock::new();
@@ -43,7 +97,8 @@ fn queue_state() -> &'static Mutex<QueueSnapshot> {
 
 /// 渲染层 `queue:sync` 的入口（由 `desktop::lyric::handle_send` 转进来）。
 ///
-/// payload 形状：`{ songs: [...], index: number, level: string, cookie?: string }`。
+/// payload 形状：`{ songs: [...], index: number, level: string, cookie?: string,
+/// mode?: number, isFm?: boolean }`。
 pub fn handle_sync(payload: &Value) {
     let next = parse_payload(payload);
     let count = next.songs.len();
@@ -87,38 +142,73 @@ fn parse_payload(payload: &Value) -> QueueSnapshot {
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .map(str::to_string);
+    // 老版本快照没有这两个字段：按「列表循环 + 非 FM」兜底，升级瞬间后台播完也不会卡住。
+    let mode = match payload.get("mode").and_then(Value::as_u64) {
+        Some(value) if value <= 3 => value as u8,
+        // 未知模式（含老快照的缺省）一律按列表循环处理，宁可多播也不要停在原地。
+        _ => 0,
+    };
+    let is_fm = payload
+        .get("isFm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     QueueSnapshot {
         songs,
         index,
         level,
         cookie,
+        mode,
+        is_fm,
     }
 }
 
 /// 内核自然播完一首时调用（由 `audio::engine::set_end_hook` 注册）。
 ///
-/// 界面进程还在时什么都不做：渲染层收到 `audio:event` 的 `end` 自己会推进，这里再推就会跳两首。
-/// 界面被后台策略销毁（默认 `destroy`）时，WebView 连同 Vue 一起没了，没人接 `end`，
-/// 由这里按队列镜像往下播一首，保证托盘状态下能连续播放。
+/// 渲染层能用时什么都不做：它收到 `audio:event` 的 `end` 自己会推进，这里再推就会跳两首。
+/// 渲染层不可用分两种：默认 `destroy` 策略下 WebView 被销毁；`suspend` 策略下窗口
+/// 还在但 JS 被 TrySuspend 冻结（收不到 end，也不会接托盘动作）。两种都要由这里接管，
+/// 所以判断条件是「窗口存在且未挂起」，不能只看窗口是否存在。
 pub fn handle_track_end(app: &AppHandle) {
-    if app.get_webview_window(crate::MAIN_LABEL).is_some() {
+    if webview_ext::renderer_available(app) {
         return;
     }
-    let len = queue_state()
-        .lock()
-        .map(|slot| slot.songs.len())
-        .unwrap_or(0);
-    if len == 0 {
-        println!("[queue] 界面不在且队列为空，播完即停");
-        return;
+
+    let snapshot = match queue_state().lock() {
+        Ok(slot) => slot.clone(),
+        Err(_) => {
+            eprintln!("[queue] 队列锁异常");
+            return;
+        }
+    };
+    match next_action(
+        snapshot.mode,
+        snapshot.index,
+        snapshot.songs.len(),
+        snapshot.is_fm,
+    ) {
+        NextAction::Stop => {
+            // Stop 有两种来源：队列为空，或顺序播放到了最后一首。托盘状态都要回落，
+            // 否则界面不在时播放已经停了、托盘菜单还显示「暂停」。
+            if snapshot.songs.is_empty() {
+                mark_stopped(app, "渲染层不可用且队列为空，播完即停");
+            } else {
+                mark_stopped(app, "顺序播放已到最后一首，播完即停");
+            }
+        }
+        NextAction::Replay => {
+            println!("[queue] 渲染层不可用，重播当前曲（单曲循环或单曲队列）");
+            replay_current(app);
+        }
+        NextAction::Step => {
+            println!("[queue] 渲染层不可用，播完顺序切下一首");
+            play_relative(app, 1);
+        }
+        NextAction::FetchFm => {
+            println!("[queue] 渲染层不可用，私人 FM 继续取下一首");
+            play_fm(app);
+        }
     }
-    if len == 1 {
-        println!("[queue] 界面不在，队列只有 1 首，播完即停");
-        return;
-    }
-    println!("[queue] 界面不在，播完自动切下一首");
-    play_relative(app, 1);
 }
 
 /// 相对当前索引移动 `delta` 首（循环，越界绕回列表头/尾）。
@@ -167,27 +257,86 @@ pub fn play_relative(app: &AppHandle, delta: i32) {
     let app = app.clone();
     std::thread::Builder::new()
         .name("amp-queue-next".into())
-        .spawn(move || run_relative(app, snapshot, delta))
+        .spawn(move || {
+            let len = snapshot.songs.len();
+            // 从当前索引往后最多试 MAX_ATTEMPTS 首（取不到地址的歌跳过继续下一首）。
+            let candidates: Vec<usize> = (1..=MAX_ATTEMPTS.min(len))
+                .map(|step| advance(snapshot.index, len, delta.saturating_mul(step as i32)))
+                .collect();
+            play_candidates(app, &snapshot, candidates);
+        })
         .expect("队列切歌线程启动失败");
 }
 
-/// 线程体：从当前索引往后找第一首能解析出地址的网易云歌曲并播放。
-fn run_relative(app: AppHandle, snapshot: QueueSnapshot, delta: i32) {
+/// 单曲循环 / 单曲队列：重新解析当前曲地址，从 0 秒重播。
+///
+/// 为什么不直接让内核从头播：一首歌播完时旧 URL 可能已经过期（网易云地址带时效），
+/// 重新解析一次最稳；解析失败就退回顺序下一首，免得卡在同一首上。
+fn replay_current(app: &AppHandle) {
+    let snapshot = match queue_state().lock() {
+        Ok(slot) => slot.clone(),
+        Err(_) => {
+            eprintln!("[queue] 队列锁异常");
+            return;
+        }
+    };
+    if snapshot.songs.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("amp-queue-replay".into())
+        .spawn(move || run_replay(app, snapshot))
+        .expect("队列重播线程启动失败");
+}
+
+/// 线程体：重播当前曲；解析失败时退回顺序下一首（与渲染层重播失败后 `nextPlay()` 一致）。
+fn run_replay(app: AppHandle, snapshot: QueueSnapshot) {
+    let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
+        eprintln!("[queue] 音频内核未初始化，无法重播");
+        return;
+    };
+    let engine = engine.inner().clone();
+    let api_port = app.state::<AppState>().api_port;
+    let level = level_or_default(&snapshot.level);
+    let index = snapshot.index.min(snapshot.songs.len() - 1);
+    let song = snapshot.songs[index].clone();
+
+    let Some(id) = netease_id(&song) else {
+        println!("[queue] 当前曲不是网易云可解析歌曲，重播改走顺序下一首");
+        play_relative(&app, 1);
+        return;
+    };
+    match resolve_song_url(api_port, id, &level, snapshot.cookie.as_deref()) {
+        Ok(url) => match engine.play(&url, 0.0) {
+            Ok(_) => {
+                commit(app, index, song);
+                println!("[queue] 后台重播成功 index={index} id={id}");
+            }
+            Err(err) => {
+                eprintln!("[queue] 重播时内核播放失败 id={id}: {err}，改走顺序下一首");
+                play_relative(&app, 1);
+            }
+        },
+        Err(err) => {
+            eprintln!("[queue] 重播解析播放地址失败 id={id}: {err}，改走顺序下一首");
+            play_relative(&app, 1);
+        }
+    }
+}
+
+/// 线程体：按候选顺序尝试解析并播放，第一个成功即收工。
+fn play_candidates(app: AppHandle, snapshot: &QueueSnapshot, candidates: Vec<usize>) {
     let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
         eprintln!("[queue] 音频内核未初始化，无法切歌");
         return;
     };
     let engine = engine.inner().clone();
     let api_port = app.state::<AppState>().api_port;
-    let len = snapshot.songs.len();
-    let level = if snapshot.level.is_empty() {
-        "higher".to_string()
-    } else {
-        snapshot.level.clone()
-    };
+    let level = level_or_default(&snapshot.level);
+    let total = candidates.len();
 
-    for step in 1..=MAX_ATTEMPTS.min(len) {
-        let candidate = advance(snapshot.index, len, delta.saturating_mul(step as i32));
+    for candidate in candidates {
         let song = &snapshot.songs[candidate];
         let Some(id) = netease_id(song) else {
             println!(
@@ -212,7 +361,185 @@ fn run_relative(app: AppHandle, snapshot: QueueSnapshot, delta: i32) {
             Err(err) => eprintln!("[queue] 解析播放地址失败 id={id}: {err}"),
         }
     }
-    println!("[queue] 尝试 {MAX_ATTEMPTS} 首都没能播放，放弃本次切歌");
+    println!("[queue] 尝试 {total} 首都没能播放，放弃本次切歌");
+}
+
+/// 私人 FM：向本地 NCM API 要下一首，解析地址后播放。
+///
+/// 单独起一条线程：取歌和解析地址都是阻塞 HTTP，放在托盘/内核线程里会卡菜单。
+fn play_fm(app: &AppHandle) {
+    let snapshot = match queue_state().lock() {
+        Ok(slot) => slot.clone(),
+        Err(_) => {
+            eprintln!("[queue] 队列锁异常");
+            return;
+        }
+    };
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("amp-queue-fm".into())
+        .spawn(move || run_fm(app, snapshot))
+        .expect("私人 FM 线程启动失败");
+}
+
+/// 线程体：取 FM 下一首 → 解析地址 → 内核播放 → 队列替换成这一首。
+fn run_fm(app: AppHandle, snapshot: QueueSnapshot) {
+    let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
+        mark_stopped(&app, "音频内核未初始化，无法播放私人 FM");
+        return;
+    };
+    let engine = engine.inner().clone();
+    let api_port = app.state::<AppState>().api_port;
+    let level = level_or_default(&snapshot.level);
+    let cookie = snapshot.cookie.as_deref();
+
+    let raw = match fetch_personal_fm(api_port, cookie) {
+        Ok(raw) => raw,
+        Err(err) => {
+            mark_stopped(&app, &format!("私人 FM 取歌失败: {err}"));
+            return;
+        }
+    };
+    let Some(song) = normalize_fm_song(&raw) else {
+        mark_stopped(&app, "私人 FM 返回的歌曲缺少可用 id/描述，无法播放");
+        return;
+    };
+    let Some(id) = netease_id(&song) else {
+        mark_stopped(&app, "私人 FM 返回的歌曲不是网易云 id，无法解析地址");
+        return;
+    };
+    match resolve_song_url(api_port, id, &level, cookie) {
+        Ok(url) => match engine.play(&url, 0.0) {
+            Ok(_) => {
+                // 队列替换成这一首：界面重建时渲染层按 Rust 队列恢复，列表里就只有这首 FM 歌，
+                // 不会出现「FM 歌混进旧列表」的错位。
+                replace_queue_with_single(&song);
+                commit(app, 0, song);
+                println!("[queue] 私人 FM 切歌成功 id={id}");
+            }
+            Err(err) => mark_stopped(&app, &format!("私人 FM 内核播放失败 id={id}: {err}")),
+        },
+        Err(err) => mark_stopped(&app, &format!("私人 FM 解析播放地址失败 id={id}: {err}")),
+    }
+}
+
+/// 调本地 NCM API 取私人 FM 下一首：`GET /personal_fm?cookie=...`。
+///
+/// 路由确认：`ncm-api-rs` 把 `personal_fm` 列为特殊路由（build.rs 的 SPECIAL_ROUTES），
+/// 注册路径是带下划线的 `/personal_fm`，不是 `/personal/fm`；上游对应 weapi 的
+/// `/api/v1/radio/get`。返回结构：`{ code: 200, data: [歌曲对象...] }`，取 `data[0]`。
+fn fetch_personal_fm(api_port: u16, cookie: Option<&str>) -> Result<Value, String> {
+    let Some(cookie) = cookie else {
+        return Err("未登录（队列快照里没有 cookie），私人 FM 需要登录态".to_string());
+    };
+    let url = format!(
+        "http://127.0.0.1:{api_port}/personal_fm?cookie={}",
+        urlencoding::encode(cookie)
+    );
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(RESOLVE_TIMEOUT)
+        .build()
+        .map_err(|err| format!("创建 HTTP 客户端失败: {err}"))?;
+    let response = client.get(&url).send().map_err(|err| {
+        format!(
+            "请求本地 API 失败: {}",
+            redact_url_secrets(&err.to_string())
+        )
+    })?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .map_err(|err| format!("解析本地 API 响应失败（HTTP {status}）: {err}"))?;
+
+    // 业务错误可能也包在 200 里（例如未登录时 body 里 code=301），所以先看 code 再看 HTTP 状态。
+    let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 200 {
+        return Err(format!(
+            "接口返回 code={code}（HTTP {status}）: {}",
+            truncate(&body.to_string(), 200)
+        ));
+    }
+    body.pointer("/data/0").cloned().ok_or_else(|| {
+        format!(
+            "接口没有返回歌曲（data 为空）: {}",
+            truncate(&body.to_string(), 200)
+        )
+    })
+}
+
+/// 把 FM 接口返回的原始歌曲对象整理成渲染层/托盘认识的形状。
+///
+/// 为什么不直接用原始对象：FM 接口的字段名和歌单接口不完全一样（`ar`/`artists`、
+/// `al`/`album` 两套都出现过），而托盘标题、SMTC 和渲染层恢复都读 `name/ar/al/picUrl`，
+/// 这里统一成一套，顺便补上 `source: netease`。
+fn normalize_fm_song(raw: &Value) -> Option<Value> {
+    let id = raw.get("id")?;
+    if !id.is_number() && !id.is_string() {
+        return None;
+    }
+    // 两套字段名都兜底；都缺说明不是一首可播的歌，交给调用方按失败处理。
+    let ar = raw
+        .get("ar")
+        .or_else(|| raw.get("artists"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let al = raw
+        .get("al")
+        .or_else(|| raw.get("album"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let pic = raw
+        .get("picUrl")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .or_else(|| al.get("picUrl").cloned())
+        .unwrap_or(Value::Null);
+
+    Some(json!({
+        "id": id.clone(),
+        "name": raw.get("name").cloned().unwrap_or_else(|| json!("")),
+        "picUrl": pic,
+        "ar": ar,
+        "al": al,
+        "dt": raw.get("dt").cloned().unwrap_or_else(|| json!(0)),
+        "source": "netease",
+        // 渲染层有些地方读 `song` 子对象（歌词/详情），保留原始对象免得恢复后信息缺失。
+        "song": raw.clone(),
+    }))
+}
+
+/// 把队列快照替换成单曲（私人 FM）。
+///
+/// 只改 songs/index：level/cookie 还要继续用，mode/is_fm 必须保留 —— is_fm 留着 true，
+/// 下一次播完才会继续取 FM。
+fn replace_queue_with_single(song: &Value) {
+    if let Ok(mut slot) = queue_state().lock() {
+        slot.songs = vec![song.clone()];
+        slot.index = 0;
+    }
+}
+
+/// 音质档位兜底：老快照/异常 payload 可能没有 level，按 `higher` 解析。
+fn level_or_default(level: &str) -> String {
+    if level.is_empty() {
+        "higher".to_string()
+    } else {
+        level.to_string()
+    }
+}
+
+/// 没有可播内容时把状态收干净：`playing=false` + 刷新托盘。
+///
+/// 为什么必须做：托盘菜单的「播放/暂停」文案读的是 playing；FM 失败后若一直显示
+/// 「暂停」但内核没声，用户点了也没反应，看起来就是卡死。
+fn mark_stopped(app: &AppHandle, reason: &str) {
+    eprintln!("[queue] {reason}");
+    let state = app.state::<AppState>();
+    if let Ok(mut playing) = state.playing.lock() {
+        *playing = false;
+    }
+    desktop::tray::refresh(app);
 }
 
 /// 切歌成功后更新队列索引与对外状态，并刷新托盘菜单。
@@ -379,13 +706,88 @@ mod tests {
         assert_eq!(netease_id(&json!({ "id": 1, "source": "kuwo" })), None);
         assert_eq!(netease_id(&json!({ "id": null })), None);
     }
-}
-/// cookie 拼在 URL query 里时，错误信息进日志前必须把 query 抹掉。
-#[test]
-fn redact_url_secrets_strips_query() {
-    let raw = "error sending request for url (http://127.0.0.1:30489/song/url/v1?id=1&cookie=MUSIC_U%3Dabc): timed out";
-    let redacted = redact_url_secrets(raw);
-    assert!(!redacted.contains("MUSIC_U"), "cookie 没被抹掉: {redacted}");
-    assert!(redacted.contains("<redacted>"));
-    assert!(redacted.contains("timed out"));
+
+    /// 后台播完的判定表：覆盖单曲循环、私人 FM、顺序播放末首停止、
+    /// 随机/心动顺序推进、单曲队列与空队列，语义与渲染层 MusicHook / nextPlay 一致。
+    #[test]
+    fn next_action_matches_renderer_end_semantics() {
+        // 单曲循环优先于一切（渲染层先判 mode==1，再判 FM）。
+        assert_eq!(next_action(1, 0, 5, false), NextAction::Replay);
+        assert_eq!(next_action(1, 0, 5, true), NextAction::Replay);
+        // 私人 FM 优先于列表模式：队列只有 1 首也要继续取歌，不能重播同一首。
+        assert_eq!(next_action(0, 0, 5, true), NextAction::FetchFm);
+        assert_eq!(next_action(2, 3, 5, true), NextAction::FetchFm);
+        // 顺序播放（0）：中间推进，最后一首停止（与渲染层 nextPlay 一致）。
+        assert_eq!(next_action(0, 0, 3, false), NextAction::Step);
+        assert_eq!(next_action(0, 1, 3, false), NextAction::Step);
+        assert_eq!(next_action(0, 2, 3, false), NextAction::Stop);
+        // 随机（2）与心动（3）：列表已由渲染层洗牌/排序，后台顺着往后走，末首回绕。
+        assert_eq!(next_action(2, 2, 3, false), NextAction::Step);
+        assert_eq!(next_action(3, 2, 3, false), NextAction::Step);
+        // 单曲队列：随机/心动按列表循环重播；顺序播放只有一首时按「末首」停止。
+        assert_eq!(next_action(2, 0, 1, false), NextAction::Replay);
+        assert_eq!(next_action(3, 0, 1, false), NextAction::Replay);
+        assert_eq!(next_action(0, 0, 1, false), NextAction::Stop);
+        // 空队列：停。
+        assert_eq!(next_action(0, 0, 0, false), NextAction::Stop);
+        assert_eq!(next_action(0, 0, 0, true), NextAction::Stop);
+    }
+
+    /// queue:sync 新增字段：老快照缺字段要按 mode=0、isFm=false 兜底，脏模式值不能带进决策。
+    /// 顺带覆盖 FM 原始歌曲的字段归一化（ar/al 与 artists/album 两套写法）。
+    #[test]
+    fn parse_payload_falls_back_on_mode_and_fm_fields() {
+        let old = json!({ "songs": [{ "id": 1 }], "index": 0, "level": "higher" });
+        let snapshot = parse_payload(&old);
+        assert_eq!(snapshot.mode, 0);
+        assert!(!snapshot.is_fm);
+
+        let payload = json!({ "songs": [{ "id": 1 }], "index": 0, "mode": 3, "isFm": true });
+        let snapshot = parse_payload(&payload);
+        assert_eq!(snapshot.mode, 3);
+        assert!(snapshot.is_fm);
+
+        // 未知模式按列表循环兜底，不能让一个脏值把后台连播卡住。
+        let payload = json!({ "songs": [{ "id": 1 }], "mode": 9 });
+        assert_eq!(parse_payload(&payload).mode, 0);
+
+        // FM 原始对象两种字段名都要认；picUrl 能从 album 里兜底取到。
+        let raw = json!({
+            "id": 42,
+            "name": "fm",
+            "artists": [{ "name": "a" }],
+            "album": { "name": "b", "picUrl": "https://p" },
+            "dt": 1000
+        });
+        let song = normalize_fm_song(&raw).expect("应能整理出歌曲");
+        assert_eq!(netease_id(&song), Some(42));
+        assert_eq!(
+            song.pointer("/ar/0/name").and_then(Value::as_str),
+            Some("a")
+        );
+        assert_eq!(song.pointer("/al/name").and_then(Value::as_str), Some("b"));
+        assert_eq!(
+            song.get("picUrl").and_then(Value::as_str),
+            Some("https://p")
+        );
+        assert_eq!(song.get("source").and_then(Value::as_str), Some("netease"));
+
+        let raw = json!({ "id": "43", "ar": [{ "name": "c" }], "al": { "name": "d" } });
+        let song = normalize_fm_song(&raw).expect("应能整理出歌曲");
+        assert_eq!(
+            song.pointer("/ar/0/name").and_then(Value::as_str),
+            Some("c")
+        );
+        assert!(normalize_fm_song(&json!({ "name": "no id" })).is_none());
+    }
+
+    /// cookie 拼在 URL query 里时，错误信息进日志前必须把 query 抹掉。
+    #[test]
+    fn redact_url_secrets_strips_query() {
+        let raw = "error sending request for url (http://127.0.0.1:30489/song/url/v1?id=1&cookie=MUSIC_U%3Dabc): timed out";
+        let redacted = redact_url_secrets(raw);
+        assert!(!redacted.contains("MUSIC_U"), "cookie 没被抹掉: {redacted}");
+        assert!(redacted.contains("<redacted>"));
+        assert!(redacted.contains("timed out"));
+    }
 }

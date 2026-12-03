@@ -1,6 +1,7 @@
 <template>
   <div class="download-page h-full w-full bg-white dark:bg-black transition-colors duration-500">
-    <n-scrollbar class="h-full">
+    <!-- @scroll：滚动到底部附近时追加下一批已下载记录 -->
+    <n-scrollbar class="h-full" @scroll="handleScroll">
       <div class="download-content pb-32">
         <!-- Hero Section -->
         <section class="hero-section relative overflow-hidden rounded-tl-2xl">
@@ -179,11 +180,12 @@
                 </p>
               </div>
               <div v-else class="space-y-2">
+                <!-- 只渲染窗口内的条目：全量渲染上千条会一次创建上千个 DOM 节点并逐条触发入场动画，切页直接卡住 -->
                 <div
-                  v-for="(item, index) in downList"
+                  v-for="(item, index) in renderedDownList"
                   :key="item.path"
                   class="downloaded-item group animate-item p-3 rounded-2xl flex items-center gap-4 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-all"
-                  :style="{ animationDelay: `${index * 0.03}s` }"
+                  :style="{ animationDelay: `${Math.min(index, 30) * 0.03}s` }"
                 >
                   <div
                     class="relative w-12 h-12 rounded-xl overflow-hidden shadow-lg flex-shrink-0"
@@ -259,6 +261,24 @@
                   </div>
                 </div>
               </div>
+
+              <!-- 分批渲染的续加载入口：滚动到底会自动追加，也可以手动点按钮再加载一批 -->
+              <div v-if="hasMoreRendered" class="flex flex-col items-center gap-2 py-6">
+                <n-button size="small" secondary @click="loadMoreDownList">
+                  <i class="ri-arrow-down-s-line mr-1" />
+                  <!-- 复用已有的「加载更多」文案键，本次只改这一个文件，不动语言包 -->
+                  {{ t('user.follower.loadMore') }}
+                </n-button>
+                <span class="text-xs text-neutral-400">
+                  {{ renderedDownList.length }} / {{ downList.length }}
+                </span>
+              </div>
+              <p
+                v-else-if="downloadedList.length > 0"
+                class="py-6 text-center text-sm text-neutral-300 dark:text-neutral-600"
+              >
+                — {{ t('common.noMore') }} —
+              </p>
             </n-spin>
           </div>
         </section>
@@ -493,6 +513,48 @@ const downloadedList = ref<DownloadedItem[]>(
 );
 
 const downList = computed(() => downloadedList.value);
+
+// 分批渲染参数：首屏 60 条，之后每次再追加 60 条。
+// 为什么不一次性渲染：下载记录上千条时 v-for 会一次创建上千个 DOM 节点，
+// 浏览器要为一整片列表做排版与绘制，切页/滚动都会被主线程卡住；
+// 再叠上旧的 animationDelay = index * 0.03s，第 1000 条要等近 30 秒才淡入。
+const INITIAL_RENDER_COUNT = 60;
+const RENDER_BATCH_SIZE = 60;
+// 入场动画延迟在模板里 clamp：Math.min(index, 30) * 0.03s，最多 0.9 秒，深层条目不再线性等待
+// 距离底部多少像素内触发自动加载下一批
+const SCROLL_LOAD_THRESHOLD = 240;
+
+const renderLimit = ref(INITIAL_RENDER_COUNT);
+// downList 仍保留全量数据（计数、批量操作都基于它），只在渲染层用 slice 限制进 DOM 的条数
+const renderedDownList = computed(() => downList.value.slice(0, renderLimit.value));
+const hasMoreRendered = computed(() => renderedDownList.value.length < downList.value.length);
+
+// 回到首批：切换 tab、列表数据变化（刷新 / 删除 / 清空）时调用，避免旧窗口与新数据错位
+const resetRenderLimit = () => {
+  renderLimit.value = INITIAL_RENDER_COUNT;
+};
+
+// 追加下一批（滚动到底与「加载更多」按钮共用）
+const loadMoreDownList = () => {
+  if (!hasMoreRendered.value) return;
+  renderLimit.value = Math.min(renderLimit.value + RENDER_BATCH_SIZE, downList.value.length);
+};
+
+// 滚动到底部附近时自动加载下一批：分批渲染必须在用户滚到末尾时续上，
+// 否则列表看起来只有首屏 60 条
+const handleScroll = (e: Event) => {
+  if (tabName.value !== 'downloaded' || !hasMoreRendered.value) return;
+  const target = e.target as HTMLElement;
+  if (!target || typeof target.scrollTop !== 'number') return;
+  const distanceToBottom = target.scrollHeight - (target.scrollTop + target.clientHeight);
+  if (distanceToBottom <= SCROLL_LOAD_THRESHOLD) {
+    loadMoreDownList();
+  }
+};
+
+// 切换 tab / 列表数据变化时重置分批窗口
+watch(tabName, resetRenderLimit);
+watch(() => downList.value.length, resetRenderLimit);
 
 // 计算总进度
 const totalProgress = computed(() => {

@@ -820,7 +820,17 @@ export const usePlayerCoreStore = defineStore(
     persist: {
       key: 'player-core-store',
       storage: localStorage,
-      pick: ['playMusic', 'playMusicUrl', 'playbackRate', 'volume', 'isPlay', 'audioOutputDeviceId']
+      // AMP-PATCH: isFmPlaying 也要持久化。界面被销毁重建后，队列镜像靠它告诉 Rust
+      // 「现在播的是私人 FM」，否则后台会把 FM 当成普通单曲列表、播完停在最后一首。
+      pick: [
+        'playMusic',
+        'playMusicUrl',
+        'playbackRate',
+        'volume',
+        'isPlay',
+        'audioOutputDeviceId',
+        'isFmPlaying'
+      ]
     }
   }
 );

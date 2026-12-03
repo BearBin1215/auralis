@@ -51,6 +51,10 @@
 | 42 | `src/renderer/layout/components/AppMenu.vue`、`components/common/UpdateModal.vue` | 侧栏顶部图标与更新弹窗图标改用 `@/assets/logo.svg`（原来分别用上游 `icon.png` / `logo.png`）；新增 `src/renderer/public/favicon.ico` | 换新 logo，侧栏人像位与更新弹窗保持一致 |
 | 43 | `src-tauri/icons/**`、`branding/logo.svg` | 用新 logo（几何四色图形）执行 `pnpm tauri icon branding/logo.svg`，覆盖全部平台图标与安装包图标 | 旧图标是上游 `build/icon.png`，版权与观感都该换 |
 
+| 44 | `src/renderer/services/queueMirror.ts`、`src-tauri/src/desktop/queue.rs` | 队列镜像增加 `mode`（playlist.playMode）与 `isFm`（playerCore.isFmPlaying）；Rust 侧后台播完按「单曲循环重播 / FM 再取一首 / 顺序末首停止 / 随机与心动顺序推进」分派，并补 `mark_stopped` 回落托盘状态 | 界面临时销毁后，播放模式与私人 FM 的语义原本只在渲染层，后台队列只会「顺序下一首」，单曲循环、顺序末首、FM 全部走样 |
+| 45 | `src-tauri/src/webview_ext.rs`、`src-tauri/src/desktop/window.rs` | 新增进程级「渲染层已挂起」标志：`TrySuspend` 完成回调置位、`resume()`/显示窗口时清空；`queue::handle_track_end` 与 `desktop::dispatch_action` 改用 `renderer_available`（窗口存在且未挂起）判断 | `set.backgroundMode = suspend` 时 WebView 的 JS 冻结，`end` 事件没人处理，后台一首一停；托盘动作也会发给冻结的渲染层 |
+| 46 | `src/renderer/views/download/DownloadPage.vue` | 已下载列表改成分批渲染（首屏 60 条，滚动到底或点「加载更多」每次 +60；动画延迟 clamp 在前 30 项） | 上游原代码全量 `v-for` + `index*0.03s` 延迟，上千条记录时一次建上千 DOM、最后一条要等 30 秒 |
+| 47 | `src/renderer/store/modules/playerCore.ts` | `isFmPlaying` 加入 persist 白名单 | 界面销毁重建后 FM 状态丢失，队列镜像会把它当普通单曲列表，FM 续播断掉 |
 ## 待办补丁（后续里程碑）
 
 | 里程碑 | 文件 | 计划改动 |

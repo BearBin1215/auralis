@@ -11,15 +11,17 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::audio::AudioEngine;
-use crate::{AppState, MAIN_LABEL};
+use crate::AppState;
 
 /// 把桌面动作（托盘菜单 / 系统媒体键 / 歌词窗控制按钮）分发给渲染层。
 ///
-/// 界面被后台策略销毁后没有接收者：播放/暂停直接操作内核，上一首/下一首用
-/// [`queue`] 里镜像的播放队列推进并自己解析播放地址，其余动作丢弃。
+/// 渲染层不可用时没有接收者：`destroy` 策略下 WebView 已销毁，`suspend` 策略下
+/// 窗口还在但 JS 被冻结（emit 过去没人接，托盘就会「点了没反应」）。两种情况都走
+/// 内核直控：播放/暂停直接操作内核，上一首/下一首用 [`queue`] 里镜像的播放队列推进
+/// 并自己解析播放地址，其余动作丢弃。
 pub fn dispatch_action(app: &AppHandle, action: &str) {
-    let has_window = app.get_webview_window(MAIN_LABEL).is_some();
-    if has_window {
+    // 注意不能只判窗口是否存在：suspend 模式保留窗口但挂起渲染，必须一起看挂起标志。
+    if crate::webview_ext::renderer_available(app) {
         if let Err(err) = app.emit("ipc:global-shortcut", json!(action)) {
             eprintln!("[desktop] 发送快捷键动作失败: {err}");
         }

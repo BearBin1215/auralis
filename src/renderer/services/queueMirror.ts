@@ -6,6 +6,10 @@
  * （通道 queue:sync）。Rust 侧存在进程级静态变量里，跟窗口生命周期无关；
  * 界面重建后本模块会立刻重新同步一次，覆盖旧快照。
  *
+ * 播放模式与私人 FM 标志也要同步：后台播完一首时 Rust 要按和渲染层
+ * `MusicHook.ts` 的 `end` 处理一样的语义决定下一首（单曲循环重播、FM 再取一首、
+ * 其它按列表推进），只看歌曲列表是判断不出来的。
+ *
  * 挂在渲染层 store 的现有状态上（不新建 store），只在队列/当前曲目/音质变化时发。
  */
 import { watch } from 'vue';
@@ -69,7 +73,12 @@ const flush = (
   const payload: Record<string, unknown> = {
     songs,
     index,
-    level: settings.setData?.musicQuality || 'higher'
+    level: settings.setData?.musicQuality || 'higher',
+    // 播放模式：0 列表循环 / 1 单曲循环 / 2 随机 / 3 心动（取值见 usePlayMode.ts）。
+    // 后台播完时 Rust 靠它决定重播、随机还是顺序推进。
+    mode: Number(playlist.playMode) || 0,
+    // 私人 FM 的队列只有 1 首，播完不是「重播」而是「再取一首」，必须显式告诉 Rust。
+    isFm: playerCore.isFmPlaying === true
   };
   // 没登录就不带 cookie 字段（空串对 Rust 没意义）。
   if (cookie) payload.cookie = cookie;
@@ -109,7 +118,10 @@ export const initQueueMirror = () => {
       () => playlist.playList,
       () => playlist.playListIndex,
       () => playerCore.playMusic?.id,
-      () => settings.setData?.musicQuality
+      () => settings.setData?.musicQuality,
+      // 这两个值变了也要立刻同步：托盘/后台播完的决策完全靠它们。
+      () => playlist.playMode,
+      () => playerCore.isFmPlaying
     ],
     schedule,
     { immediate: true }

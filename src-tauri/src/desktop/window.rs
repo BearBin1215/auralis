@@ -83,6 +83,10 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         })
         .build()?;
 
+    // 新建出来的 WebView 不可能处于挂起状态；清一次标志，防止异常路径（挂起状态下
+    // 窗口被销毁再重建）把新界面误判成冻结。
+    crate::webview_ext::set_suspended(false);
+
     if let Some(saved) = &saved {
         if monitor_contains(app, saved.x, saved.y) {
             let _ = window.set_position(LogicalPosition::new(saved.x, saved.y));
@@ -152,6 +156,9 @@ pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
+        // suspend 策略只隐藏不销毁窗口：show() 之后必须把 WebView2 从挂起里叫回来，
+        // 否则用户看到的是一张不响应操作的冻结画面。
+        resume_renderer_if_suspended(&window);
         let _ = window.set_focus();
         return;
     }
@@ -178,6 +185,16 @@ pub fn show_main_window(app: &AppHandle) {
             });
         })
         .expect("重建主窗口线程启动失败");
+}
+
+/// suspend 模式下窗口还在但 JS 被冻结：显示窗口时顺手 Resume 并清掉挂起标志。
+///
+/// 只在标志为 true 时才调 Resume，避免对从未挂起过的 WebView 做多余的 COM 调用。
+fn resume_renderer_if_suspended(window: &WebviewWindow) {
+    if crate::webview_ext::is_suspended() {
+        crate::webview_ext::resume(window);
+        println!("[window] 已恢复挂起的界面进程");
+    }
 }
 
 /// 后台策略：销毁界面进程 / 挂起 / 常驻。
@@ -217,7 +234,15 @@ pub fn hide_to_tray(app: &AppHandle) {
                     return;
                 }
                 let suspended = crate::webview_ext::try_suspend(&window);
-                println!("[window] 已挂起界面进程 suspended={suspended}");
+                if suspended {
+                    // 主线程内调用时 with_webview 是同步执行的；hide_to_tray 这里是从后台
+                    // 线程调用，TrySuspend 只是排队，真正的置位在完成回调里（见
+                    // webview_ext::try_suspend）。这里补一次，保证同步路径也不漏标志。
+                    crate::webview_ext::set_suspended(true);
+                }
+                // 从后台线程调用时这里拿不到最终结果：accepted 只表示 TrySuspend 是否同步执行，
+                // 真正的挂起结果由 webview_ext 里的完成回调打印/置位。
+                println!("[window] 挂起请求已提交 accepted={suspended}");
             });
         }
         _ => {
@@ -310,6 +335,8 @@ pub fn exit_mini_mode(app: &AppHandle) {
     let state = app.state::<AppState>();
     if !state.mini_mode.load(Ordering::SeqCst) {
         let _ = window.show();
+        // 从歌词窗发 restore-window、或其它路径把窗口叫出来时，也要处理挂起状态。
+        resume_renderer_if_suspended(&window);
         let _ = window.set_focus();
         return;
     }
@@ -333,6 +360,7 @@ pub fn exit_mini_mode(app: &AppHandle) {
     }
 
     let _ = window.show();
+    resume_renderer_if_suspended(&window);
     let _ = window.set_focus();
     let _ = app.emit("ipc:mini-mode", json!(false));
     println!("[window] 退出迷你模式");
