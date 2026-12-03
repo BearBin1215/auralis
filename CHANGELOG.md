@@ -56,4 +56,4 @@
 
 ### 已知限制
 
-见 [README 的「已知限制」](README.md#已知限制) 与 [docs/acceptance.md](docs/acceptance.md) 各里程碑末尾的未验证项。
+见 [README 的「已知限制」](README.md#已知限制)。
