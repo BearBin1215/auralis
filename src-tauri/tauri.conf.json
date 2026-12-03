@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AMP Tauri",
+  "productName": "Auralis",
   "version": "0.1.0",
   "identifier": "com.amp.tauri",
   "build": {
@@ -33,10 +33,10 @@
     "active": true,
     "targets": ["nsis"],
     "publisher": "AMP",
-    "copyright": "Copyright (c) 2026 AMP Tauri contributors. Interface: Alger Music Player (c) 2026 Alger, MIT.",
+    "copyright": "Copyright (c) 2026 Auralis contributors. Interface: Alger Music Player (c) 2026 Alger, MIT.",
     "category": "Music",
-    "shortDescription": "Alger Music Player 界面的 Tauri 桌面音乐播放器",
-    "longDescription": "AMP Tauri 是 Alger Music Player 的 Tauri 2 重写版：界面与业务逻辑沿用上游 Vue 3 渲染层，播放内核与桌面外壳用 Rust 实现。支持本地 NCM API、在线播放与下载、本地曲库、桌面歌词、外挂音源、全局快捷键与系统媒体控制。",
+    "shortDescription": "Auralis：基于 Alger Music Player 界面的 Tauri 桌面音乐播放器",
+    "longDescription": "Auralis 是 Alger Music Player 的 Tauri 2 重写版（非上游官方发布）：界面与业务逻辑沿用上游 Vue 3 渲染层，播放内核与桌面外壳用 Rust 实现。支持本地 NCM API、在线播放与下载、本地曲库、桌面歌词、外挂音源、全局快捷键与系统媒体控制。",
     "resources": {
       "../LICENSE.upstream": "LICENSE.upstream",
       "../NOTICE.md": "NOTICE.md"

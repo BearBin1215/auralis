@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="title desc">
+  <title id="title">Abstract geometric logo mark - four offset plates</title>
+  <desc id="desc">Red, yellow, blue and green flat plates arranged around a common centre; thin darker fold faces along one edge of the red, yellow and blue plates.</desc>
+
+  <defs>
+    <clipPath id="clip-red">
+      <path d="M62 92 L873 182 L649 409 Z"/>
+    </clipPath>
+    <clipPath id="clip-yellow">
+      <path d="M929 177 L807 768 L572 538 Z"/>
+    </clipPath>
+    <clipPath id="clip-blue">
+      <path d="M102 175 L624 432 L554 498 L462 473 L386 402 L359 519 L253 816 Z"/>
+    </clipPath>
+  </defs>
+
+  <g id="plates">
+    <path id="red-plate" fill="#ff5f5c" d="M62 92 L873 182 L649 409 Z"/>
+    <path id="yellow-plate" fill="#fcbf21" d="M929 177 L807 768 L572 538 Z"/>
+    <path id="green-plate" fill="#1bd78b" d="M386 402 L913 916 L273 916 Z"/>
+    <path id="blue-plate" fill="#3756b4" d="M102 175 L624 432 L554 498 L462 473 L386 402 L359 519 L253 816 Z"/>
+  </g>
+
+  <g id="folds">
+    <path fill="none" stroke="#e1514c" stroke-width="20" clip-path="url(#clip-red)" d="M873 182 L649 409"/>
+    <path fill="none" stroke="#dcad24" stroke-width="26" clip-path="url(#clip-yellow)" d="M929 177 L807 768"/>
+    <path fill="none" stroke="#2f4a95" stroke-width="56" clip-path="url(#clip-blue)" d="M624 432 L554 498"/>
+  </g>
+</svg>

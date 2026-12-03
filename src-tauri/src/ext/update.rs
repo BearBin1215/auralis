@@ -11,7 +11,7 @@
 //!     这里只把已下载路径写进状态并报错，让用户手动运行安装包。
 //!
 //! 注意：上游的 release 源是 AlgerMusicPlayer（Electron 版安装包）。
-//! AMPtauri 自己的发布仓库定下来后，改 [`DEFAULT_REPO`] 一处即可；
+//! Auralis 自己的发布仓库定下来后，改 [`DEFAULT_REPO`] 一处即可；
 //! 也可以先用配置 `set.appUpdateRepo` 覆盖，不用改代码。
 
 use std::fs;
@@ -29,7 +29,7 @@ use crate::AppState;
 
 /// 发布仓库（GitHub owner/repo）。界面的「前往更新」也指向它。
 ///
-/// AMPtauri 还没有自己的发布仓库，默认留空：此时检查更新直接返回「未配置更新源」，
+/// Auralis 还没有自己的发布仓库，默认留空：此时检查更新直接返回「未配置更新源」，
 /// 而不是去查上游 Electron 仓库（那会拿 5.x 的 Electron 安装包当成我们的更新）。
 /// 发布仓库定下来后填这里，或用配置 `set.appUpdateRepo` 覆盖。
 const DEFAULT_REPO: &str = "";
@@ -801,14 +801,14 @@ mod tests {
             "notes": "notes",
             "pub_date": "2026-02-02T00:00:00Z",
             "platforms": {
-                "windows-x86_64": {"url": "https://x/AMPtauri_0.2.0_x64-setup.exe", "size": 123}
+                "windows-x86_64": {"url": "https://x/Auralis_0.2.0_x64-setup.exe", "size": 123}
             }
         });
         let release = parse_latest_json(&body).expect("应能解析");
         assert_eq!(release.version, "0.2.0");
         assert_eq!(release.notes, "notes");
         let asset = release.asset.expect("应有安装包");
-        assert_eq!(asset.name, "AMPtauri_0.2.0_x64-setup.exe");
+        assert_eq!(asset.name, "Auralis_0.2.0_x64-setup.exe");
         assert_eq!(asset.size, 123);
     }
 

@@ -315,7 +315,7 @@ export const usePlayerCoreStore = defineStore(
           ''
         )}`;
       }
-      document.title = 'AMP Tauri - ' + title;
+      document.title = 'Auralis - ' + title;
 
       try {
         // 添加到历史记录
@@ -669,7 +669,7 @@ export const usePlayerCoreStore = defineStore(
         playMusic.value = song;
         playMusicUrl.value = kernelAudio.url as string;
         setIsPlay(kernelPlaying);
-        document.title = 'AMP Tauri - ' + (song.name || '');
+        document.title = 'Auralis - ' + (song.name || '');
 
         try {
           // audioService 内部会识别「内核在播同一首」并接管，不会重启解码链。

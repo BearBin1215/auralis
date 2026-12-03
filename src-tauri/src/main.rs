@@ -694,7 +694,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("failed to build AMP Tauri");
+        .expect("failed to build Auralis");
 
     app.run(|handle, event| {
         if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {

@@ -7,7 +7,7 @@
 
 | # | 文件 | 改动 | 原因 |
 | --- | --- | --- | --- |
-| 1 | `src/renderer/index.html` | 删除百度统计脚本；标题改为 `AMP Tauri`；去掉上游 SEO 元数据里的品牌名依赖（保留其余） | 本地桌面应用不应上报统计 |
+| 1 | `src/renderer/index.html` | 删除百度统计脚本；标题改为 `Auralis`（见 41）；去掉上游 SEO 元数据里的品牌名依赖（保留其余） | 本地桌面应用不应上报统计 |
 | 2 | `src/renderer/layout/components/TitleBar.vue` | 标题栏加 `data-tauri-drag-region`；删掉 `@mousedown="drag"` 与 `drag()` 函数 | WebView2 不认 `-webkit-app-region`，拖拽改由 Tauri 处理 |
 | 3 | `src/renderer/store/modules/settings.ts` | `@/../main/set.json` → `@shared/set.json` | 主进程目录已移除，默认配置搬到共享层 |
 | 4 | `src/renderer/views/set/tabs/SystemTab.vue` | 同上 | 同上 |
@@ -33,6 +33,23 @@
 | 24 | `src/renderer/components/settings/MusicSourceSettings.vue` | 显示导入失败原因（后端把错误放在返回值里，shim 吞异常） | 导入失败时要能看见为什么 |
 | 25 | `src/renderer/components/settings/ServerSetting.vue` | 读远程控制配置时回退 `get-store-value('remoteControl')` | 配置由 Rust 侧持久化，通道未通时仍有兜底 |
 | 26 | `src/renderer/components/settings/ServerSetting.vue` | 远程控制地址改成可点的实际链接（本机 + 每个局域网 IP），补「同一 WiFi」「保存后立即生效」提示 | Rust 侧已有真实服务端，页面要给出能直接打开的地址 |
+| 27 | `src/renderer/components/common/DisclaimerModal.vue` | 删掉「同意免责声明后再弹捐赠/公众号二维码」的整段流程与图片引用，只保留免责声明 | 本项目不保留上游的推广与捐赠入口 |
+| 28 | `src/renderer/App.vue` | 移除 `TrafficWarningDrawer`（欢迎页：下载客户端/公众号二维码/支付宝微信收款码） | 同上 |
+| 29 | `src/renderer/components/Coffee.vue`、`components/common/DonationList.vue`、`views/set/tabs/DonationTab.vue`、`api/donation.ts`、`assets/{alipay,wechat,gzh}.png` | 整文件删除（捐赠弹层、设置里的「捐赠支持」页、捐赠列表接口与三张收款码/公众号图） | 同上 |
+| 30 | `src/renderer/components/common/InstallAppModal.vue`、`MobileUpdateModal.vue` | 整文件删除（无引用的「安装 App / 手机端更新」推广弹窗，链到上游 APK） | 同上 |
+| 31 | `src/renderer/layout/components/SearchBar.vue` | 去掉 GitHub/咖啡捐赠按钮与 `donate.alger.fun` 跳转；搜索类型下拉从 `trigger="hover"` 改 `trigger="click"` 并 `@click.stop`；搜索框展开动画改成 `flex-grow` 插值 + tabs 离场时长 0；去掉上游 `checkUpdate` 调用 | 悬停就会弹类型菜单属误触；`max-width: 240px → 9999px` 的过渡会「先窜到位再慢慢挪」，且 tabs 离场占位造成中途跳一下 |
+| 32 | `src/renderer/layout/components/TitleBar.vue` | 去掉「下载桌面版」按钮（指向上游下载页）；标题文案 `Alger Music` → `Auralis`（见 41） | 推广入口与品牌一致性 |
+| 33 | `src/renderer/index.html` | 去掉上游 SEO 描述/关键词/作者元数据 | 桌面应用不需要，且是上游品牌信息 |
+| 34 | `src/renderer/utils/update.ts` | 删掉上游 GitHub release、`music.alger.fun` 与一串 GitHub 代理节点，`checkUpdate` 改走 Rust 的 `app-update:check` + 状态轮询 | 避免把用户导向上游 Electron 安装包；本项目没有发布仓库时应明确回报「未配置更新源」 |
+| 35 | `src/shared/appUpdate.ts` | `APP_UPDATE_RELEASE_URL` 默认留空 | 同上 |
+| 36 | `src/renderer/views/set/tabs/AboutTab.vue` + 中英文文案 | 去掉「官网更新」「点个 star」与作者推广，新增「与上游的关系」「许可证」「上游项目」三段说明 | 用户要求写清本版本与原版的关系 |
+| 37 | `src/renderer/views/login/index.vue` | 去掉 `animate.css` 入场动画与「置空 → 150ms → 切换 → 50ms」的切换流程，改用 `opacity/transform` 的 CSS 过渡 | 切一次登录方式要 0.8 s 且中间有空白帧，看起来卡 |
+| 38 | `src/renderer/views/lyric/index.vue` | 内核轮询成为唯一时间源：`receive-lyric` 的 `update` 播报只当兜底，不再用它更新 `nowTime/nowIndex` | 主窗口每秒推的旧进度与内核抢时间源，当前行来回跳，表现就是「歌词一直不停滚动」 |
+| 39 | `src/renderer/services/audioService.ts` | `updateMediaSessionMetadata` 对 `track.song/ar/al` 全部按可选处理 | 本地音乐/外挂音源/裁剪过的队列对象缺字段时会在播放链里抛错（控制台一直报 `reading 'album'`） |
+| 40 | `src-tauri/src/api_server.rs` | 覆盖 `/login/qr/key`（补 `data.unikey` 包装）、`/login/qr/create`（用 qrcode 画 SVG data URL 填 `qrimg`）、`/login/qr/check`（把响应 cookie 合并进 body） | `ncm-api-rs` 不生成二维码图片且返回结构与渲染层期望的 Node 版不一致，应用内扫码登录一直是空的 |
+| 41 | 全仓品牌串 | `AMP Tauri` → `Auralis`：`tauri.conf.json#productName`、窗口标题、托盘提示、页面标题、`document.title`、关于页文案、README/NOTICE/LICENSE、`package.json` | 用户要求换成正式名称；`identifier`（com.amp.tauri）与配置目录保持不变，升级后设置不丢 |
+| 42 | `src/renderer/layout/components/AppMenu.vue`、`components/common/UpdateModal.vue` | 侧栏顶部图标与更新弹窗图标改用 `@/assets/logo.svg`（原来分别用上游 `icon.png` / `logo.png`）；新增 `src/renderer/public/favicon.ico` | 换新 logo，侧栏人像位与更新弹窗保持一致 |
+| 43 | `src-tauri/icons/**`、`branding/logo.svg` | 用新 logo（几何四色图形）执行 `pnpm tauri icon branding/logo.svg`，覆盖全部平台图标与安装包图标 | 旧图标是上游 `build/icon.png`，版权与观感都该换 |
 
 ## 待办补丁（后续里程碑）
 

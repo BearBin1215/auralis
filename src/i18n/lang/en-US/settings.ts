@@ -285,7 +285,7 @@ export default {
       'UI and business logic come from upstream AlgerMusicPlayer v5.1.0 (this build is not an official upstream release)',
     relationTitle: 'Relationship to upstream',
     relationDesc:
-      'AMP Tauri is a third-party Tauri 2 rewrite of AlgerMusicPlayer, not an official upstream release: the UI and business logic are taken from upstream v5.1.0, while playback kernel, desktop shell and download/library backends are rewritten in Rust.',
+      'Auralis is a third-party Tauri 2 rewrite of AlgerMusicPlayer, not an official upstream release: the UI and business logic are taken from upstream v5.1.0, while playback kernel, desktop shell and download/library backends are rewritten in Rust.',
     licenseTitle: 'License',
     licenseDesc:
       'MIT. Copyright of the UI and business logic belongs to the upstream author algerkong; newly added code is also released under MIT. See LICENSE and NOTICE.md in the install directory.',

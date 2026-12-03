@@ -1,8 +1,8 @@
 {
-  "name": "amp-tauri",
+  "name": "auralis",
   "private": true,
   "version": "0.1.0",
-  "description": "Alger Music Player 的 Tauri 版（界面基于上游 MIT 项目，后端 Rust 重写）",
+  "description": "Auralis：Alger Music Player 的 Tauri 重写版（界面基于上游 MIT 项目，后端 Rust 重写）",
   "type": "module",
   "scripts": {
     "dev": "vite",

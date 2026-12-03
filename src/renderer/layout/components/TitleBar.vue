@@ -5,7 +5,7 @@
     data-tauri-drag-region
     class="flex justify-between px-6 py-2 select-none relative text-dark dark:text-white"
   >
-    <div id="title">AMP Tauri</div>
+    <div id="title">Auralis</div>
     <div id="buttons" class="flex gap-4">
       <template v-if="isElectron">
         <div class="text-gray-600 dark:text-gray-400 hover:text-green-500" @click="miniWindow">

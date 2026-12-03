@@ -1,6 +1,6 @@
-# AMP Tauri
+# Auralis
 
-Alger Music Player（[algerkong/AlgerMusicPlayer](https://github.com/algerkong/AlgerMusicPlayer)，MIT）的 Tauri 版：
+Auralis 是 Alger Music Player（[algerkong/AlgerMusicPlayer](https://github.com/algerkong/AlgerMusicPlayer)，MIT）的 Tauri 重写版（非上游官方发布）：
 界面与业务逻辑沿用上游 Vue 3 渲染层，Electron 主进程用 Rust + Tauri 2 重写。
 
 > 状态：M0–M7 完成，M8（安装包）收尾。界面加载、本地 NCM API、原生播放内核、托盘/迷你模式/全局快捷键/

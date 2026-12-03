@@ -1,7 +1,7 @@
 [package]
 name = "amp-tauri"
 version = "0.1.0"
-description = "AMP Tauri - Alger Music Player 的 Tauri 版"
+description = "Auralis - Alger Music Player 的 Tauri 重写版"
 authors = ["AMP"]
 edition = "2021"
 rust-version = "1.77.2"

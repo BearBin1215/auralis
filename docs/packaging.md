@@ -30,12 +30,12 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
 
 | 产物 | 路径 | 说明 |
 | --- | --- | --- |
-| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/AMP Tauri_0.1.0_x64-setup.exe` | 分发用（大小待打包后回填，见第 7 节） |
+| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/Auralis_0.1.0_x64-setup.exe` | 分发用（大小待打包后回填，见第 7 节） |
 | 主程序 | `src-tauri/target/release/amp-tauri.exe` | 免安装直接运行（仍需 WebView2） |
 | 前端产物 | `dist/` | 被嵌入 exe，不单独分发 |
 
 命名规则为 `<productName>_<version>_<arch>-setup.exe`，版本取自 `src-tauri/tauri.conf.json` 的 `version`
-（当前 `0.1.0`）。`productName` 固定为 `AMP Tauri`，改名会连带影响安装目录、进程名与
+（当前 `0.1.0`）。`productName` 为 `Auralis`，改名会连带影响安装目录、进程名与
 `%APPDATA%\com.amp.tauri` 之外的所有路径假设，发布前不要动。
 
 版本号目前写在三处，升级时要同步：`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`package.json`。
@@ -46,9 +46,9 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
 
 | 字段 | 取值 | 落点 |
 | --- | --- | --- |
-| `productName` | `AMP Tauri` | 安装目录、快捷方式、进程名 |
+| `productName` | `Auralis` | 安装目录、快捷方式、进程名 |
 | `publisher` | `AMP` | 安装器 `MANUFACTURER`、注册表 `HKCU\Software\AMP`、控制面板发布者 |
-| `copyright` | `Copyright (c) 2026 AMP Tauri contributors. Interface: Alger Music Player (c) 2026 Alger, MIT.` | 安装器标题栏、exe 版本信息里的 LegalCopyright |
+| `copyright` | `Copyright (c) 2026 Auralis contributors. Interface: Alger Music Player (c) 2026 Alger, MIT.` | 安装器标题栏、exe 版本信息里的 LegalCopyright |
 | `category` | `Music` | 预留（Windows 安装包不直接使用，macOS/商店包会用到） |
 | `shortDescription` / `longDescription` | 见配置文件 | 安装包与商店元数据 |
 | `license` / `licenseFile` | 未设置 | NSIS 没有许可页；许可正文改用 `resources` 随安装包分发 |
@@ -58,12 +58,12 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
 
 ## 4. NSIS 安装行为
 
-- 安装模式：`installMode: currentUser` → 装到 `%LOCALAPPDATA%\AMP Tauri`，全程不请求管理员权限（无 UAC）。
+- 安装模式：`installMode: currentUser` → 装到 `%LOCALAPPDATA%\Auralis`，全程不请求管理员权限（无 UAC）。
 - 语言：`["SimpChinese", "English"]`，`displayLanguageSelector: false` → 跟随系统语言；系统语言不在列表里时用第一个（简体中文）。
 - 快捷方式：
-  - 开始菜单：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\AMP Tauri.lnk`，安装时自动创建；
+  - 开始菜单：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Auralis.lnk`，安装时自动创建；
   - 桌面：安装完成页的「创建桌面快捷方式」勾选框创建（默认勾选）；静默/被动安装（`/S`、`/P`）时自动创建。
-- 卸载项：`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\AMP Tauri`（控制面板「应用和功能」可见）。
+- 卸载项：`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Auralis`（控制面板「应用和功能」可见）。
 - WebView2：默认 `downloadBootstrapper` 模式，系统缺少运行时时安装器会联网下载安装；离线机器需预装 WebView2。
 - 图标：安装器/卸载器图标显式指定 `icons/icon.ico`（内含 16/24/32/48/64/256 六档）。
 
@@ -136,9 +136,9 @@ API 的已知域，可进一步把 `connect-src` 收成 `http://127.0.0.1:*` 加
 | --- | --- |
 | 命令 | `$env:NSIS_PATH = "$env:TEMP\amp-nsis-tools\nsis-3.13"; pnpm tauri build` |
 | 耗时 | Vite 10.76 s + `cargo build --release` 3 min 23 s + NSIS 编译约 10 s（总计约 3.5 min，增量编译；首次全量约 8 min） |
-| 安装包 | `src-tauri\target\release\bundle\nsis\AMP Tauri_0.1.0_x64-setup.exe`，5,667,883 字节（5.41 MiB） |
-| 主程序 | `src-tauri\target\release\amp-tauri.exe`，13,402,112 字节（12.78 MB，strip + lto 后） |
-| 安装包版本信息 | FileVersion/ProductVersion `0.1.0`、ProductName `AMP Tauri`、Copyright 见 `tauri.conf.json`；CompanyName 留空（Tauri 未把 `publisher` 写进 exe 资源，只写进 NSIS 展示信息） |
+| 安装包 | `src-tauri\target\release\bundle\nsis\Auralis_0.1.0_x64-setup.exe`，5,474,222 字节（5.22 MiB） |
+| 主程序 | `src-tauri\target\release\amp-tauri.exe`，13,367,296 字节（12.75 MB，strip + lto 后） |
+| 安装包版本信息 | FileVersion/ProductVersion `0.1.0`、ProductName `Auralis`、Copyright 见 `tauri.conf.json`；CompanyName 留空（Tauri 未把 `publisher` 写进 exe 资源，只写进 NSIS 展示信息） |
 | Rust 警告数 | 0（release 编译无 warning） |
 | 界面产物 | `dist/` 共约 1.5 MB（最大 chunk 654 kB 为上游既有代码） |
 

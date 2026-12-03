@@ -49,7 +49,7 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     };
 
     let window = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::App("index.html".into()))
-        .title("AMP Tauri")
+        .title("Auralis")
         .inner_size(width, height)
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
         .decorations(false)

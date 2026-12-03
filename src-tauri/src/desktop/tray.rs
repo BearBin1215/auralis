@@ -274,8 +274,8 @@ fn tooltip(app: &AppHandle) -> String {
     match now_playing_title(app) {
         Some(title) => {
             let title: String = title.chars().take(48).collect();
-            format!("AMP Tauri · {title}")
+            format!("Auralis · {title}")
         }
-        None => "AMP Tauri".to_string(),
+        None => "Auralis".to_string(),
     }
 }
