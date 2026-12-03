@@ -161,9 +161,7 @@ fn dispatch(app: &AppHandle, action: &str) {
         window::toggle_main_window(app);
         return;
     }
-    if let Err(err) = app.emit("ipc:global-shortcut", json!(action)) {
-        eprintln!("[shortcuts] 发送快捷键动作失败: {err}");
-    }
+    super::dispatch_action(app, action);
 }
 
 fn send_apply(entries: Vec<Entry>) -> Vec<Option<String>> {

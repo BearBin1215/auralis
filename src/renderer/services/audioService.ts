@@ -647,7 +647,7 @@ class AudioService {
 
     const boot = readBootstrap();
     const audio = boot.audio;
-    if (!audio || audio.playing !== true || !audio.url) {
+    if (!audio || !audio.url) {
       return null;
     }
 
@@ -669,7 +669,7 @@ class AudioService {
     this.basePositionSecs = audio.positionSecs ?? 0;
     this.baseTimestamp = performance.now();
     this.lastLocalSeekTimestamp = performance.now();
-    this.kernelPlaying = audio.paused !== true;
+    this.kernelPlaying = audio.playing === true;
     this.loading = false;
     this.transitioning = false;
 

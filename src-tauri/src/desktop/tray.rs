@@ -210,9 +210,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
 }
 
 fn emit_shortcut(app: &AppHandle, action: &str) {
-    if let Err(err) = app.emit("ipc:global-shortcut", json!(action)) {
-        eprintln!("[tray] 发送快捷键动作失败: {err}");
-    }
+    super::dispatch_action(app, action);
 }
 
 fn current_language(app: &AppHandle) -> String {
