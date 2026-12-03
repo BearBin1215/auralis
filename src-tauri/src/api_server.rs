@@ -1,7 +1,7 @@
 //! 本地 NCM API 服务：把 Rust 版网易云接口以 HTTP 暴露给渲染层。
 //!
 //! 上游渲染层约定 `baseURL = http://127.0.0.1:<musicApiPort>`，本模块负责：
-//! 1. 端口探活（被占用就顺延，最多试 10 个）；
+//! 1. 端口探活（被占用就顺延，最多试 10 个；全都不行返回 0，不拖垮应用启动）；
 //! 2. 只监听回环地址；
 //! 3. CORS：允许任意来源且不带凭据（渲染层登录态走 query 里的 cookie）；
 //! 4. 在 Tauri 的异步运行时里起 axum 服务；
@@ -24,16 +24,41 @@ use tower_http::cors::{Any, CorsLayer};
 /// 只监听回环地址，来源不做限制（本地服务，认证靠 query 里的 cookie）。
 const CORS_ORIGIN: Option<&str> = None;
 
+/// 配置里缺端口时的默认值（与历史行为一致）。
+const DEFAULT_API_PORT: u16 = 30488;
+
 const MAX_PORT_TRIES: u16 = 10;
 
+/// 端口回绕区间的下界：1024 以下是系统保留端口，不去碰。
+const MIN_CANDIDATE_PORT: u16 = 1024;
+
+/// 算从 `preferred` 起第 `offset` 个候选端口，超过 65535 后回绕到 1024。
+///
+/// 抽成纯函数是为了单测能覆盖「preferred 接近 65535」的溢出场景：
+/// 直接写 `preferred + offset` 在 debug 构建会 panic，用 `saturating_add`
+/// 又会让 65535 反复试同一个端口、其余候选全被浪费。
+fn candidate_port(preferred: u16, offset: u16) -> u16 {
+    let start = preferred.max(MIN_CANDIDATE_PORT);
+    // 区间长度 = 65535 - 1024 + 1；用 u32 累加，最后取模回绕，u16 不会溢出。
+    let span = u32::from(u16::MAX - MIN_CANDIDATE_PORT) + 1;
+    let steps = u32::from(start - MIN_CANDIDATE_PORT) + u32::from(offset);
+    (u32::from(MIN_CANDIDATE_PORT) + steps % span) as u16
+}
+
 /// 启动 API 服务，返回实际监听端口。
+///
+/// 端口全部不可用时返回 `Ok(0)`：本地 API 只是在线曲库/登录/下载取地址的辅助服务，
+/// 它起不来不应该阻止应用启动（调用方把 0 当作「本次没有本地 API」处理）。
 pub fn start(config: &Value) -> Result<u16, String> {
     let preferred = config
         .pointer("/set/musicApiPort")
         .and_then(Value::as_u64)
-        .unwrap_or(30488) as u16;
+        .map(|value| value.clamp(u64::from(MIN_CANDIDATE_PORT), u64::from(u16::MAX)) as u16)
+        .unwrap_or(DEFAULT_API_PORT);
 
-    let (listener, port) = bind_available(preferred)?;
+    let Some((listener, port)) = bind_available(preferred) else {
+        return Ok(0);
+    };
 
     let server_config = ServerConfig {
         host: "127.0.0.1".to_string(),
@@ -82,27 +107,36 @@ pub fn start(config: &Value) -> Result<u16, String> {
 }
 
 /// 从期望端口开始找第一个可绑定的端口。
-fn bind_available(preferred: u16) -> Result<(TcpListener, u16), String> {
-    let mut last_err = None;
+///
+/// 全部候选都不可用时返回 `None`（由 `start` 转成 `Ok(0)`），不会再往上抛 Err。
+fn bind_available(preferred: u16) -> Option<(TcpListener, u16)> {
+    let first = candidate_port(preferred, 0);
+    let mut last_error = None;
     for offset in 0..MAX_PORT_TRIES {
-        let port = preferred.saturating_add(offset);
+        let port = candidate_port(preferred, offset);
         match TcpListener::bind(("127.0.0.1", port)) {
-            Ok(listener) => {
-                listener
-                    .set_nonblocking(true)
-                    .map_err(|e| format!("设置非阻塞失败: {e}"))?;
-                if offset > 0 {
-                    println!("[api] 端口 {preferred} 被占用，改用 {port}");
+            Ok(listener) => match listener.set_nonblocking(true) {
+                Ok(()) => {
+                    if offset > 0 {
+                        println!("[api] 端口 {first} 被占用，改用 {port}");
+                    }
+                    return Some((listener, port));
                 }
-                return Ok((listener, port));
+                // 单个端口设置失败也继续试下一个，别让启动直接失败。
+                Err(err) => {
+                    last_error = Some(format!("端口 {port} 设置非阻塞失败: {err}"));
+                }
+            },
+            Err(err) => {
+                last_error = Some(format!("端口 {port} 绑定失败: {err}"));
             }
-            Err(e) => last_err = Some(e),
         }
     }
-    Err(format!(
-        "端口 {preferred} 起连续 {MAX_PORT_TRIES} 个都被占用: {:?}",
-        last_err
-    ))
+    eprintln!(
+        "[api] 从 {first} 起连续 {MAX_PORT_TRIES} 个端口都不可用: {}；本地 API 不启动，应用继续运行（在线曲库/登录/下载取地址会失败）",
+        last_error.as_deref().unwrap_or("未知原因")
+    );
+    None
 }
 
 /// 音质等级换算成 v0 接口需要的码率。
@@ -293,5 +327,28 @@ async fn song_url_v1(
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate_port;
+
+    /// 常规路径：从配置端口开始逐个顺延。
+    #[test]
+    fn candidate_ports_increment_from_preferred() {
+        assert_eq!(candidate_port(30488, 0), 30488);
+        assert_eq!(candidate_port(30488, 9), 30497);
+    }
+
+    /// 接近 u16 上限时必须回绕，不能 panic、也不能反复试同一个端口。
+    #[test]
+    fn candidate_ports_wrap_near_u16_max() {
+        assert_eq!(candidate_port(65535, 0), 65535);
+        assert_eq!(candidate_port(65535, 1), 1024);
+        assert_eq!(candidate_port(65535, 2), 1025);
+        // 配置里填了 0 或低端口（历史上 `as u16` 会截断），也只从 1024 起试。
+        assert_eq!(candidate_port(0, 0), 1024);
+        assert_eq!(candidate_port(80, 5), 1029);
     }
 }

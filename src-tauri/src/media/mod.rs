@@ -36,13 +36,60 @@ pub fn handle_send(app: &AppHandle, state: &AppState, channel: &str, args: &Valu
         "download-music" => download::handle_download_music(app, state, args),
         "open-directory" => {
             if let Some(path) = crate::ipc_util::str_at(args, 0).filter(|path| !path.is_empty()) {
-                paths::open_path(std::path::Path::new(path));
+                // 渲染层传来的路径不可信：只允许打开下载目录 / 缓存目录 / 应用数据目录里的路径。
+                let config = config_snapshot(app);
+                let roots = paths::allowed_roots(app, &config);
+                match paths::ensure_within_roots(std::path::Path::new(path), &roots) {
+                    // 校验通过后仍把原始字符串交给 explorer：它不认 `\\?\` 前缀。
+                    Ok(_) => paths::open_path(std::path::Path::new(path)),
+                    Err(err) => eprintln!("[media] 拒绝打开目录 {path}: {err}"),
+                }
             }
             true
         }
         "clear-audio-cache" => cache::clear_audio_cache(app),
         "clear-downloads-history" => download::clear_history(app),
         _ => false,
+    }
+}
+
+/// 记住用户选择扫描的本地曲库目录，写进 `set.localMusicDirs` 并落盘。
+///
+/// 文件类通道现在只认「允许的根目录」，本地曲库必须在里面，否则：
+/// `check-file-exists` 对曲库文件返回 false → 渲染层把整个曲库当失效清空。
+/// 目录由用户在系统选择框里挑出来，等于已授权；这里只做去重与持久化。
+fn remember_library_dir(state: &AppState, dir: Option<&str>) {
+    let Some(dir) = dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let changed = {
+        let Ok(mut slot) = state.config.lock() else {
+            return;
+        };
+        let Some(set) = slot.get_mut("set").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let entry = set
+            .entry("localMusicDirs".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(list) = entry.as_array_mut() else {
+            return;
+        };
+        if list.iter().any(|item| item.as_str() == Some(dir)) {
+            false
+        } else {
+            list.push(Value::String(dir.to_string()));
+            true
+        }
+    };
+    if !changed {
+        return;
+    }
+    let snapshot = state.config.lock().map(|config| config.clone()).ok();
+    if let Some(snapshot) = snapshot {
+        if let Err(err) = crate::bootstrap::write_atomic(&state.config_path, &snapshot) {
+            eprintln!("[media] 记录曲库目录失败: {err}");
+        }
     }
 }
 
@@ -60,13 +107,28 @@ pub fn handle_invoke(
         "clear-downloaded-music" => download::clear_downloaded(app),
         "check-file-exists" => {
             let exists = crate::ipc_util::str_at(args, 0)
-                .map(|path| std::path::Path::new(path).exists())
+                .map(|path| {
+                    // 只回答「允许目录内是否存在」，目录外一律 false（不报错、不 panic）。
+                    // 这里不写日志：本地曲库清理会逐条调用，拒绝时打日志会把日志刷满。
+                    let config = config_snapshot(app);
+                    let roots = paths::allowed_roots(app, &config);
+                    match paths::ensure_within_roots(std::path::Path::new(path), &roots) {
+                        Ok(resolved) => resolved.exists(),
+                        Err(_) => false,
+                    }
+                })
                 .unwrap_or(false);
             Value::Bool(exists)
         }
         "select-directory" => paths::select_directory(),
-        "scan-local-music" => local::scan(args, false),
-        "scan-local-music-with-stats" => local::scan(args, true),
+        "scan-local-music" => {
+            remember_library_dir(state, crate::ipc_util::str_at(args, 0));
+            local::scan(args, false)
+        }
+        "scan-local-music-with-stats" => {
+            remember_library_dir(state, crate::ipc_util::str_at(args, 0));
+            local::scan(args, true)
+        }
         "parse-local-music-metadata" => local::parse_metadata(args),
         "save-lyric-file" => download::save_lyric_file(app, args),
         "cache-lyric" => cache::cache_lyric(app, args),

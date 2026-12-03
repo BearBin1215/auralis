@@ -18,7 +18,7 @@
             <i class="ri-add-line"></i>
           </div>
         </n-button-group>
-        <div v-html="staticData.playMusic.name"></div>
+        <div>{{ staticData.playMusic.name }}</div>
       </div>
       <!-- 添加播放控制按钮 -->
       <div class="play-controls">
@@ -708,14 +708,23 @@ watch(
 const tauriInternals: any = (window as any).__TAURI_INTERNALS__;
 const canPollKernel = !!(tauriInternals && typeof tauriInternals.invoke === 'function');
 
-/** 用内核秒数算当前歌词行（lrcTimeArray 单位是毫秒，与 actualTime 的秒不同）。 */
+/** 用内核秒数算当前歌词行。
+ *
+ * AMP-PATCH: 上游 `lrcTimeArray` 存的是**秒**（`MusicHook.getLrcIndex` 直接拿播放秒数比），
+ * 这里之前固定按毫秒 `* 1000` 换算，导致内核时间一进播放就大于所有行时间，
+ * `currentIndex` 焊死在最后一行 —— 表现就是歌词窗不滚动。现在按秒比较，只有数据明显
+ * 是毫秒口径时才换算。
+ */
 const syncIndexFromKernelTime = (timeSecs: number) => {
   const times = staticData.value.lrcTimeArray;
   if (!times || times.length === 0) return;
-  const timeMs = timeSecs * 1000;
+  const lastTime = times[times.length - 1] || 0;
+  const allTime = staticData.value.allTime || 0;
+  const looksLikeMilliseconds = lastTime > 1000 && allTime > 0 && lastTime > allTime * 1.5;
+  const time = looksLikeMilliseconds ? timeSecs * 1000 : timeSecs;
   let index = 0;
   for (let i = 0; i < times.length; i += 1) {
-    if (times[i] <= timeMs) index = i;
+    if (times[i] <= time) index = i;
     else break;
   }
   if (index !== currentIndex.value) currentIndex.value = index;

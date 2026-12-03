@@ -671,11 +671,13 @@ fn detect_extension(path: &Path, content_type: Option<&str>, kind: &str) -> Stri
         return extension.to_string();
     }
 
-    let normalized = kind.trim().trim_start_matches('.').to_ascii_lowercase();
-    if !normalized.is_empty() && normalized.chars().all(|ch| ch.is_ascii_alphanumeric()) {
-        return format!(".{normalized}");
-    }
-    ".mp3".to_string()
+    // 渲染层给的 `type` 只当提示：只有音频白名单里的扩展名才拼进文件名，
+    // 其余一律回退 `.mp3`。不选「拒绝下载」是因为真实容器已经由文件头 /
+    // Content-Type 判断过，这个字段只是最后的猜测；为一个可选字段让整次下载
+    // 失败不划算。白名单之外的字符串（含 `../evil` 这类路径片段）不会进文件名。
+    paths::audio_extension(kind)
+        .unwrap_or(paths::DEFAULT_AUDIO_EXTENSION)
+        .to_string()
 }
 
 /// 从文件头几个字节认容器格式。
@@ -1146,36 +1148,79 @@ pub fn downloaded_list(app: &AppHandle) -> Value {
     Value::Array(valid)
 }
 
+/// 决定删除目标：下载记录里的路径放宽到「形状合法」即可（记录是本程序自己写的，
+/// 换过下载目录之后旧目录里的文件仍要能删）；其余路径必须落在允许的根目录内。
+fn delete_target(path: &str, recorded: bool, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let raw = Path::new(path);
+    if recorded {
+        paths::canonical_for_check(raw)
+    } else {
+        paths::ensure_within_roots(raw, roots)
+    }
+}
+
 /// `delete-downloaded-music`：删文件 + 删记录（有同名的 `.lrc` 一起带走）。
+///
+/// 渲染层传来的路径一律当不可信输入：只允许删「下载记录里列出的文件」或
+/// 「当前下载目录内」的文件，`.lrc` 走同一套校验。早期写法直接
+/// `remove_file(渲染层给的路径)`，等于把任意文件删除能力交给了页面。
 pub fn delete_downloaded(app: &AppHandle, args: &Value) -> Value {
     let Some(path) = ipc_util::str_at(args, 0) else {
         return Value::Bool(false);
     };
-    if path.is_empty() {
+    if path.trim().is_empty() {
         return Value::Bool(false);
     }
 
-    let target = Path::new(path);
+    let config = config_snapshot(app);
+    // 删除比「打开 / 查存在」更危险，根目录只给下载目录，不收缓存与数据目录。
+    let roots = vec![paths::download_dir(app, &config)];
+
+    let _guard = store_lock();
+    let mut store = load_store(app);
+    let recorded = store.songs.contains_key(path);
+
+    let resolved = match delete_target(path, recorded, &roots) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            eprintln!("[download] 拒绝删除 {path}: {err}");
+            return Value::Bool(false);
+        }
+    };
+
     let mut removed = false;
-    if target.exists() {
-        match fs::remove_file(target) {
+    if resolved.exists() {
+        match fs::remove_file(&resolved) {
             Ok(()) => removed = true,
-            Err(err) => eprintln!("[download] 删除文件失败 {path}: {err}"),
+            Err(err) => eprintln!("[download] 删除文件失败 {}: {err}", resolved.display()),
         }
     }
 
     // 记录无论文件在不在都要清：留着只会得到一条点不开的条目。
-    let _guard = store_lock();
-    let mut store = load_store(app);
+    // 键按渲染层传回的同一个字符串删，和 `store_record` 写入时一致。
     if store.songs.remove(path).is_some() {
         save_store(app, &store);
     }
 
-    let lrc_path = target.with_extension("lrc");
-    if lrc_path.exists() {
-        if let Err(err) = fs::remove_file(&lrc_path) {
-            eprintln!("[download] 删除歌词文件失败 {}: {err}", lrc_path.display());
+    // 同名 `.lrc` 与主文件同目录：把「主文件所在目录」加进根目录再校验一次。
+    // 这样换过下载目录后旧目录里的歌词也能清掉，而不会把校验放宽到该目录之外。
+    let lrc_path = resolved.with_extension("lrc");
+    let mut lrc_roots = roots.clone();
+    if let Some(parent) = resolved.parent() {
+        lrc_roots.push(parent.to_path_buf());
+    }
+    match paths::ensure_within_roots(&lrc_path, &lrc_roots) {
+        Ok(lrc_resolved) => {
+            if lrc_resolved.exists() {
+                if let Err(err) = fs::remove_file(&lrc_resolved) {
+                    eprintln!(
+                        "[download] 删除歌词文件失败 {}: {err}",
+                        lrc_resolved.display()
+                    );
+                }
+            }
         }
+        Err(err) => eprintln!("[download] 跳过歌词文件 {}: {err}", lrc_path.display()),
     }
 
     Value::Bool(removed)
@@ -1296,6 +1341,44 @@ mod tests {
         );
         assert_eq!(extension_from_content_type(Some("application/json")), None);
         assert_eq!(extension_from_content_type(None), None);
+    }
+
+    #[test]
+    fn detect_extension_falls_back_for_non_audio_type() {
+        let path = std::env::temp_dir().join("amp-media-test-ext-fallback.bin");
+        std::fs::write(&path, b"not-an-audio-header").unwrap();
+
+        // 白名单内的扩展名（大小写不敏感）照用。
+        assert_eq!(detect_extension(&path, None, "FLAC"), ".flac");
+        assert_eq!(detect_extension(&path, None, ".ape"), ".ape");
+        // 白名单之外的一律回退 mp3，渲染层塞不进任意字符串。
+        assert_eq!(detect_extension(&path, None, "exe"), ".mp3");
+        assert_eq!(detect_extension(&path, None, "../../evil"), ".mp3");
+        assert_eq!(detect_extension(&path, None, "mp3/../mp3"), ".mp3");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delete_target_allows_records_but_not_arbitrary_paths() {
+        let root = std::env::temp_dir().join("amp-media-test-delete-roots");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let inside = root.join("a.mp3");
+        fs::write(&inside, b"x").unwrap();
+        let roots = vec![root.clone()];
+
+        // 下载目录内的文件：放行。
+        assert!(delete_target(&inside.to_string_lossy(), false, &roots).is_ok());
+        // 记录里列出的文件可能在别的目录（换过下载目录），放行。
+        let elsewhere = std::env::temp_dir().join("amp-media-test-delete-elsewhere.mp3");
+        assert!(delete_target(&elsewhere.to_string_lossy(), true, &roots).is_ok());
+        // 既不在记录里也不在下载目录内：拒绝。
+        assert!(delete_target(&elsewhere.to_string_lossy(), false, &roots).is_err());
+        // 记录路径也要形状合法，UNC 一律拒绝。
+        assert!(delete_target(r"\\server\share\b.mp3", true, &roots).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

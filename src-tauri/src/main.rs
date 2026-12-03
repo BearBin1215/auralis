@@ -110,6 +110,151 @@ fn debug_ipc_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/* ------------------------------------------------------------------ */
+/* 外链：shim 的 window.open 与主窗口导航拦截共用                        */
+/* ------------------------------------------------------------------ */
+
+/// 外链校验：只放行 http/https，且必须带主机名。
+///
+/// 为什么卡这么死：`file:`、`javascript:`、`ms-settings:` 这类协议交给系统后
+/// 会落到「默认处理器/命令执行入口」，等于把任意本地程序启动权暴露给页面。
+/// 长度也设上限，避免把超长内容塞进命令行参数。
+pub(crate) fn validate_external_url(raw: &str) -> Result<tauri::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("外链地址为空".to_string());
+    }
+    if trimmed.len() > 2048 {
+        return Err("外链地址过长".to_string());
+    }
+    let url = tauri::Url::parse(trimmed).map_err(|err| format!("外链地址无法解析: {err}"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("不支持的协议: {other}")),
+    }
+    if url.host_str().map(str::is_empty).unwrap_or(true) {
+        return Err("外链缺少主机名".to_string());
+    }
+    Ok(url)
+}
+
+/// 用系统默认浏览器打开链接。
+///
+/// Windows 上沿用 `ext/update.rs` 打开下载页的做法（rundll32 的
+/// FileProtocolHandler），不额外给 Cargo.toml 加 shell 插件；参数是独立 argv，
+/// 不经过 shell，URL 里的 `&` 不会被当成命令分隔符。
+pub(crate) fn open_external_url(raw: &str) -> Result<(), String> {
+    let url = validate_external_url(raw)?;
+    let target = url.as_str().to_string();
+
+    // 参数分开传，避免把 URL 拼进一个字符串后被 shell 或引号规则误解。
+    #[cfg(windows)]
+    let spawned = std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(&target)
+        .spawn();
+    #[cfg(not(windows))]
+    let spawned = std::process::Command::new("xdg-open").arg(&target).spawn();
+
+    spawned
+        .map(|_| ())
+        .map_err(|err| format!("启动系统浏览器失败: {err}"))
+}
+
+/* ------------------------------------------------------------------ */
+/* 搜索建议：代理本地 NCM API 的 /search/suggest                        */
+/* ------------------------------------------------------------------ */
+
+/// 搜索建议的请求超时。本地 API 正常几十毫秒返回，留 6 秒上限，
+/// 网络异常时尽快 reject，别让 invoke 挂太久把搜索框卡住。
+const SEARCH_SUGGEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// 代理本地 NCM API 的 `/search/suggest`。
+///
+/// 形状对齐：上游 Electron preload 的 `getSearchSuggestions` 返回酷狗形状
+/// `{ data: [{ keyword }] }`，渲染层（`src/renderer/api/search.ts`）读的是
+/// `responseData.data` 数组里的 `keyword` 字段；网易云原生响应是
+/// `{ result: { allMatch: [{ keyword }] } }`，所以这里重新包一层 `data`。
+/// 网络失败返回 Err，让渲染层 `try { await ... } catch` 的兜底真正生效。
+fn search_suggestions(api_port: u16, keywords: &str) -> Result<Value, String> {
+    let keyword = keywords.trim();
+    if keyword.is_empty() {
+        return Ok(json!({ "data": [] }));
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(SEARCH_SUGGEST_TIMEOUT)
+        .build()
+        .map_err(|err| format!("搜索建议 HTTP 客户端创建失败: {err}"))?;
+
+    // 参数按渲染层期望传：keywords 是搜索词，type=web 对应网易云网页版建议接口
+    //（ncm-api-rs 里 type=mobile 会走 keyword 类型，返回结构不同）。
+    let url = format!(
+        "http://127.0.0.1:{}/search/suggest?keywords={}&type=web",
+        api_port,
+        urlencoding::encode(keyword)
+    );
+    let response = client
+        .get(&url)
+        .send()
+        .map_err(|err| format!("搜索建议请求失败: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "搜索建议请求失败: HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let body: Value = response
+        .json()
+        .map_err(|err| format!("搜索建议响应解析失败: {err}"))?;
+
+    Ok(json!({ "data": extract_suggestions(&body) }))
+}
+
+/// 从 `/search/suggest` 响应里取出关键词列表。
+///
+/// 正常是 `result.allMatch[].keyword`；少数版本/类型只给
+/// `result.songs|artists|albums[].name`，两种都兼容。最终统一成
+/// `[{ keyword }]`、去重并截前 10 个，与渲染层的读取方式一致。
+fn extract_suggestions(body: &Value) -> Vec<Value> {
+    let result = body.get("result").unwrap_or(&Value::Null);
+    let mut keywords: Vec<String> = Vec::new();
+
+    if let Some(items) = result.get("allMatch").and_then(Value::as_array) {
+        for item in items {
+            if let Some(keyword) = item.get("keyword").and_then(Value::as_str) {
+                push_unique(&mut keywords, keyword);
+            }
+        }
+    }
+    if keywords.is_empty() {
+        for key in ["songs", "artists", "albums"] {
+            if let Some(items) = result.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        push_unique(&mut keywords, name);
+                    }
+                }
+            }
+        }
+    }
+
+    keywords
+        .into_iter()
+        .take(10)
+        .map(|keyword| json!({ "keyword": keyword }))
+        .collect()
+}
+
+fn push_unique(list: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() || list.iter().any(|item| item == value) {
+        return;
+    }
+    list.push(value.to_string());
+}
+
 /// 把设置里的 WebView2 开关翻译成浏览器进程参数。
 ///
 /// 必须在创建任何窗口之前调用：WebView2 只认进程启动时的环境变量，运行时改不了，
@@ -466,6 +611,50 @@ async fn ipc_invoke(
             let playing = state.playing.lock().map(|p| *p).unwrap_or(false);
             json!({ "nowPlaying": song, "playing": playing })
         }
+        // shim 包装后的 window.open 走这里：只允许 http/https，用系统浏览器打开。
+        "open-external" => {
+            let url = args
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match open_external_url(&url) {
+                Ok(()) => json!(true),
+                Err(err) => {
+                    // 不打印完整 URL（可能带 query 里的登录参数），只留原因。
+                    eprintln!("[ipc] open-external 被拒或失败: {err}");
+                    return Err(err);
+                }
+            }
+        }
+        // 搜索建议：本地 API 的 /search/suggest 有网络等待，丢进阻塞线程池。
+        "get-search-suggestions" => {
+            let keywords = args
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let api_port = state.api_port;
+            match tauri::async_runtime::spawn_blocking(move || {
+                search_suggestions(api_port, &keywords)
+            })
+            .await
+            {
+                Ok(Ok(value)) => value,
+                Ok(Err(err)) => {
+                    eprintln!("[ipc] get-search-suggestions 失败: {err}");
+                    // 网络失败要把错误交回渲染层，让搜索框的 catch 返回空建议。
+                    return Err(err);
+                }
+                Err(err) => {
+                    let message = format!("搜索建议任务失败: {err}");
+                    eprintln!("[ipc] {message}");
+                    return Err(message);
+                }
+            }
+        }
         // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力 / 外挂音源）。
         // 这些通道里可能有秒级的网络等待（外挂音源最多 3 个平台 × 8 秒预算）、
         // 整目录扫描与磁盘清理，所以丢到阻塞线程池，别占着界面线程。
@@ -594,14 +783,23 @@ fn main() {
             // 起本地 NCM API 服务；端口被占用时顺延并写回配置。
             apply_webview_flags(&config);
             let api_port = api_server::start(&config)?;
-            let saved_port = config
-                .pointer("/set/musicApiPort")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u16;
-            if api_port != saved_port {
-                config["set"]["musicApiPort"] = json!(api_port);
-                if let Err(e) = bootstrap::write_atomic(&config_path, &config) {
-                    eprintln!("[config] 回写端口失败: {e}");
+            if api_port == 0 {
+                // 端口全被占用：本地 API 本次不可用，但应用必须能启动。
+                // 不能把 0 写回配置（否则下次从 1024 开始试、渲染层的 baseURL 会变成 :0），
+                // 界面上的在线接口会各自报网络错误，本地文件播放不受影响。
+                eprintln!(
+                    "[amp] 本地 API 未启动（端口均不可用），在线曲库/登录/下载取地址本次不可用"
+                );
+            } else {
+                let saved_port = config
+                    .pointer("/set/musicApiPort")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u16;
+                if api_port != saved_port {
+                    config["set"]["musicApiPort"] = json!(api_port);
+                    if let Err(e) = bootstrap::write_atomic(&config_path, &config) {
+                        eprintln!("[config] 回写端口失败: {e}");
+                    }
                 }
             }
 

@@ -21,6 +21,18 @@ use super::source::SourceReader;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// 命令线程空闲时的轮询切片，用来更新进度/判断播完。
 const IDLE_SLICE: Duration = Duration::from_millis(60);
+/// 判定「自然播完」时允许的位置误差（秒）。
+///
+/// symphonia 估出的总时长和真实解码帧数之间可能差零点几秒（mp3 尤其明显），
+/// 最后一秒内都算播到结尾；再收紧会把真正播完的歌误判成解码失败。
+const END_POSITION_TOLERANCE: f64 = 1.0;
+/// 解码链刚挂上时的启动宽限。
+///
+/// 极少数设备上 sink 刚 append 时会有一个很短的空窗口，这段时间内位置还在起点附近
+/// 就先不下结论，避免把「还没开始出声」误判成异常中止。
+const STARTUP_GRACE: Duration = Duration::from_secs(2);
+/// 启动宽限内认为「位置还在起点」的阈值（秒）。
+const STARTUP_POSITION: f64 = 0.2;
 
 /// 「一首歌自然播完」的回调：主窗口被销毁时由 Rust 接管队列推进，界面在时渲染层自己处理。
 ///
@@ -111,6 +123,7 @@ impl AudioEngine {
             sample_rate: 44100,
             channels: 2,
             base_secs: 0.0,
+            opened_at: Instant::now(),
             rate: 1.0,
             volume: 1.0,
             paused: false,
@@ -255,6 +268,8 @@ struct Worker {
     channels: u16,
     /// 当前链从哪一秒开始（重建/跳转后 sink 位置归零，用它换算真实进度）。
     base_secs: f64,
+    /// 当前解码链挂到输出上的时刻（用于启动宽限，见 `STARTUP_GRACE`）。
+    opened_at: Instant,
     rate: f32,
     volume: f32,
     paused: bool,
@@ -263,6 +278,27 @@ struct Worker {
     last_progress: Instant,
     /// 排障用：设置 AMP_AUDIO_STATUS_FILE 时，把播放状态按 250ms 写进该文件。
     status_file: Option<String>,
+}
+
+/// 输出队列耗尽的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    /// 自然播完（位置到了已知时长的结尾）。
+    Finished,
+    /// 异常中止（解码错误 / 网络中断 / 时长未知的流提前断开）。
+    Aborted,
+}
+
+/// 判断一次「输出队列耗尽」是自然播完还是异常中止。
+///
+/// 判定线：**时长已知（> 0）且已播放位置进入结尾 1 秒以内** 才算自然播完；
+/// 其余（含时长未知的流、位置远离结尾）一律视为异常中止。
+fn classify_stop(duration_secs: f64, position_secs: f64) -> StopKind {
+    if duration_secs > 0.0 && position_secs >= duration_secs - END_POSITION_TOLERANCE {
+        StopKind::Finished
+    } else {
+        StopKind::Aborted
+    }
 }
 
 impl Worker {
@@ -377,6 +413,7 @@ impl Worker {
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.base_secs = start_secs;
+        self.opened_at = Instant::now();
         self.paused = paused;
         self.ended = false;
         self.last_progress = Instant::now();
@@ -543,25 +580,19 @@ impl Worker {
         let position = self.position_secs();
         let duration = self.duration_secs();
 
-        // 播完检测：队列空了且不是暂停态。
+        // 输出队列耗尽检测：正常播完和「解码/网络中断」在这里长得很像，
+        // 必须用「位置是否到了结尾」区分，不能一律当成 end 发出去。
         if !self.paused && !self.ended {
             let empty = self.sink.as_ref().map(Sink::empty).unwrap_or(true);
-            if empty && position > 0.2 {
-                self.ended = true;
-                if let Ok(mut snap) = self.snap.lock() {
-                    snap.playing = false;
-                    snap.paused = false;
-                    snap.position_secs = duration.max(position);
-                    snap.duration_secs = duration;
+            if empty {
+                // 启动宽限内位置还在起点：先观察，避免把「还没开始出声」判成失败。
+                let warming_up =
+                    position <= STARTUP_POSITION && self.opened_at.elapsed() < STARTUP_GRACE;
+                if !warming_up {
+                    let kind = classify_stop(duration, position);
+                    self.finish_playback(kind, position);
+                    return;
                 }
-                self.emit(&json!({ "type": "end" }));
-                // 界面被销毁时没人接这个 end 事件：交给注册的回调（后台队列自己往下播）。
-                if let Some(hook) = END_HOOK.get() {
-                    hook();
-                }
-                self.sink = None;
-                self.url = None;
-                return;
             }
         }
 
@@ -576,6 +607,57 @@ impl Worker {
                 "playing": true,
             }));
             self.dump_status(position);
+        }
+    }
+
+    /// 输出队列耗尽后的收尾：区分自然播完 / 异常中止，更新快照并通知。
+    ///
+    /// 两条路径都清掉 `self.url` 和快照里的 `url`：界面重建时 `audioService`
+    /// 只认「快照里有 url」才会接管内核，残留旧地址会把「已经停止」当成「暂停」接管。
+    fn finish_playback(&mut self, kind: StopKind, position: f64) {
+        self.ended = true;
+        self.paused = false;
+        let duration = self.duration_secs();
+        let final_position = match kind {
+            StopKind::Finished => duration.max(position),
+            StopKind::Aborted => position,
+        };
+        self.sink = None;
+        self.url = None;
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.playing = false;
+            snap.paused = false;
+            snap.position_secs = final_position;
+            snap.duration_secs = duration;
+            snap.url = None;
+        }
+
+        match kind {
+            StopKind::Finished => {
+                self.emit(&json!({ "type": "end" }));
+                // 界面还在时渲染层自己推进队列；界面销毁时由 END_HOOK（queue 模块）
+                // 接管下一首。hook 内部会判断窗口是否存在，两条路径都调用它。
+                self.call_end_hook();
+            }
+            StopKind::Aborted => {
+                // 解码错误 / 网络中断也会让 sink 变空。发 end 会让渲染层把整张列表
+                // 一路跳过去，必须发 error，交给渲染层的 error 分支处理。
+                self.emit(&json!({
+                    "type": "error",
+                    "message": "播放中断（解码或网络错误）",
+                }));
+                // 界面不在时仍触发 END_HOOK，让后台队列跳过这首坏歌继续往下播；
+                // 界面在时 hook 内发现窗口存在会直接返回，提示交给渲染层 error 分支。
+                self.call_end_hook();
+            }
+        }
+        self.dump_status(final_position);
+    }
+
+    /// 通知「一首歌结束」的回调；没有注册时什么都不做。
+    fn call_end_hook(&self) {
+        if let Some(hook) = END_HOOK.get() {
+            hook();
         }
     }
 
@@ -801,7 +883,7 @@ pub async fn audio_status(state: State<'_, Arc<AudioEngine>>) -> Result<Value, S
 
 #[cfg(test)]
 mod tests {
-    use super::probe_blocking;
+    use super::{classify_stop, probe_blocking, StopKind};
     use crate::audio::source::write_test_wav;
 
     /// `audio_probe` 是渲染层预加载必走的一步（preloadService 拿不到元数据就抛错，
@@ -838,5 +920,24 @@ mod tests {
         let err = probe_blocking("local:///C:/definitely-not-here/amp-probe-missing.flac")
             .expect_err("不存在的本地文件应报错");
         assert!(err.contains("本地音频文件不存在"), "错误文本: {err}");
+    }
+
+    /// 只有「时长已知且位置到结尾 1 秒内」才算自然播完；中途断掉不能发 end。
+    #[test]
+    fn classifies_natural_end_only_when_position_reaches_duration() {
+        assert_eq!(classify_stop(200.0, 200.0), StopKind::Finished);
+        // 1 秒容差边界：199.0 算播完，198.9 算中断。
+        assert_eq!(classify_stop(200.0, 199.0), StopKind::Finished);
+        assert_eq!(classify_stop(200.0, 198.9), StopKind::Aborted);
+        // 极短音频（比如提示音）整个落在容差里，不能被误判成解码失败。
+        assert_eq!(classify_stop(0.1, 0.05), StopKind::Finished);
+    }
+
+    /// 解码错误 / 网络中断的特征：位置远没到结尾，或时长根本未知。
+    #[test]
+    fn mid_song_abort_is_not_treated_as_end() {
+        assert_eq!(classify_stop(240.0, 30.0), StopKind::Aborted);
+        assert_eq!(classify_stop(240.0, 0.0), StopKind::Aborted);
+        assert_eq!(classify_stop(0.0, 120.0), StopKind::Aborted);
     }
 }

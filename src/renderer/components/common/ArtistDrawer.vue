@@ -79,7 +79,7 @@
         <n-tab-pane name="about" :tab="t('artist.description')">
           <div class="artist-description">
             <n-scrollbar style="max-height: 60vh">
-              <div class="description-content" v-html="artistInfo?.briefDesc"></div>
+              <div class="description-content">{{ artistBriefDescText }}</div>
             </n-scrollbar>
           </div>
         </n-tab-pane>
@@ -121,6 +121,21 @@ const activeTab = ref('songs');
 const artistInfo = ref<IArtist>();
 const songs = ref<any[]>([]);
 const albums = ref<any[]>([]);
+
+/**
+ * 歌手简介按纯文本渲染，不渲染 HTML。
+ * 上游接口的 briefDesc 可能带 `<br>` / `</p>` 之类的换行标签，这里先把它们
+ * 换成换行符、再剥掉其余标签，配合 CSS `white-space: pre-line` 保留段落换行，
+ * 既不会把远端 HTML 交给渲染层执行，也不会让标签原文出现在界面上。
+ */
+const artistBriefDescText = computed(() =>
+  (artistInfo.value?.briefDesc || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div)>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+);
 
 // 加载状态
 const songLoading = ref(false);
@@ -321,7 +336,7 @@ defineExpose({
 
   .artist-description {
     .description-content {
-      @apply text-sm leading-relaxed whitespace-pre-wrap;
+      @apply text-sm leading-relaxed whitespace-pre-line;
     }
   }
 }

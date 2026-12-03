@@ -251,10 +251,12 @@ fn resolve_song_url(
         .timeout(RESOLVE_TIMEOUT)
         .build()
         .map_err(|err| format!("创建 HTTP 客户端失败: {err}"))?;
-    let response = client
-        .get(&url)
-        .send()
-        .map_err(|err| format!("请求本地 API 失败: {err}"))?;
+    let response = client.get(&url).send().map_err(|err| {
+        format!(
+            "请求本地 API 失败: {}",
+            redact_url_secrets(&err.to_string())
+        )
+    })?;
     let body: Value = response
         .json()
         .map_err(|err| format!("解析本地 API 响应失败: {err}"))?;
@@ -275,6 +277,26 @@ fn truncate(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     text.chars().take(max_chars).collect::<String>() + "..."
+}
+
+/// 把字符串里 URL query 部分抹掉再进日志。
+///
+/// 后台解析播放地址时 cookie 是以 `&cookie=...` 拼进本地 API URL 的，而 reqwest 的错误
+/// Display 会带上完整 URL —— 直接打印就等于把 `MUSIC_U` 写进日志/控制台。
+fn redact_url_secrets(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('?') {
+        result.push_str(&rest[..pos + 1]);
+        rest = &rest[pos + 1..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}'))
+            .unwrap_or(rest.len());
+        result.push_str("<redacted>");
+        rest = &rest[end..];
+    }
+    result.push_str(rest);
+    result
 }
 
 /// 当前队列 + 内核播放状态的快照。
@@ -357,4 +379,13 @@ mod tests {
         assert_eq!(netease_id(&json!({ "id": 1, "source": "kuwo" })), None);
         assert_eq!(netease_id(&json!({ "id": null })), None);
     }
+}
+/// cookie 拼在 URL query 里时，错误信息进日志前必须把 query 抹掉。
+#[test]
+fn redact_url_secrets_strips_query() {
+    let raw = "error sending request for url (http://127.0.0.1:30489/song/url/v1?id=1&cookie=MUSIC_U%3Dabc): timed out";
+    let redacted = redact_url_secrets(raw);
+    assert!(!redacted.contains("MUSIC_U"), "cookie 没被抹掉: {redacted}");
+    assert!(redacted.contains("<redacted>"));
+    assert!(redacted.contains("timed out"));
 }

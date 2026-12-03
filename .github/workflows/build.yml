@@ -36,6 +36,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # auto-imports.d.ts / components.d.ts 被 .gitignore 忽略，只在 Vite 构建时由
+      # unplugin-auto-import / unplugin-vue-components 生成；干净 checkout 上先跑
+      # typecheck 会因缺这两个声明文件报 TS2688，所以必须先 build 再 typecheck。
+      - name: Build frontend (generates auto-imports.d.ts / components.d.ts)
+        run: pnpm build
+
       - name: Typecheck
         run: pnpm typecheck
 
@@ -52,8 +58,12 @@ jobs:
         shell: pwsh
         run: |
           $exe = "src-tauri/target/release/amp-tauri.exe"
-          Copy-Item $exe "Auralis.exe"
-          Compress-Archive -Path "Auralis.exe" -DestinationPath "Auralis-portable-win-x64.zip" -Force
+          $portable = "portable"
+          New-Item -ItemType Directory -Force $portable | Out-Null
+          Copy-Item $exe "$portable/Auralis.exe"
+          # 许可与归属文件必须跟便携包一起分发（安装包由 bundle.resources 自带这三份）
+          Copy-Item "LICENSE", "LICENSE.upstream", "NOTICE.md" $portable
+          Compress-Archive -Path "$portable/*" -DestinationPath "Auralis-portable-win-x64.zip" -Force
           Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe", "Auralis-portable-win-x64.zip" |
             ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
             Set-Content "SHA256SUMS.txt"

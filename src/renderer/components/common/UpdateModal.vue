@@ -113,6 +113,8 @@ import {
   createDefaultAppUpdateState
 } from '../../../shared/appUpdate';
 
+import { sanitizeReleaseNotesHtml } from './sanitizeHtml';
+
 marked.setOptions({ breaks: true, gfm: true });
 
 const { t } = useI18n();
@@ -149,10 +151,14 @@ const parsedReleaseNotes = computed(() => {
   if (!releaseNotes) return '';
 
   try {
-    return marked.parse(releaseNotes) as string;
+    // marked 默认原样输出 HTML，而 release notes 来自远端更新接口，必须先按白名单
+    // 净化再交给 v-html，否则 <img onerror> / <script> / javascript: 链接会在
+    // Tauri webview 里执行（净化规则见 ./sanitizeHtml.ts）。
+    return sanitizeReleaseNotesHtml(marked.parse(releaseNotes) as string);
   } catch (error) {
     console.error('Markdown 解析失败:', error);
-    return releaseNotes;
+    // 解析失败也不能把原始字符串直接交给 v-html，同样走一遍净化（最差退化为纯文本）。
+    return sanitizeReleaseNotesHtml(releaseNotes);
   }
 });
 

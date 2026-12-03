@@ -55,6 +55,29 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .decorations(false)
         .visible(false)
         .initialization_script(&script)
+        // 导航拦截：主窗口只允许停在应用自身的源上。
+        //
+        // 为什么需要：WebView2 里点一个站外链接（或页面里 location.href 改到外站）
+        // 会把主窗口本身导航走，界面变成外站、播放控制全没了，而且没有后退按钮
+        // 能保证回来。这里拦下非本地源，改交给系统浏览器打开，和 shim 里
+        // window.open 的处理保持一致。
+        .on_navigation(|url| {
+            if navigation_allowed(url) {
+                return true;
+            }
+            let external = url.to_string();
+            if matches!(url.scheme(), "http" | "https") {
+                // 不在 WebView 的导航回调里同步起进程，避免拖慢渲染线程。
+                std::thread::spawn(move || {
+                    if let Err(err) = crate::open_external_url(&external) {
+                        eprintln!("[window] 导航已拦下，但打开系统浏览器失败: {err}");
+                    }
+                });
+            } else {
+                println!("[window] 已拦截非 http(s) 导航: {external}");
+            }
+            false
+        })
         .on_page_load(|webview, payload| {
             println!("[page-load] {} {}", webview.label(), payload.url());
         })
@@ -76,6 +99,31 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let _ = window.set_focus();
     println!("[window] 主窗口已创建 {}x{}", width, height);
     Ok(window)
+}
+
+/// 主窗口允许的导航目标。
+///
+/// 白名单只有三类：
+///  - 生产环境的自定义协议源：WebView2 上是 `http://tauri.localhost`，
+///    其它平台是 `tauri://localhost`（两者都放行，按平台习惯走）；
+///  - dev 构建的 vite 源 `http://127.0.0.1:1420`（只在 debug 构建里放行，
+///    打包后不该出现这个源）；
+///  - `about:`（wry 内部的空白页导航）。
+fn navigation_allowed(url: &tauri::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    match url.scheme() {
+        "tauri" => host == "localhost",
+        "http" | "https" => {
+            // 生产：asset 协议在 Windows 上被映射成 http://tauri.localhost。
+            if host == "tauri.localhost" {
+                return true;
+            }
+            // dev：vite 开发服务器。只认调试构建，避免打包版被同机服务劫持。
+            cfg!(debug_assertions) && host == "127.0.0.1" && url.port() == Some(1420)
+        }
+        "about" => true,
+        _ => false,
+    }
 }
 
 fn attach_handlers(app: &AppHandle, window: &WebviewWindow) {

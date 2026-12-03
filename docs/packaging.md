@@ -1,6 +1,6 @@
 # 打包与发布准备
 
-> 状态：现行｜最后核验：2026-12-03｜取代：—
+> 状态：现行｜最后核验：2026-12-04｜取代：—
 > 本文记录 Windows 安装包的构建命令、产物、NSIS 安装/卸载行为、CSP 策略与尚未完成的发布项。
 > 实测数据来自 M8 在开发机上的 release 构建，环境见文末。
 
@@ -30,13 +30,16 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
 
 | 产物 | 路径 | 说明 |
 | --- | --- | --- |
-| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/Auralis_0.1.0_x64-setup.exe` | 分发用（大小待打包后回填，见第 7 节） |
+| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/Auralis_0.1.0_x64-setup.exe` | 分发用，约 5.2 MiB（见第 7 节） |
 | 主程序 | `src-tauri/target/release/amp-tauri.exe` | 免安装直接运行（仍需 WebView2） |
 | 前端产物 | `dist/` | 被嵌入 exe，不单独分发 |
 
 命名规则为 `<productName>_<version>_<arch>-setup.exe`，版本取自 `src-tauri/tauri.conf.json` 的 `version`
 （当前 `0.1.0`）。`productName` 为 `Auralis`，改名会连带影响安装目录、进程名与
 `%APPDATA%\com.amp.tauri` 之外的所有路径假设，发布前不要动。
+
+安装目录里的 exe 内部名仍是 `amp-tauri.exe`（注册表 `MainBinaryName` 也用它），但快捷方式、窗口标题与
+控制面板里显示的名字都是 `Auralis`。
 
 版本号目前写在三处，升级时要同步：`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`package.json`。
 
@@ -47,12 +50,12 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
 | 字段 | 取值 | 落点 |
 | --- | --- | --- |
 | `productName` | `Auralis` | 安装目录、快捷方式、进程名 |
-| `publisher` | `AMP` | 安装器 `MANUFACTURER`、注册表 `HKCU\Software\AMP`、控制面板发布者 |
+| `publisher` | `Auralis` | 安装器 `MANUFACTURER`、注册表 `HKCU\Software\Auralis\Auralis`、控制面板发布者 |
 | `copyright` | `Copyright (c) 2026 Auralis contributors. Interface: Alger Music Player (c) 2026 Alger, MIT.` | 安装器标题栏、exe 版本信息里的 LegalCopyright |
 | `category` | `Music` | 预留（Windows 安装包不直接使用，macOS/商店包会用到） |
 | `shortDescription` / `longDescription` | 见配置文件 | 安装包与商店元数据 |
 | `license` / `licenseFile` | 未设置 | NSIS 没有许可页；许可正文改用 `resources` 随安装包分发 |
-| `resources` | `../LICENSE.upstream`、`../NOTICE.md` | 安装到安装目录，卸载时一并删除 |
+| `resources` | `../LICENSE`、`../LICENSE.upstream`、`../NOTICE.md` | 三份都安装到安装目录，卸载时一并删除 |
 
 安装包**不包含**自动更新产物（`createUpdaterArtifacts` 未开启，也没有引入 `tauri-plugin-updater`）。
 
@@ -82,13 +85,13 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
 
 ## 5. 图标与托盘
 
-- `src-tauri/icons/**` 由 Tauri 官方命令从上游图标重新生成：
+- `src-tauri/icons/**` 由 Tauri 官方命令从本项目自有图标重新生成：
 
   ```powershell
-  pnpm tauri icon .upstream/build/icon.png
+  pnpm tauri icon branding/logo.svg
   ```
 
-  源图是上游仓库的 `build/icon.png`（512×512，MIT）；命令生成 32/64/128/128@2x/512 的 PNG、
+  源图是 `branding/logo.svg`（四色几何标，由项目所有者提供，不再使用上游 `build/icon.png`）；命令生成 32/64/128/128@2x/512 的 PNG、
   多尺寸 `icon.ico`（16/24/32/48/64/256 六帧）、`icon.icns` 与 Microsoft Store 方块图，
   并覆盖 `icons/android`、`icons/ios`（桌面构建不用，保留不影响打包）。
 - 托盘图标没有独立配置文件：`src-tauri/src/desktop/tray.rs` 用 `app.default_window_icon()`。
@@ -96,7 +99,7 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
   `icons/icon.ico` 写进 exe），所以换 `icon.ico` 就等于换托盘图标，不需要改 Rust 代码。
   生成的多尺寸 ico 让托盘在 100%/125%/150% 缩放下都能取到合适尺寸，不会用 256 图硬缩。
 - 安装器与卸载器图标显式指向 `icons/icon.ico`。
-- 运行时验证：任务栏/托盘图标应为上游播放器图标，而不是 Tauri 默认图标；Windows 11 托盘在
+- 运行时验证：任务栏/托盘图标应为 Auralis 自有几何标（不是上游图标，也不是 Tauri 默认图标）；Windows 11 托盘在
   200% 缩放下取 32px 帧。
 
 ## 6. CSP（内容安全策略）
@@ -128,7 +131,7 @@ Visual Studio 生成工具（MSVC + Windows SDK）、WebView2 运行时（Window
 禁 `file:`、禁 object/embed、禁外发表单），但挡不住向任意 HTTPS 域发请求。若能接受局域网/本地
 API 的已知域，可进一步把 `connect-src` 收成 `http://127.0.0.1:*` 加若干固定域，属于后续加固项。
 
-## 7. 本次实测（M8，2026-12-03）
+## 7. 本次实测（M8，2026-12-03；产物大小于 2026-12-04 复核）
 
 **打包结果：成功。**
 
@@ -136,11 +139,12 @@ API 的已知域，可进一步把 `connect-src` 收成 `http://127.0.0.1:*` 加
 | --- | --- |
 | 命令 | `$env:NSIS_PATH = "$env:TEMP\amp-nsis-tools\nsis-3.13"; pnpm tauri build` |
 | 耗时 | Vite 10.76 s + `cargo build --release` 3 min 23 s + NSIS 编译约 10 s（总计约 3.5 min，增量编译；首次全量约 8 min） |
-| 安装包 | `src-tauri\target\release\bundle\nsis\Auralis_0.1.0_x64-setup.exe`，5,474,222 字节（5.22 MiB） |
-| 主程序 | `src-tauri\target\release\amp-tauri.exe`，13,367,296 字节（12.75 MB，strip + lto 后） |
+| 安装包 | `src-tauri\target\release\bundle\nsis\Auralis_0.1.0_x64-setup.exe`，5,474,511 字节（5.22 MiB） |
+| 主程序 | `src-tauri\target\release\amp-tauri.exe`，13,376,000 字节（约 12.75 MB，strip + lto 后） |
+| 安装后占用 | `%LOCALAPPDATA%\Auralis\` 实测 13,459,964 字节（约 12.8 MB；安装器 `EstimatedSize` 13144 KB） |
 | 安装包版本信息 | FileVersion/ProductVersion `0.1.0`、ProductName `Auralis`、Copyright 见 `tauri.conf.json`；CompanyName 留空（Tauri 未把 `publisher` 写进 exe 资源，只写进 NSIS 展示信息） |
 | Rust 警告数 | 0（release 编译无 warning） |
-| 界面产物 | `dist/` 共约 1.5 MB（最大 chunk 654 kB 为上游既有代码） |
+| 界面产物 | `dist/` 共约 7.3 MB（remixicon 的 SVG/字体约 4.5 MB 占大头，最大 JS chunk 约 650 kB 为上游既有代码） |
 
 打包前预检：`cargo clippy --all-targets -- -D warnings` 通过；`cargo fmt --check` 已修（`main.rs` 一行换行）；
 `pnpm build` 通过（只有上游既有 chunk 体积警告）；`pnpm typecheck` 通过。
@@ -170,8 +174,9 @@ API 的已知域，可进一步把 `connect-src` 收成 `http://127.0.0.1:*` 加
 
 - **未做代码签名**：没有购买代码签名证书，安装包首次运行会触发 SmartScreen「未知发布者」提示；
   正式分发前需要签名（SignPath/SignTool + 证书），并在 `bundle.windows` 里配置证书信息。
-- **未在干净机器上实际安装/卸载**：本机只做了构建与产物检查，没有运行安装器（避免改动本机环境）。
-  安装/卸载行为按 Tauri 官方 NSIS 模板核对，实际安装仍需一次真机验证。
+- **未做干净的安装/卸载回归**：本机安装过一次（`%LOCALAPPDATA%\Auralis\`、开始菜单与桌面快捷方式、
+  控制面板卸载项都在，见第 7 节），但没在干净机器或虚拟机里验证首次安装、卸载残留与「删除应用数据」选项，
+  仍需一次真机回归。
 - **未做自动更新安装**：没引入 `tauri-plugin-updater`，`createUpdaterArtifacts` 保持关闭；
   应用内只做到「检查 + 下载安装包」，安装要手动跑。
 - **未做增量/差量安装**：NSIS 安装包是全量包。

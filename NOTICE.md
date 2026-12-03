@@ -1,9 +1,9 @@
 # NOTICE — 归属与第三方组件声明
 
-> 状态：现行｜最后核验：2026-12-03｜取代：—
+> 状态：现行｜最后核验：2026-12-04｜取代：—
 
 本文件说明 Auralis 的代码来源、许可状态，以及随安装包分发的第三方组件与其许可证。
-安装包会把本文件与 `LICENSE.upstream` 一起装到应用目录，供最终用户查阅。
+安装包会把 `LICENSE`、`LICENSE.upstream` 与本文件三份一起装到应用目录，供最终用户查阅。
 
 ## 1. 代码来源与归属
 
@@ -74,7 +74,9 @@ Vite、TypeScript、Sass、Tailwind、vue-tsc 等只参与构建，不会打包�
 ## 4. 字体与图标
 
 - 界面图标来自 `remixicon`（Apache-2.0）与上游渲染层自带的 iconfont 字体，随上游 MIT 代码一并导入。
-- 应用图标、托盘图标、安装器图标由上游 `build/icon.png` 生成，版权归上游作者，MIT 许可。
+- 应用图标、托盘图标、安装器图标均由本项目自有图标生成：源图 `branding/logo.svg`（由项目所有者提供），
+  用 `pnpm tauri icon branding/logo.svg` 生成 `src-tauri/icons/**`，不再使用上游 `build/icon.png`；
+  图标版权归本项目，按本项目 `LICENSE`（MIT）分发。
 - 歌词、封面等用户内容版权归各自权利人，本项目只做本地展示与缓存，不主张任何权利。
 
 ## 5. 第三方服务

@@ -23,24 +23,100 @@
   const currentWindowLabel =
     (T && T.metadata && T.metadata.currentWindow && T.metadata.currentWindow.label) || 'main';
 
+  // 下面会把 console.error 换成「同时上报 Rust」的版本；先留一份原生的，
+  // 给 shim 自己的 IPC 失败日志用，避免日志→上报→失败→再打日志的死循环。
+  const nativeConsoleError = console.error.bind(console);
+
+  /* ------------------------------------------------------------------ */
+  /* 错误脱敏                                                            */
+  /* ------------------------------------------------------------------ */
+
+  // 上游把 axios 错误整对象交给 console.error，里面带着 config.params.cookie
+  //（即 MUSIC_U）与 URL query。任何要进控制台、日志文件或抛给页面的错误文本，
+  // 都先过一遍这里，避免把登录凭据带出去。
+  const SECRET_PATTERN =
+    /((?:MUSIC_U|__csrf|token|cookie|access_token|api[_-]?key)\s*[=:]\s*)([^&"'\s]{4,})/gi;
+
+  function redact(value) {
+    if (value === null || value === undefined) return value;
+    let text;
+    if (typeof value === 'string') {
+      text = value;
+    } else {
+      try {
+        text = JSON.stringify(value);
+      } catch (_) {
+        text = String(value);
+      }
+    }
+    return String(text)
+      .replace(SECRET_PATTERN, '$1<redacted>')
+      .replace(/([?&][^=&\s]+=)[^&\s"']{8,}/g, '$1<redacted>');
+  }
+
+  /** 把错误压成一行可读文本（已脱敏），日志与抛出的 Error 共用。 */
+  function describeError(err) {
+    if (err === null || err === undefined) return '未知错误';
+    let raw = err;
+    if (typeof err === 'object') {
+      raw = err.message || err.error || err.cause || err;
+      if (raw !== null && typeof raw === 'object') {
+        try {
+          raw = JSON.stringify(raw);
+        } catch (_) {
+          raw = String(raw);
+        }
+      }
+    }
+    return String(redact(raw === undefined || raw === null ? String(err) : raw)).slice(0, 500);
+  }
+
   /* ------------------------------------------------------------------ */
   /* 基础调用                                                            */
   /* ------------------------------------------------------------------ */
 
+  /** 原始 Tauri invoke：不吞错，由调用方决定怎么处理。 */
+  function rawInvoke(cmd, args) {
+    if (!hasTauri) return Promise.resolve(null);
+    return T.invoke(cmd, args === undefined ? {} : args);
+  }
+
+  /**
+   * 内部基础调用（事件注册 / shim 自检上报等）：失败只记日志、返回 null。
+   * 这些调用没有业务方在等结果，抛出去只会变成一堆 unhandledrejection。
+   */
   function invoke(cmd, args) {
     if (!hasTauri) return Promise.resolve(null);
-    return T.invoke(cmd, args === undefined ? {} : args).catch((err) => {
-      console.warn('[amp-shim] invoke failed:', cmd, err);
+    return rawInvoke(cmd, args).catch((err) => {
+      nativeConsoleError('[amp-shim] invoke 失败:', cmd, describeError(err));
       return null;
     });
   }
 
+  /**
+   * ipcRenderer.send 的替代。Electron 里 send 没有返回值，调用方不可能兜底，
+   * 所以失败只记一条脱敏日志（至少不要静默吞掉）。
+   */
   function send(channel, ...args) {
-    void invoke('ipc_send', { channel: channel, args: args });
+    if (!hasTauri) return;
+    rawInvoke('ipc_send', { channel: channel, args: args }).catch((err) => {
+      nativeConsoleError('[amp-shim] send 失败:', channel, describeError(err));
+    });
   }
 
+  /**
+   * ipcRenderer.invoke 的替代。失败必须 reject：上游大量
+   * `try { await invoke() } catch` 的兜底逻辑只有真收到错误才会生效，
+   * 以前失败返回 null 让这些 catch 全成了死代码。
+   */
   function invokeChannel(channel, ...args) {
-    return invoke('ipc_invoke', { channel: channel, args: args });
+    if (!hasTauri) return Promise.resolve(null);
+    return rawInvoke('ipc_invoke', { channel: channel, args: args }).catch((err) => {
+      const message = describeError(err);
+      // 留一条脱敏日志方便排障，再把错误抛给业务方。
+      console.warn('[amp-shim] 通道调用失败:', channel, message);
+      throw new Error('[amp-shim] ' + channel + ': ' + message);
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -147,6 +223,52 @@
         console.debug('[amp-shim] sendSync 未处理:', channel, args);
         return '';
     }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 外链：Electron 的 window.open 在 wry 里没有新窗口，会被静默丢弃       */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * 只放行 http/https 并转给 Rust 的 `open-external`（系统默认浏览器打开）。
+   *
+   * 为什么不用 wry 的 new-window 处理器：上游「前往上游仓库」「作者主页」这类
+   * 按钮直接调 window.open(url)，wry 没有注册新窗口回调时会把请求丢掉，
+   * 表现为点了没反应；而 Tauri 里也不应该为外链再开一个 Tauri 窗口。
+   * 返回 null 与原生 window.open 被拦截时的行为一致（调用点都没用返回值）。
+   */
+  function ampOpenExternal(url) {
+    const raw = typeof url === 'string' ? url : url && url.href ? String(url.href) : '';
+    const href = raw.trim();
+
+    if (/^https?:\/\//i.test(href)) {
+      // 失败只记日志：window.open 的调用方不会 await，抛出去就是 unhandledrejection。
+      void invokeChannel('open-external', href).catch((err) => {
+        console.error('[amp-shim] 打开外链失败:', describeError(err));
+      });
+      return null;
+    }
+
+    // 空地址 / about:blank 是上游偶尔用来占位的写法，Tauri 里没有对应窗口，直接忽略。
+    if (href === '' || href === 'about:blank') {
+      return null;
+    }
+
+    // file: / javascript: / 自定义协议一律不交给系统：那等于把任意协议处理器当执行入口。
+    console.warn('[amp-shim] 拒绝 window.open 非 http(s) 地址:', String(redact(href)).slice(0, 200));
+    return null;
+  }
+
+  // 用 defineProperty 覆盖而不是直接赋值：严格模式下给只读访问器赋值会抛错，
+  // 这里失败也只是退化成原生 window.open（外链点了没反应），不该影响其它 shim 能力。
+  try {
+    Object.defineProperty(window, 'open', {
+      value: ampOpenExternal,
+      writable: true,
+      configurable: true
+    });
+  } catch (err) {
+    console.warn('[amp-shim] 覆盖 window.open 失败:', describeError(err));
   }
 
   /* ------------------------------------------------------------------ */
@@ -273,11 +395,16 @@
   let reported = 0;
   const MAX_REPORTS = 20;
 
+  // 脱敏工具在文件开头统一定义（invoke / send 的失败日志与这里共用同一套规则）。
   function reportError(kind, message, extra) {
     if (reported >= MAX_REPORTS) return;
     reported += 1;
     void invoke('ui_error', {
-      err: { kind: kind, message: String(message).slice(0, 1000), extra: extra || null }
+      err: {
+        kind: kind,
+        message: String(redact(message)).slice(0, 1000),
+        extra: extra ? String(redact(extra)).slice(0, 300) : null
+      }
     });
   }
 
@@ -289,19 +416,26 @@
     reportError('unhandledrejection', (reason && (reason.stack || reason.message)) || String(reason));
   });
 
-  const originalConsoleError = console.error.bind(console);
+  // 重入保护：业务代码的 console.error 会触发 reportError → invoke('ui_error')，
+  // 上报本身失败时走的是 nativeConsoleError，这里再把开关兜住一层，防止互相触发。
+  let reportingConsoleError = false;
   console.error = function (...args) {
-    try {
-      reportError(
-        'console.error',
-        args
-          .map((a) => (a && a.stack ? a.stack : typeof a === 'object' ? JSON.stringify(a) : String(a)))
-          .join(' ')
-      );
-    } catch (_) {
-      /* 忽略 */
+    if (!reportingConsoleError) {
+      reportingConsoleError = true;
+      try {
+        reportError(
+          'console.error',
+          args
+            .map((a) => (a && a.stack ? a.stack : typeof a === 'object' ? JSON.stringify(a) : String(a)))
+            .join(' ')
+        );
+      } catch (_) {
+        /* 忽略 */
+      } finally {
+        reportingConsoleError = false;
+      }
     }
-    originalConsoleError(...args);
+    nativeConsoleError(...args);
   };
 
   function probe() {
