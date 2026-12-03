@@ -2,6 +2,7 @@ node_modules/
 dist/
 .upstream/
 src-tauri/target/
+src-tauri/target-*/
 src-tauri/gen/
 src-tauri/binaries/
 *.local

@@ -4,6 +4,10 @@ mod api_server;
 mod audio;
 mod bootstrap;
 mod desktop;
+mod ext;
+mod ipc_util;
+mod media;
+mod source;
 mod webview_ext;
 
 use std::collections::HashSet;
@@ -277,11 +281,17 @@ fn ipc_send(
         }
         "disable-shortcuts" => desktop::shortcuts::disable(),
         "enable-shortcuts" => desktop::shortcuts::enable(&window.app_handle().clone()),
-        "set-ignore-mouse" => {
-            // 歌词窗鼠标穿透：M5 接。
-            log_unknown(&state, "send", channel.as_str());
+        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力）。
+        other => {
+            let app = window.app_handle().clone();
+            let handled = desktop::lyric::handle_send(&app, state.inner(), other, &args)
+                || media::handle_send(&app, state.inner(), other, &args)
+                || ext::handle_send(&app, state.inner(), other, &args)
+                || source::handle_send(&app, state.inner(), other, &args);
+            if !handled {
+                log_unknown(&state, "send", other);
+            }
         }
-        other => log_unknown(&state, "send", other),
     }
 }
 
@@ -378,9 +388,20 @@ fn ipc_invoke(
             Value::Null
         }
         "get-remote-control-config" => Value::Null,
+        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力）。
         other => {
-            log_unknown(&state, "invoke", other);
-            Value::Null
+            let app = window.app_handle().clone();
+            let result = desktop::lyric::handle_invoke(&app, state.inner(), other, &args)
+                .or_else(|| media::handle_invoke(&app, state.inner(), other, &args))
+                .or_else(|| ext::handle_invoke(&app, state.inner(), other, &args))
+                .or_else(|| source::handle_invoke(&app, state.inner(), other, &args));
+            match result {
+                Some(value) => value,
+                None => {
+                    log_unknown(&state, "invoke", other);
+                    Value::Null
+                }
+            }
         }
     }
 }
@@ -522,6 +543,11 @@ fn main() {
                 eprintln!("[tray] 初始化失败: {err}");
             }
             desktop::shortcuts::init(&handle);
+            // 各功能域的初始化：歌词窗事件、下载/曲库目录、扩展与更新状态。
+            desktop::lyric::init(&handle);
+            media::init(&handle);
+            ext::init(&handle);
+            source::init(&handle);
             desktop::window::create_main_window(&handle)?;
 
             println!(

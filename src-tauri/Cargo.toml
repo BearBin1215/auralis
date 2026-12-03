@@ -25,6 +25,18 @@ tower-http = { version = "0.6", features = ["cors"] }
 windows-core = "0.62"
 windows-future = "0.3"
 windows = { version = "0.62", features = ["Win32_System_LibraryLoader"] }
+# 本地曲库元数据（mp3/flac/m4a/wav 标签与内嵌封面）
+lofty = "0.22"
+# 下载与曲库目录遍历
+walkdir = "2"
+# 扩展音源 / 缓存签名与编码
+base64 = "0.22"
+urlencoding = "2"
+sha1 = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+# 原生文件夹选择对话框（下载目录 / 曲库目录）
+rfd = { version = "0.15", default-features = false }
 
 [profile.dev]
 incremental = true

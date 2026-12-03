@@ -1,3 +1,4 @@
+pub mod lyric;
 pub mod shortcuts;
 pub mod smtc;
 pub mod tray;
