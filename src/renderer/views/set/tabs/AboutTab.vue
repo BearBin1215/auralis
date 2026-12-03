@@ -12,6 +12,9 @@
           <i class="ri-information-line mr-1"></i>
           {{ appUpdateState.errorMessage || t('settings.about.messages.checkError') }}
         </div>
+        <div class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+          {{ t('settings.about.upstreamVersion') }}
+        </div>
       </template>
       <template #action>
         <div class="flex items-center gap-2 flex-wrap">
@@ -21,21 +24,28 @@
           <s-btn v-if="updateInfo.hasUpdate" variant="primary" @click="openReleasePage">
             {{ t('settings.about.gotoUpdate') }}
           </s-btn>
-          <s-btn v-if="hasManualUpdateFallback" variant="ghost" @click="openManualUpdatePage">
-            {{ t('settings.about.manualUpdate') }}
-          </s-btn>
         </div>
       </template>
     </setting-item>
 
     <setting-item
-      :title="t('settings.about.author')"
-      :description="t('settings.about.authorDesc')"
+      :title="t('settings.about.relationTitle')"
+      :description="t('settings.about.relationDesc')"
+    />
+
+    <setting-item
+      :title="t('settings.about.licenseTitle')"
+      :description="t('settings.about.licenseDesc')"
+    />
+
+    <setting-item
+      :title="t('settings.about.upstreamTitle')"
+      :description="t('settings.about.upstreamDesc')"
       clickable
-      @click="openAuthor"
+      @click="openUpstream"
     >
-      <s-btn @click.stop="openAuthor">
-        <i class="ri-github-line mr-1"></i>{{ t('settings.about.gotoGithub') }}
+      <s-btn @click.stop="openUpstream">
+        <i class="ri-github-line mr-1"></i>{{ t('settings.about.gotoUpstream') }}
       </s-btn>
     </setting-item>
   </setting-section>
@@ -143,16 +153,10 @@ const openReleasePage = () => {
   window.open(updateInfo.value.releaseInfo?.html_url || setData.value.authorUrl);
 };
 
-const openManualUpdatePage = async () => {
-  if (isElectron) {
-    await window.api.openAppUpdatePage();
-    return;
-  }
 
-  window.open(updateInfo.value.releaseInfo?.html_url || setData.value.authorUrl);
-};
 
-const openAuthor = () => {
+// AMP-PATCH: 只保留上游项目的出处链接（MIT 归属），不再提供「官网下载/点个 star」这类推广入口。
+const openUpstream = () => {
   window.open(setData.value.authorUrl);
 };
 

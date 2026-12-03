@@ -1,10 +1,10 @@
 <template>
   <div class="login-page">
-    <div class="phone-login" :class="setAnimationClass('animate__fadeInDown')">
+    <div class="phone-login">
       <div class="bg"></div>
       <div class="content">
         <!-- Tab导航 -->
-        <div class="login-tabs" :class="setAnimationClass('animate__fadeInUp')">
+        <div class="login-tabs">
           <div
             v-for="tab in loginTabs"
             :key="tab.key"
@@ -19,20 +19,15 @@
         <!-- 登录内容区域 -->
         <div class="login-content">
           <!-- 过渡动画包装器 -->
-          <transition
-            name="login-content"
-            mode="out-in"
-            enter-active-class="animate__animated animate__fadeIn"
-            leave-active-class="animate__animated animate__fadeOut"
-          >
+          <transition name="login-content" mode="out-in">
             <!-- 二维码登录组件 -->
-            <div v-if="activeMode === LoginMode.QR && !isTransitioning" key="qr" class="phone">
+            <div v-if="activeMode === LoginMode.QR" key="qr" class="phone">
               <qr-login @login-success="handleLoginSuccess" @login-error="handleLoginError" />
             </div>
 
             <!-- 手机号登录 -->
             <div
-              v-else-if="activeMode === LoginMode.PHONE && !isTransitioning"
+              v-else-if="activeMode === LoginMode.PHONE"
               key="phone"
               class="phone"
             >
@@ -59,7 +54,7 @@
 
             <!-- UID登录组件 -->
             <div
-              v-else-if="activeMode === LoginMode.UID && !isTransitioning"
+              v-else-if="activeMode === LoginMode.UID"
               key="uid"
               class="phone"
             >
@@ -68,7 +63,7 @@
 
             <!-- Cookie登录组件 -->
             <div
-              v-else-if="activeMode === LoginMode.COOKIE && !isTransitioning"
+              v-else-if="activeMode === LoginMode.COOKIE"
               key="token"
               class="phone"
             >
@@ -91,7 +86,6 @@ import CookieLogin from '@/components/login/CookieLogin.vue';
 import QrLogin from '@/components/login/QrLogin.vue';
 import UidLogin from '@/components/login/UidLogin.vue';
 import { useUserStore } from '@/store/modules/user';
-import { setAnimationClass } from '@/utils';
 
 defineOptions({
   name: 'Login'
@@ -112,8 +106,6 @@ const userStore = useUserStore();
 
 // 当前激活的登录模式
 const activeMode = ref<LoginMode>(LoginMode.QR);
-// 用于控制内容切换动画
-const isTransitioning = ref(false);
 
 // 登录选项配置
 const loginTabs = computed(() => [
@@ -155,15 +147,10 @@ const loginPhone = async () => {
 
 // 切换登录模式（带动画效果）
 const switchToMode = (mode: LoginMode) => {
+  // AMP-PATCH: 上游先置空内容、等 150ms 再切、再等 50ms 恢复，叠加 animate.css 后
+  // 一次切 tab 要 0.8s 且中间有空白帧，看着卡。这里直接切换，交给 CSS 过渡。
   if (mode === activeMode.value) return;
-
-  isTransitioning.value = true;
-  setTimeout(() => {
-    activeMode.value = mode;
-    setTimeout(() => {
-      isTransitioning.value = false;
-    }, 50);
-  }, 150);
+  activeMode.value = mode;
 };
 
 // 通用登录成功处理
@@ -295,20 +282,22 @@ const handleLoginError = (error: string) => {
   }
 }
 
-/* 登录内容切换动画 */
+/* 登录内容切换动画：用 transform/opacity 过渡（合成器友好），不用 animate.css */
 .login-content-enter-active,
 .login-content-leave-active {
-  animation-duration: 0.3s;
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease;
 }
 
 .login-content-enter-from {
   opacity: 0;
-  transform: translateY(20px);
+  transform: translateY(6px);
 }
 
 .login-content-leave-to {
   opacity: 0;
-  transform: translateY(-20px);
+  transform: translateY(-4px);
 }
 
 .mobile {

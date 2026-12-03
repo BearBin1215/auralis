@@ -407,15 +407,19 @@ class AudioService {
     try {
       if (!('mediaSession' in navigator)) return;
 
-      const artists = track.ar
+      // AMP-PATCH: 上游假定 track.song / track.al 一定存在；本地音乐、外挂音源、
+      // 队列里裁剪过的歌曲对象都可能缺字段，这里全部按可选处理，别让播放链抛错。
+      const artists = track.ar?.length
         ? track.ar.map((a) => a.name)
-        : track.song.artists?.map((a) => a.name);
-      const album = track.al ? track.al.name : track.song.album.name;
-      const artwork = ['96', '128', '192', '256', '384', '512'].map((size) => ({
-        src: `${track.picUrl}?param=${size}y${size}`,
-        type: 'image/jpg',
-        sizes: `${size}x${size}`
-      }));
+        : (track.song?.artists?.map((a) => a.name) ?? []);
+      const album = track.al?.name ?? track.song?.album?.name ?? '';
+      const artwork = track.picUrl
+        ? ['96', '128', '192', '256', '384', '512'].map((size) => ({
+            src: `${track.picUrl}?param=${size}y${size}`,
+            type: 'image/jpg',
+            sizes: `${size}x${size}`
+          }))
+        : [];
       const metadata = {
         title: track.name || '',
         artist: artists ? artists.join(',') : '',

@@ -722,12 +722,15 @@ const syncIndexFromKernelTime = (timeSecs: number) => {
 };
 
 let kernelSyncTimer: number | null = null;
+/** 最近一次内核进度（秒）；收到新歌词时用它立刻重算当前行，别等下一次轮询。 */
+let lastKernelTime = 0;
 
 const pollKernelStatus = async () => {
   try {
     const status = await tauriInternals.invoke('audio_status');
     // url 为空表示内核没在放任何东西：保留推送数据，别把界面清空。
     if (!status || typeof status.positionSecs !== 'number' || !status.url) return;
+    lastKernelTime = status.positionSecs;
     // 整体替换 dynamicData：它上面的 deep watch 负责校正插值基准，避免出现两份时间源。
     dynamicData.value = {
       ...dynamicData.value,
@@ -748,6 +751,21 @@ const startKernelSync = () => {
   // 150ms 足够跟住歌词行切换，又不会太费；行内进度仍由 requestAnimationFrame 插值。
   kernelSyncTimer = window.setInterval(pollKernelStatus, 150);
 };
+
+// 只放在开发构建里：排障时临时看歌词窗内部状态（定位「歌词一直滚动」这类问题）。
+if (import.meta.env.DEV) {
+  (window as any).__lyricDebug = () => ({
+    index: currentIndex.value,
+    times: staticData.value.lrcTimeArray?.length ?? 0,
+    lines: staticData.value.lrcArray?.length ?? 0,
+    now: dynamicData.value.nowTime,
+    actual: actualTime.value,
+    play: dynamicData.value.isPlay,
+    mode: displayMode.value,
+    height: containerHeight.value,
+    lastKernelTime
+  });
+}
 
 const stopKernelSync = () => {
   if (kernelSyncTimer) {
@@ -777,6 +795,11 @@ const handleDataUpdate = (parsedData: {
 
   // 根据数据类型处理
   if (parsedData.type === 'update') {
+    // AMP-PATCH: 内核轮询在跑时，时间与行索引只能用内核的。
+    // 否则主窗口每秒推来的旧 nowTime/nowIndex 会和内核抢时间源，当前行来回跳，
+    // 表现就是「歌词一直不停滚动」。
+    if (canPollKernel) return;
+
     // 增量更新，只更新动态数据
     dynamicData.value = {
       ...dynamicData.value,
@@ -799,6 +822,13 @@ const handleDataUpdate = (parsedData: {
     allTime: parsedData.allTime || 0,
     playMusic: parsedData.playMusic || ({} as SongResult)
   };
+
+  // AMP-PATCH: 有新歌词时先按内核当前进度把行号摆正（推送里的 nowTime/nowIndex 是主窗口的，
+  // 后台切歌或主窗口不在时并不可靠）。
+  if (canPollKernel) {
+    syncIndexFromKernelTime(lastKernelTime);
+    return;
+  }
 
   // 更新动态数据
   dynamicData.value = {

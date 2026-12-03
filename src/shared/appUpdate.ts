@@ -8,8 +8,9 @@ export const APP_UPDATE_STATUS = {
   error: 'error'
 } as const;
 
-export const APP_UPDATE_RELEASE_URL =
-  'https://github.com/algerkong/AlgerMusicPlayer/releases/latest';
+// AMP-PATCH: 上游默认指向它自己的 Electron 仓库；本项目没有发布仓库时留空，
+// 由 Rust 侧 `set.appUpdateRepo` 配置决定，避免「检查更新」导向上游安装包。
+export const APP_UPDATE_RELEASE_URL = '';
 
 export type AppUpdateStatus = (typeof APP_UPDATE_STATUS)[keyof typeof APP_UPDATE_STATUS];
 

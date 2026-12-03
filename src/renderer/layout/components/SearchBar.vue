@@ -1,7 +1,9 @@
 <template>
   <div class="flex items-center gap-2 pb-4 pr-4 pl-1">
     <!-- ── LEFT: Tabs（搜索展开时隐藏）─────────────── -->
-    <transition name="tab-slide">
+    <!-- AMP-PATCH: 展开时 tabs 的离场动画要「立即结束」：否则它还会占约 0.2s 宽度，
+         搜索框动画走到一半突然被让出的空间一撑，看起来像跳一下。收起时保留入场淡入。 -->
+    <transition name="tab-slide" :duration="{ enter: 200, leave: 0 }">
       <div
         v-if="!isSearchExpanded && !showBackButton"
         class="tabs-track flex-shrink-0"
@@ -63,12 +65,14 @@
             />
             <n-dropdown
               v-if="searchTypeOptions.length && isSearchExpanded"
-              trigger="hover"
+              trigger="click"
               :options="searchTypeOptions"
               @select="selectSearchType"
               @mousedown.prevent
             >
-              <div class="type-chip" @mousedown.prevent>
+              <!-- AMP-PATCH: 原来 trigger="hover" 且 chip 就在输入框里，鼠标划过搜索框右侧就会
+                   弹开类型菜单（误触）。改成点击展开，并阻止事件冒泡影响输入框焦点。 -->
+              <div class="type-chip" @mousedown.prevent @click.stop>
                 <span>{{
                   searchTypeOptions.find((i) => i.key === searchStore.searchType)?.label
                 }}</span>
@@ -190,7 +194,7 @@
             <i class="ri-refresh-line" /><span>{{ t('comp.searchBar.refresh') }}</span>
           </div>
           <div class="menu-sep" />
-          <div class="menu-row" @click="toGithubRelease">
+          <div class="menu-row">
             <i class="ri-github-fill" /><span>{{ t('comp.searchBar.currentVersion') }}</span>
             <span class="ver-chip ml-auto">{{ updateInfo.currentVersion }}</span>
             <n-tag v-if="updateInfo.hasUpdate" type="success" size="small" class="ml-1">New</n-tag>
@@ -199,12 +203,6 @@
       </div>
     </n-popover>
 
-    <!-- GitHub -->
-    <coffee :alipay-q-r="alipay" :wechat-q-r="wechat">
-      <button class="action-btn" @click="toGithub">
-        <i class="ri-github-fill" />
-      </button>
-    </coffee>
   </div>
 </template>
 
@@ -217,9 +215,6 @@ import { useRoute, useRouter } from 'vue-router';
 import { getSearchKeyword } from '@/api/home';
 import { getUserDetail } from '@/api/login';
 import { getSearchSuggestions } from '@/api/search';
-import alipay from '@/assets/alipay.png';
-import wechat from '@/assets/wechat.png';
-import Coffee from '@/components/Coffee.vue';
 import { SEARCH_TYPES, USER_SET_OPTIONS } from '@/const/bar-const';
 import { useDownloadStatus } from '@/hooks/useDownloadStatus';
 import { useZoom } from '@/hooks/useZoom';
@@ -229,7 +224,7 @@ import { useSearchStore } from '@/store/modules/search';
 import { useSettingsStore } from '@/store/modules/settings';
 import { useUserStore } from '@/store/modules/user';
 import { getImgUrl, isElectron } from '@/utils';
-import { checkUpdate, UpdateResult } from '@/utils/update';
+import { UpdateResult } from '@/utils/update';
 
 import config from '../../../../package.json';
 
@@ -446,10 +441,7 @@ watchEffect(() => {
 
 const restartApp = () => window.electron.ipcRenderer.send('restart');
 const toLogin = () => router.push('/user');
-const toGithub = () => window.open('http://donate.alger.fun/download', '_blank');
-const toGithubRelease = () => {
-  window.location.href = 'https://donate.alger.fun/download';
-};
+
 
 const isDark = computed({
   get: () => settingsStore.theme === 'dark',
@@ -479,19 +471,10 @@ const updateInfo = ref<UpdateResult>({
   currentVersion: config.version,
   releaseInfo: null
 });
-const checkForUpdates = async () => {
-  try {
-    const r = await checkUpdate(config.version);
-    if (r) updateInfo.value = r;
-  } catch (e) {
-    void e; // 更新检查失败时静默处理
-  }
-};
 
 onMounted(() => {
   loadHotSearch();
   loadPage();
-  checkForUpdates();
   isElectron && initZoomFactor();
 });
 </script>
@@ -585,18 +568,18 @@ onMounted(() => {
 }
 
 /* ── Search wrap ─────────────────────────────────────── */
+/* AMP-PATCH: 原来过渡 max-width: 240px → 9999px，像素值跨度过大导致"先窜到位再慢慢挪"的
+   卡顿感；改成两个状态 flex-basis 相同、只让 flex-grow 在 0 与 1 之间插值，展开就顺了。 */
 .search-wrap {
-  transition:
-    flex 0.3s cubic-bezier(0.4, 0, 0.2, 1),
-    max-width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: flex-grow 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .search-wrap--idle {
-  flex: 0 0 240px;
+  flex: 0 1 240px;
   max-width: 240px;
 }
 .search-wrap--open {
-  flex: 1 1 0%;
-  max-width: 9999px;
+  flex: 1 1 240px;
+  max-width: none;
 }
 
 .search-inner {

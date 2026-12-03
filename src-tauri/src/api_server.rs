@@ -56,7 +56,11 @@ pub fn start(config: &Value) -> Result<u16, String> {
         .allow_headers(Any);
 
     let app = Router::new()
-        .route("/song/url/v1", get(song_url_v1).layer(cors))
+        .route("/song/url/v1", get(song_url_v1).layer(cors.clone()))
+        // 扫码登录三个接口：Rust 版返回结构与渲染层期望的 Node 版不一致，这里补齐
+        .route("/login/qr/key", get(login_qr_key).layer(cors.clone()))
+        .route("/login/qr/create", get(login_qr_create).layer(cors.clone()))
+        .route("/login/qr/check", get(login_qr_check).layer(cors))
         .fallback_service(upstream)
         .layer(Extension(client));
 
@@ -111,6 +115,131 @@ fn br_for_level(level: &str) -> i64 {
         // hires / jyeffect / jymaster / sky 都按最高码率要
         _ => 1_900_000,
     }
+}
+
+/// 把 query string 解析成 `ncm-api-rs` 的 Query（cookie 单独摘出来）。
+fn query_from(raw: &Option<String>) -> Query {
+    let params: HashMap<String, String> = raw
+        .as_deref()
+        .and_then(|q| serde_urlencoded::from_str(q).ok())
+        .unwrap_or_default();
+    let mut query = Query::new();
+    for (k, v) in &params {
+        query.params.insert(k.clone(), v.clone());
+    }
+    if let Some(cookie) = params.get("cookie") {
+        query.cookie = Some(cookie.clone());
+    }
+    query
+}
+
+/// 覆盖 `/login/qr/key`。
+///
+/// 网易云原始接口返回平铺的 `{code, unikey}`，而渲染层照 Node 版写的是
+/// `response.data.data.unikey`，这里补一层 `data` 包装。
+async fn login_qr_key(
+    Extension(client): Extension<Arc<ApiClient>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = query_from(&raw);
+    match client.login_qr_key(&query).await {
+        Ok(resp) => {
+            let unikey = resp.body.get("unikey").cloned().unwrap_or(Value::Null);
+            let code = resp.body.get("code").cloned().unwrap_or(json!(200));
+            (
+                StatusCode::OK,
+                Json(json!({ "code": code, "data": { "unikey": unikey } })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            eprintln!("[api] /login/qr/key 失败: {e}");
+            (
+                StatusCode::OK,
+                Json(json!({ "code": 500, "msg": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// 覆盖 `/login/qr/create`：Rust 版只给登录 URL、`qrimg` 是空字符串，
+/// 这里用 qrcode 把 URL 画成 SVG data URL 塞回 `data.qrimg`，渲染层直接当图片用。
+async fn login_qr_create(
+    Extension(client): Extension<Arc<ApiClient>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = query_from(&raw);
+    match client.login_qr_create(&query).await {
+        Ok(resp) => {
+            let mut body = resp.body.clone();
+            let qrurl = body
+                .pointer("/data/qrurl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(data) = body.get_mut("data").and_then(Value::as_object_mut) {
+                data.insert("qrimg".to_string(), json!(qr_data_url(&qrurl)));
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(e) => {
+            eprintln!("[api] /login/qr/create 失败: {e}");
+            (
+                StatusCode::OK,
+                Json(json!({ "code": 500, "data": { "qrimg": "", "qrurl": "" } })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// 覆盖 `/login/qr/check`：`ncm-api-rs` 把登录 cookie 放在响应的 `cookie` 字段里，
+/// 渲染层读的是响应体里的 `cookie`，这里合并进 body（803 才算登录成功，带 cookie）。
+async fn login_qr_check(
+    Extension(client): Extension<Arc<ApiClient>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = query_from(&raw);
+    match client.login_qr_check(&query).await {
+        Ok(resp) => {
+            let mut body = resp.body.clone();
+            if !resp.cookie.is_empty() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("cookie".to_string(), json!(resp.cookie.join("; ")));
+                }
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(e) => {
+            eprintln!("[api] /login/qr/check 失败: {e}");
+            (
+                StatusCode::OK,
+                Json(json!({ "code": 500, "msg": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// 把登录 URL 画成二维码（SVG data URL，足够清晰且不用引入位图编码依赖）。
+fn qr_data_url(text: &str) -> String {
+    use base64::Engine as _;
+    if text.is_empty() {
+        return String::new();
+    }
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
+        return String::new();
+    };
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(240, 240)
+        .quiet_zone(true)
+        .build();
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(svg)
+    )
 }
 
 /// 覆盖 `/song/url/v1`。
