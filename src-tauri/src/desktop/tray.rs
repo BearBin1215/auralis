@@ -1,14 +1,17 @@
 //! 系统托盘：菜单、提示文字、点击切换窗口。
 //!
-//! 菜单里的播放/收藏动作沿用上游做法——发 `global-shortcut` 事件给渲染层，
-//! 队列与收藏逻辑留在 Vue 侧；只有「显示/隐藏」和「退出」由 Rust 直接处理。
+//! 菜单里的播放/收藏动作沿用上游做法——先发 `global-shortcut` 事件给渲染层；
+//! 界面被后台策略销毁后由 `dispatch_action` 接管（播放/暂停操作内核，
+//! 上一首/下一首用 `queue` 镜像的队列推进）。
+//! 「显示主窗口」「桌面歌词」「退出」由 Rust 直接处理，歌词项是勾选菜单，状态跟着
+//! 歌词窗是否真的存在走。
 
 use serde_json::{json, Value};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 
-use super::window;
+use super::{lyric, window};
 use crate::AppState;
 
 const TRAY_ID: &str = "amp-tray";
@@ -30,6 +33,7 @@ struct Labels {
     next: &'static str,
     favorite: &'static str,
     language: &'static str,
+    lyric: &'static str,
 }
 
 fn labels(language: &str) -> Labels {
@@ -43,6 +47,7 @@ fn labels(language: &str) -> Labels {
             next: "下一首",
             favorite: "收藏",
             language: "语言",
+            lyric: "桌面歌词",
         }
     } else {
         Labels {
@@ -54,6 +59,7 @@ fn labels(language: &str) -> Labels {
             next: "Next",
             favorite: "Favorite",
             language: "Language",
+            lyric: "Desktop lyrics",
         }
     }
 }
@@ -122,6 +128,16 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?)?;
+    // 桌面歌词开关：勾选状态跟着「歌词窗是否真的存在」走，关闭后由 lyric::close 触发重建菜单。
+    let lyric_item = CheckMenuItem::with_id(
+        app,
+        "toggle-lyric",
+        labels.lyric,
+        true,
+        lyric::is_open(app),
+        None::<&str>,
+    )?;
+    menu.append(&lyric_item)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(
         app,
@@ -185,6 +201,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "show" => window::show_main_window(app),
+        "toggle-lyric" => lyric::toggle(app),
         "prev" => emit_shortcut(app, "prevPlay"),
         "next" => emit_shortcut(app, "nextPlay"),
         "toggle-play" => emit_shortcut(app, "togglePlay"),

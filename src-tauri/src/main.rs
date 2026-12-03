@@ -103,6 +103,72 @@ fn set_store_value(state: &AppState, key: &str, value: Value) {
     }
 }
 
+/// 排障开关：AMP_DEBUG_IPC=1 时开放 debug-* 通道。
+fn debug_ipc_enabled() -> bool {
+    std::env::var("AMP_DEBUG_IPC")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// 把设置里的 WebView2 开关翻译成浏览器进程参数。
+///
+/// 必须在创建任何窗口之前调用：WebView2 只认进程启动时的环境变量，运行时改不了，
+/// 所以界面上的「禁用 GPU 加速」是「写配置 + 重启生效」的语义。
+fn apply_webview_flags(config: &Value) {
+    let gpu_enabled = config
+        .pointer("/set/enableGpuAcceleration")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if gpu_enabled {
+        return;
+    }
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    if existing.contains("--disable-gpu") {
+        return;
+    }
+    // 保留外部已传的参数（排障时可能带着 --remote-debugging-port）。
+    let merged = if existing.trim().is_empty() {
+        "--disable-gpu".to_string()
+    } else {
+        format!("{existing} --disable-gpu")
+    };
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+    println!("[webview] 已按配置禁用 GPU 加速");
+}
+
+/// `ipc_send` 兜底通道的作业队列。
+///
+/// 为什么不在原地处理：这些通道里有建窗口（桌面歌词窗、登录窗）、原生文件夹对话框、
+/// 删文件等操作。Tauri 的 `run_on_main_thread` 在界面线程上调用时会**直接嵌套执行**，
+/// 嵌套里再建窗口会把 WebView2 的消息泵卡死（实测整个界面挂住、invoke 永不返回）。
+/// 所以统一丢给一条专用线程按到达顺序处理：既不占界面线程，又保住「open-lyric 先于
+/// send-lyric」这类先后关系。
+type SendJob = (tauri::AppHandle, String, Value);
+
+static SEND_JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<SendJob>> = std::sync::OnceLock::new();
+
+fn send_jobs() -> &'static std::sync::mpsc::Sender<SendJob> {
+    SEND_JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SendJob>();
+        std::thread::Builder::new()
+            .name("amp-ipc-send".into())
+            .spawn(move || {
+                while let Ok((app, channel, args)) = rx.recv() {
+                    let state = app.state::<AppState>();
+                    let handled = desktop::lyric::handle_send(&app, state.inner(), &channel, &args)
+                        || media::handle_send(&app, state.inner(), &channel, &args)
+                        || ext::handle_send(&app, state.inner(), &channel, &args)
+                        || source::handle_send(&app, state.inner(), &channel, &args);
+                    if !handled {
+                        log_unknown(&state, "send", &channel);
+                    }
+                }
+            })
+            .expect("ipc_send 工作线程启动失败");
+        tx
+    })
+}
+
 fn log_unknown(state: &AppState, kind: &str, channel: &str) {
     let mut seen = match state.seen_unknown.lock() {
         Ok(g) => g,
@@ -281,29 +347,36 @@ fn ipc_send(
         }
         "disable-shortcuts" => desktop::shortcuts::disable(),
         "enable-shortcuts" => desktop::shortcuts::enable(&window.app_handle().clone()),
+        // 排障用：AMP_DEBUG_IPC=1 时开放，没有桌面操控授权也能验证「界面不在时的媒体键行为」。
+        "debug-dispatch" => {
+            if debug_ipc_enabled() {
+                if let Some(action) = ipc_util::str_at(&args, 0) {
+                    println!("[debug] dispatch {action}");
+                    desktop::dispatch_action(&window.app_handle().clone(), action);
+                }
+            } else {
+                println!("[debug] debug-dispatch 未开放（需要 AMP_DEBUG_IPC=1）");
+            }
+        }
         // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力）。
         other => {
-            let app = window.app_handle().clone();
-            let handled = desktop::lyric::handle_send(&app, state.inner(), other, &args)
-                || media::handle_send(&app, state.inner(), other, &args)
-                || ext::handle_send(&app, state.inner(), other, &args)
-                || source::handle_send(&app, state.inner(), other, &args);
-            if !handled {
-                log_unknown(&state, "send", other);
+            let job = (window.app_handle().clone(), other.to_string(), args.clone());
+            if send_jobs().send(job).is_err() {
+                eprintln!("[ipc] send 队列已关闭，丢弃通道 {other}");
             }
         }
     }
 }
 
 #[tauri::command]
-fn ipc_invoke(
+async fn ipc_invoke(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     channel: String,
     args: Option<Value>,
-) -> Value {
+) -> Result<Value, String> {
     let args = args.unwrap_or(Value::Null);
-    match channel.as_str() {
+    let value = match channel.as_str() {
         "is-window-maximized" => json!(window.is_maximized().unwrap_or(false)),
         "is-fullscreen" => json!(window.is_fullscreen().unwrap_or(false)),
         "toggle-fullscreen" => {
@@ -359,7 +432,6 @@ fn ipc_invoke(
             });
             Value::Null
         }
-        "app-update:get-state" => json!({ "status": "idle" }),
         "get-system-fonts" => json!(system_fonts()),
         "get-local-ip-addresses" => json!(local_ip_addresses()),
         "get-content-zoom" => {
@@ -387,23 +459,35 @@ fn ipc_invoke(
             }
             Value::Null
         }
-        "get-remote-control-config" => Value::Null,
-        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力）。
+        // 排障用：读渲染层推上来的当前歌曲（验证队列接管后托盘/媒体卡片信息是否跟着换）。
+        "debug-now-playing" => {
+            let song = state.now_playing.lock().ok().and_then(|slot| slot.clone());
+            let playing = state.playing.lock().map(|p| *p).unwrap_or(false);
+            json!({ "nowPlaying": song, "playing": playing })
+        }
+        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力 / 外挂音源）。
+        // 这些通道里可能有秒级的网络等待（外挂音源最多 3 个平台 × 8 秒预算）、
+        // 整目录扫描与磁盘清理，所以丢到阻塞线程池，别占着界面线程。
         other => {
             let app = window.app_handle().clone();
-            let result = desktop::lyric::handle_invoke(&app, state.inner(), other, &args)
-                .or_else(|| media::handle_invoke(&app, state.inner(), other, &args))
-                .or_else(|| ext::handle_invoke(&app, state.inner(), other, &args))
-                .or_else(|| source::handle_invoke(&app, state.inner(), other, &args));
-            match result {
-                Some(value) => value,
-                None => {
-                    log_unknown(&state, "invoke", other);
-                    Value::Null
-                }
-            }
+            let channel = other.to_string();
+            let args = args.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = app.state::<AppState>();
+                desktop::lyric::handle_invoke(&app, state.inner(), &channel, &args)
+                    .or_else(|| media::handle_invoke(&app, state.inner(), &channel, &args))
+                    .or_else(|| ext::handle_invoke(&app, state.inner(), &channel, &args))
+                    .or_else(|| source::handle_invoke(&app, state.inner(), &channel, &args))
+                    .unwrap_or_else(|| {
+                        log_unknown(&state, "invoke", &channel);
+                        Value::Null
+                    })
+            })
+            .await
+            .unwrap_or(Value::Null)
         }
-    }
+    };
+    Ok(value)
 }
 
 /// 排障用：查系统里当前媒体会话，确认 SMTC 是否上屏。
@@ -457,6 +541,8 @@ fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
         "audio": audio,
         "nowPlaying": now_playing,
         "playing": playing,
+        // 后台切歌发生在渲染层不在的时候，重建时以 Rust 的队列与索引为准。
+        "queue": desktop::queue::snapshot(app),
     });
 
     format!(
@@ -505,6 +591,7 @@ fn main() {
                 .unwrap_or_default();
 
             // 起本地 NCM API 服务；端口被占用时顺延并写回配置。
+            apply_webview_flags(&config);
             let api_port = api_server::start(&config)?;
             let saved_port = config
                 .pointer("/set/musicApiPort")

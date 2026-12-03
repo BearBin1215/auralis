@@ -13,7 +13,7 @@ pub fn list(args: &Value) -> &[Value] {
     args.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
-pub fn at<'a>(args: &'a Value, index: usize) -> Option<&'a Value> {
+pub fn at(args: &Value, index: usize) -> Option<&Value> {
     list(args).get(index)
 }
 
@@ -25,10 +25,12 @@ pub fn bool_at(args: &Value, index: usize) -> Option<bool> {
     at(args, index).and_then(Value::as_bool)
 }
 
+#[allow(dead_code)]
 pub fn f64_at(args: &Value, index: usize) -> Option<f64> {
     at(args, index).and_then(Value::as_f64)
 }
 
+#[allow(dead_code)]
 pub fn u64_at(args: &Value, index: usize) -> Option<u64> {
     at(args, index).and_then(Value::as_u64)
 }

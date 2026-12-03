@@ -4,29 +4,458 @@
 //! 销毁后歌词窗仍可独立存活，因此歌词数据与播放进度都以 Rust 内核为准。
 //!
 //! 通道处理入口固定在 [`handle_send`] / [`handle_invoke`]，由 `main.rs` 的兜底分支调用。
+//! 通道名与上游 `.upstream/src/main/lyric.ts` 完全一致，渲染层调用点不改。
 
-use serde_json::Value;
-use tauri::AppHandle;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use crate::AppState;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{
+    webview::PageLoadEvent, AppHandle, LogicalPosition, Manager, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 
-/// 歌词窗 label。
+use super::queue;
+use crate::ipc_util;
+use crate::{AppState, MAIN_LABEL};
+
+/// 歌词窗 label（窗口与 webview 同名）。
 pub const LYRIC_LABEL: &str = "lyric";
 
-/// 启动时初始化（恢复上次歌词窗位置、绑定窗口事件）。
+/// 默认 / 最小 / 最大尺寸，与上游 `lyric.ts` 一致（DIP）。
+const DEFAULT_WIDTH: f64 = 800.0;
+const DEFAULT_HEIGHT: f64 = 200.0;
+const MIN_WIDTH: f64 = 600.0;
+const MIN_HEIGHT: f64 = 200.0;
+const MAX_WIDTH: f64 = 1600.0;
+const MAX_HEIGHT: f64 = 800.0;
+
+/// 位置尺寸落盘节流（拖动/改尺寸事件很密集）。
+const SAVE_THROTTLE: Duration = Duration::from_millis(700);
+
+/// 与上游 electron-store 的 `lyricWindowBounds` 结构保持一致。
+///
+/// `displayId` 在 Electron 里是显示器的数字 id；Tauri 的 `Monitor` 没有数字 id，所以这里
+/// 存「`available_monitors()` 的下标」作为兼容字段，只在恢复时坐标失效（换了显示器布局）
+/// 的情况下用来挑回上次那块屏。老配置里是 Electron 的 id 也能反序列化（只是一个不匹配的下标）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LyricBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    #[serde(rename = "displayId", default, skip_serializing_if = "Option::is_none")]
+    display_id: Option<i64>,
+}
+
+/// 最近一次落盘时间（全局节流，歌词窗同一时刻只会有一个）。
+static LAST_SAVE: OnceLock<Mutex<Instant>> = OnceLock::new();
+
+fn last_save() -> &'static Mutex<Instant> {
+    LAST_SAVE.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(1)))
+}
+
+/// 拖动状态：原生拖动成功时后续 move/end 只做安全 no-op；
+/// 原生拖动失败时退回「按渲染层给的增量移动窗口」。
+#[derive(Debug, Clone, Default)]
+struct DragState {
+    native: bool,
+}
+
+static DRAG: OnceLock<Mutex<DragState>> = OnceLock::new();
+
+fn drag_state() -> &'static Mutex<DragState> {
+    DRAG.get_or_init(|| Mutex::new(DragState::default()))
+}
+
+/// 启动时初始化。
+///
+/// 歌词窗是懒创建的（用户点「桌面歌词」才建），启动时没有窗口事件可绑，
+/// 所以这里只留一个入口；恢复位置在 [`create_window`] 里做。
 pub fn init(_app: &AppHandle) {}
 
+/// 歌词窗是否已存在（托盘勾选状态与渲染层状态回填都用它）。
+pub fn is_open(app: &AppHandle) -> bool {
+    app.get_webview_window(LYRIC_LABEL).is_some()
+}
+
+/// 打开歌词窗：已存在就显示并聚焦，不存在就创建。
+pub fn open(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(LYRIC_LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        super::tray::refresh(app);
+        return;
+    }
+
+    // 建窗口必须在主线程；托盘/快捷键/SMTC 都可能从别的线程进来。
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if app_handle.get_webview_window(LYRIC_LABEL).is_some() {
+            return;
+        }
+        match create_window(&app_handle) {
+            Ok(_) => super::tray::refresh(&app_handle),
+            Err(err) => eprintln!("[lyric] 创建歌词窗失败: {err}"),
+        }
+    });
+}
+
+/// 关闭歌词窗：通知渲染层后销毁，并刷新托盘勾选。
+///
+/// 上游顺序是「先给歌词窗发 lyric-window-close，再给主窗口发 lyric-control-back 'close'
+/// 与 lyric-window-closed，最后销毁」。这里照做；两个窗口任一不存在都静默跳过。
+pub fn close(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(LYRIC_LABEL) else {
+        super::tray::refresh(app);
+        return;
+    };
+
+    emit_if_present(app, LYRIC_LABEL, "lyric-window-close", Value::Null);
+    emit_if_present(app, MAIN_LABEL, "lyric-control-back", json!("close"));
+    emit_if_present(app, MAIN_LABEL, "lyric-window-closed", Value::Null);
+
+    // 销毁前把最终位置落盘（拖动过程中可能还没到节流点）。
+    save_bounds(app, &window, true);
+    if let Err(err) = window.destroy() {
+        eprintln!("[lyric] 销毁歌词窗失败: {err}");
+    }
+    super::tray::refresh(app);
+}
+
+/// 托盘菜单开关：开着就关，关着就开。
+pub fn toggle(app: &AppHandle) {
+    if is_open(app) {
+        close(app);
+    } else {
+        open(app);
+    }
+}
+
 /// 处理 `ipcRenderer.send` 类通道；返回 `true` 表示已处理。
-pub fn handle_send(_app: &AppHandle, _state: &AppState, _channel: &str, _args: &Value) -> bool {
-    false
+pub fn handle_send(app: &AppHandle, _state: &AppState, channel: &str, args: &Value) -> bool {
+    match channel {
+        "open-lyric" => open(app),
+        "lyric-ready" => on_ready(app),
+        "send-lyric" => send_lyric(app, args),
+        "top-lyric" => {
+            if let Some(window) = app.get_webview_window(LYRIC_LABEL) {
+                let on_top = ipc_util::bool_at(args, 0).unwrap_or(true);
+                let _ = window.set_always_on_top(on_top);
+            }
+        }
+        "close-lyric" => close(app),
+        // 上游这两个通道的语义就是「鼠标进入歌词区 → 让窗口穿透」，照抄即可。
+        "mouseenter-lyric" => set_ignore_mouse(app, true),
+        "mouseleave-lyric" => set_ignore_mouse(app, false),
+        "set-ignore-mouse" => set_ignore_mouse(app, ipc_util::bool_at(args, 0).unwrap_or(false)),
+        "lyric-drag-start" => drag_start(app),
+        "lyric-drag-move" => drag_move(app, args),
+        "lyric-drag-end" => drag_end(app),
+        "control-back" => control_back(app, args),
+        // 队列镜像借道歌词域：main.rs 的兜底链只调 lyric/media/ext/source，
+        // 不允许改 main.rs，所以 queue:sync 在这里转交给 queue 模块。
+        "queue:sync" => queue::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null)),
+        _ => return false,
+    }
+    true
 }
 
 /// 处理 `ipcRenderer.invoke` 类通道；返回 `Some` 表示已处理。
 pub fn handle_invoke(
-    _app: &AppHandle,
+    app: &AppHandle,
     _state: &AppState,
-    _channel: &str,
+    channel: &str,
     _args: &Value,
 ) -> Option<Value> {
-    None
+    match channel {
+        // 渲染层重建后据此恢复「歌词窗是否开着」，否则主窗口会以为没开、不再推歌词。
+        "lyric:is-open" => Some(json!(is_open(app))),
+        // 队列真相：渲染层可主动查询（重建恢复主要靠初始化脚本里的同一份快照）。
+        "queue:state" => Some(queue::snapshot(app)),
+        _ => None,
+    }
+}
+
+/// 歌词页面加载完成：通知主窗口补发完整歌词，并确保窗口已显示。
+fn on_ready(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(LYRIC_LABEL) {
+        if !window.is_visible().unwrap_or(false) {
+            let _ = window.show();
+        }
+    }
+    emit_if_present(app, MAIN_LABEL, "lyric-window-ready", Value::Null);
+}
+
+/// 主窗口推来的歌词数据原样转给歌词窗（payload 是 JSON 字符串，别解析）。
+fn send_lyric(app: &AppHandle, args: &Value) {
+    let Some(payload) = ipc_util::at(args, 0).cloned() else {
+        return;
+    };
+    emit_if_present(app, LYRIC_LABEL, "receive-lyric", payload);
+}
+
+/// 鼠标穿透：Tauri 对应 `set_ignore_cursor_events`。
+fn set_ignore_mouse(app: &AppHandle, ignore: bool) {
+    if let Some(window) = app.get_webview_window(LYRIC_LABEL) {
+        if let Err(err) = window.set_ignore_cursor_events(ignore) {
+            eprintln!("[lyric] 设置鼠标穿透失败 ignore={ignore}: {err}");
+        }
+    }
+}
+
+/// 开始拖动：优先原生拖动（系统接管窗口移动，不经过渲染层逐帧算位置）。
+fn drag_start(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(LYRIC_LABEL) else {
+        return;
+    };
+    let native = window.start_dragging().is_ok();
+    if let Ok(mut state) = drag_state().lock() {
+        *state = DragState { native };
+    }
+    if !native {
+        println!("[lyric] 原生拖动不可用，退回按增量移动窗口");
+    }
+}
+
+/// 拖动中的增量移动：原生拖动下是安全 no-op（位置由系统接管，不能再叠加一次）。
+fn drag_move(app: &AppHandle, args: &Value) {
+    let manual = drag_state()
+        .lock()
+        .map(|state| !state.native)
+        .unwrap_or(false);
+    if !manual {
+        return;
+    }
+    let Some(window) = app.get_webview_window(LYRIC_LABEL) else {
+        return;
+    };
+    let delta = ipc_util::at(args, 0);
+    let dx = delta
+        .and_then(|value| value.get("deltaX"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let dy = delta
+        .and_then(|value| value.get("deltaY"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let Ok(position) = window.outer_position() else {
+        return;
+    };
+    let x = position.x as f64 / scale + dx;
+    let y = position.y as f64 / scale + dy;
+    let _ = window.set_position(LogicalPosition::new(x, y));
+    save_bounds(app, &window, false);
+}
+
+/// 拖动结束：清状态并强制落盘一次。
+fn drag_end(app: &AppHandle) {
+    if let Ok(mut state) = drag_state().lock() {
+        *state = DragState::default();
+    }
+    if let Some(window) = app.get_webview_window(LYRIC_LABEL) {
+        save_bounds(app, &window, true);
+    }
+}
+
+/// 歌词窗控制按钮的回报：主窗口在就原样转给主窗口；不在就直接驱动桌面动作。
+fn control_back(app: &AppHandle, args: &Value) {
+    let Some(command) = ipc_util::str_at(args, 0) else {
+        return;
+    };
+    if app.get_webview_window(MAIN_LABEL).is_some() {
+        ipc_util::emit_to(app, MAIN_LABEL, "lyric-control-back", json!(command));
+        return;
+    }
+    // 界面销毁后由 Rust 接管：上一首/下一首走 queue 的后台队列推进。
+    match command {
+        "playpause" => super::dispatch_action(app, "togglePlay"),
+        "prev" => super::dispatch_action(app, "previoustrack"),
+        "next" => super::dispatch_action(app, "nexttrack"),
+        other => println!("[lyric] 界面不在，忽略歌词窗控制命令 {other}"),
+    }
+}
+
+/// 创建歌词窗并接上事件。
+fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let saved = saved_bounds(app);
+    let width = saved
+        .as_ref()
+        .map(|bounds| bounds.width.clamp(MIN_WIDTH, MAX_WIDTH))
+        .unwrap_or(DEFAULT_WIDTH);
+    let height = saved
+        .as_ref()
+        .map(|bounds| bounds.height.clamp(MIN_HEIGHT, MAX_HEIGHT))
+        .unwrap_or(DEFAULT_HEIGHT);
+
+    let script = {
+        let state = app.state::<AppState>();
+        crate::build_init_script(app, &state)
+    };
+
+    let window = WebviewWindowBuilder::new(
+        app,
+        LYRIC_LABEL,
+        WebviewUrl::App("index.html#/lyric".into()),
+    )
+    .title("AMP Lyric")
+    .inner_size(width, height)
+    .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(true)
+    .visible(false)
+    .initialization_script(&script)
+    .on_page_load(|window, payload| {
+        println!("[page-load] {} {}", window.label(), payload.url());
+        // 页面加载完成再显示：透明窗先显示容易闪一下底色。
+        if payload.event() == PageLoadEvent::Finished {
+            let _ = window.show();
+        }
+    })
+    .build()?;
+
+    if let Some(saved) = &saved {
+        if position_on_screen(app, saved.x, saved.y) {
+            let _ = window.set_position(LogicalPosition::new(saved.x, saved.y));
+        } else if let Some(monitor) = saved
+            .display_id
+            .and_then(|id| usize::try_from(id).ok())
+            .and_then(|index| app.available_monitors().ok()?.into_iter().nth(index))
+        {
+            // 坐标失效（显示器布局变了）时，优先回到上次所在的那块屏并居中。
+            center_on_monitor(&window, &monitor, width, height);
+        } else {
+            let _ = window.center();
+        }
+    } else {
+        let _ = window.center();
+    }
+
+    attach_handlers(app, &window);
+    println!("[lyric] 歌词窗已创建 {width}x{height}");
+    Ok(window)
+}
+
+/// 窗口事件：位置/尺寸落盘、关闭兜底、销毁后刷新托盘。
+fn attach_handlers(app: &AppHandle, window: &WebviewWindow) {
+    let app_handle = app.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            // 歌词窗无标题栏，正常关闭走 close-lyric；这里兜底（Alt+F4 等）走同一套通知。
+            api.prevent_close();
+            close(&app_handle);
+        }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            if let Some(window) = app_handle.get_webview_window(LYRIC_LABEL) {
+                save_bounds(&app_handle, &window, false);
+            }
+        }
+        WindowEvent::Destroyed => {
+            println!("[lyric] 歌词窗已销毁");
+            super::tray::refresh(&app_handle);
+        }
+        _ => {}
+    });
+}
+
+/// 读配置里的位置尺寸；字段缺失或解析失败按「没有记录」处理。
+fn saved_bounds(app: &AppHandle) -> Option<LyricBounds> {
+    let state = app.state::<AppState>();
+    let config = state.config_copy();
+    serde_json::from_value(config.get("lyricWindowBounds")?.clone()).ok()
+}
+
+/// 把当前窗口位置尺寸写进 config.json 的 `lyricWindowBounds`。
+fn save_bounds(app: &AppHandle, window: &WebviewWindow, force: bool) {
+    if !force {
+        let Ok(mut last) = last_save().lock() else {
+            return;
+        };
+        if last.elapsed() < SAVE_THROTTLE {
+            return;
+        }
+        *last = Instant::now();
+    } else if let Ok(mut last) = last_save().lock() {
+        *last = Instant::now();
+    }
+
+    let Some(next) = capture_bounds(app, window) else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    state.mutate_config(|config| {
+        config["lyricWindowBounds"] = json!(next);
+    });
+}
+
+/// 取窗口的逻辑坐标与尺寸（DIP，与上游 electron-store 一致）。
+///
+/// `displayId` 在 Electron 里是显示器的数字 id；Tauri 的 Monitor 没有数字 id，所以这里
+/// 存「`available_monitors()` 里的下标」作为兼容字段——它只在坐标失效时用来挑回上次那块屏。
+fn capture_bounds(app: &AppHandle, window: &WebviewWindow) -> Option<LyricBounds> {
+    let scale = window.scale_factor().ok()?;
+    let size = window.inner_size().ok()?;
+    let position = window.outer_position().ok()?;
+    let display_id = window.current_monitor().ok().flatten().and_then(|current| {
+        let current_position = *current.position();
+        let current_name = current.name().cloned();
+        app.available_monitors().ok().and_then(|monitors| {
+            monitors
+                .iter()
+                .position(|monitor| {
+                    *monitor.position() == current_position
+                        && monitor.name().cloned() == current_name.clone()
+                })
+                .and_then(|index| i64::try_from(index).ok())
+        })
+    });
+    Some(LyricBounds {
+        x: position.x as f64 / scale,
+        y: position.y as f64 / scale,
+        width: size.width as f64 / scale,
+        height: size.height as f64 / scale,
+        display_id,
+    })
+}
+
+/// 在指定显示器的工作区里居中（恢复时坐标失效的兜底）。
+fn center_on_monitor(window: &WebviewWindow, monitor: &tauri::Monitor, width: f64, height: f64) {
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let left = area.position.x as f64 / scale;
+    let top = area.position.y as f64 / scale;
+    let area_width = area.size.width as f64 / scale;
+    let area_height = area.size.height as f64 / scale;
+    let x = left + (area_width - width) / 2.0;
+    let y = top + (area_height - height) / 2.0;
+    let _ = window.set_position(LogicalPosition::new(x, y));
+}
+
+/// 坐标是否还落在某块显示器里（允许 50px 容差，和上游 `lyric.ts` 的 ±50 判断一致）。
+fn position_on_screen(app: &AppHandle, x: f64, y: f64) -> bool {
+    let Ok(monitors) = app.available_monitors() else {
+        return false;
+    };
+    monitors.iter().any(|monitor| {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let left = area.position.x as f64 / scale;
+        let top = area.position.y as f64 / scale;
+        let right = left + area.size.width as f64 / scale;
+        let bottom = top + area.size.height as f64 / scale;
+        x >= left - 50.0 && x < right + 50.0 && y >= top - 50.0 && y < bottom + 50.0
+    })
+}
+
+/// 目标窗口存在才发事件：后台策略下主窗口可能已被销毁，`emit_to` 会报错刷日志。
+fn emit_if_present(app: &AppHandle, label: &str, channel: &str, payload: Value) {
+    if app.get_webview_window(label).is_some() {
+        ipc_util::emit_to(app, label, channel, payload);
+    }
 }

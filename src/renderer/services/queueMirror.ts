@@ -1,0 +1,126 @@
+/**
+ * 播放队列镜像（AMP-PATCH）
+ *
+ * 界面被后台策略销毁后，托盘与系统媒体键的上一首/下一首由 Rust 接管；那边不知道
+ * 播放列表，所以这里把「歌曲列表 + 当前索引 + 音质档位 + 登录 cookie」同步过去
+ * （通道 queue:sync）。Rust 侧存在进程级静态变量里，跟窗口生命周期无关；
+ * 界面重建后本模块会立刻重新同步一次，覆盖旧快照。
+ *
+ * 挂在渲染层 store 的现有状态上（不新建 store），只在队列/当前曲目/音质变化时发。
+ */
+import { watch } from 'vue';
+
+import { usePlayerCoreStore } from '@/store/modules/playerCore';
+import { usePlaylistStore } from '@/store/modules/playlist';
+import { useSettingsStore } from '@/store/modules/settings';
+import type { SongResult } from '@/types/music';
+import { isElectron } from '@/utils';
+
+/** 每次切歌都发整个列表，大字段必须先裁掉，否则 IPC 明显拖慢切歌。 */
+const HEAVY_FIELDS = [
+  'lyric',
+  'song',
+  'playMusicUrl',
+  'backgroundColor',
+  'primaryColor'
+] as const;
+
+/** 合并短时间内的多次变化（切歌会同时改索引和当前歌曲）。 */
+const SYNC_DELAY_MS = 400;
+
+let started = false;
+let timer: ReturnType<typeof setTimeout> | null = null;
+let lastSerialized = '';
+
+/**
+ * 只保留 Rust 后台切歌需要的字段（id/name/picUrl/ar/al/source/dt），
+ * 与上游持久化时的 minifySong 思路一致。
+ */
+const exportSong = (song: SongResult): Record<string, unknown> => {
+  const copy: Record<string, unknown> = { ...song };
+  for (const key of HEAVY_FIELDS) {
+    delete copy[key];
+  }
+  return copy;
+};
+
+/** 取队列快照并发送；内容没变就不重复发。 */
+const flush = (
+  playlist: ReturnType<typeof usePlaylistStore>,
+  playerCore: ReturnType<typeof usePlayerCoreStore>,
+  settings: ReturnType<typeof useSettingsStore>
+) => {
+  timer = null;
+
+  const songs = (playlist.playList || []).map(exportSong);
+
+  // 当前播放歌曲可能来自播放列表之外的入口（日推点播等），按 id 反查一次，
+  // 让 Rust 的「下一首」从真实位置往后走。
+  let index = playlist.playListIndex ?? 0;
+  const currentId = playerCore.playMusic?.id;
+  if (currentId !== undefined && currentId !== null) {
+    const found = songs.findIndex((song) => String(song.id) === String(currentId));
+    if (found !== -1) index = found;
+  }
+  if (songs.length === 0) index = 0;
+  else index = Math.max(0, Math.min(index, songs.length - 1));
+
+  const cookie = localStorage.getItem('token') || '';
+  const payload: Record<string, unknown> = {
+    songs,
+    index,
+    level: settings.setData?.musicQuality || 'higher'
+  };
+  // 没登录就不带 cookie 字段（空串对 Rust 没意义）。
+  if (cookie) payload.cookie = cookie;
+
+  const serialized = JSON.stringify(payload);
+  if (serialized === lastSerialized) return;
+  lastSerialized = serialized;
+
+  try {
+    // 与上游调用点一致：走 shim 转成的 ipc_send → Rust 兜底分支 → queue 模块。
+    (window as any).electron?.ipcRenderer?.send('queue:sync', payload);
+  } catch (error) {
+    console.warn('[queueMirror] 同步队列失败:', error);
+  }
+};
+
+/**
+ * 启动队列镜像。只能在主窗口初始化时调用一次（歌词窗不需要队列）。
+ */
+export const initQueueMirror = () => {
+  if (!isElectron || started) return;
+  started = true;
+
+  const playlist = usePlaylistStore();
+  const playerCore = usePlayerCoreStore();
+  const settings = useSettingsStore();
+
+  const schedule = () => {
+    if (timer) return;
+    timer = setTimeout(() => flush(playlist, playerCore, settings), SYNC_DELAY_MS);
+  };
+
+  watch(
+    [
+      // playList 是 shallowRef：替换和 triggerRef 都会触发；歌曲详情回填不会，但那份数据
+      // 对 Rust 只多不少（id/name/ar 已经在），不影响后台切歌。
+      () => playlist.playList,
+      () => playlist.playListIndex,
+      () => playerCore.playMusic?.id,
+      () => settings.setData?.musicQuality
+    ],
+    schedule,
+    { immediate: true }
+  );
+
+  // 窗口卸载前把最后状态发出去（界面销毁是异步的，尽力同步一次）。
+  window.addEventListener('pagehide', () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    flush(playlist, playerCore, settings);
+  });
+};

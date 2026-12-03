@@ -608,35 +608,131 @@ export const usePlayerCoreStore = defineStore(
 
     /**
      * 初始化播放状态
+     *
+     * 两种场景：
+     * - 冷启动：按持久化的 playMusic 重新解析播放地址并播放（原逻辑）。
+     * - 界面重建（后台策略销毁过）：Rust 内核可能已经播到别的歌，初始化脚本里的
+     *   `__AMP_BOOTSTRAP__.queue` / `audio` / `nowPlaying` 才是真相。此时以 Rust 的队列
+     *   索引为准恢复，并直接接管仍在播放的内核（不重新 audio_play），避免把后台切到的歌顶掉。
      */
     const initializePlayState = async () => {
       const { useSettingsStore } = await import('./settings');
       const settingStore = useSettingsStore();
 
-      if (playMusic.value && Object.keys(playMusic.value).length > 0) {
+      const boot = ((window as any).__AMP_BOOTSTRAP__ || {}) as any;
+      const kernelAudio = boot.audio || {};
+      const kernelSong = boot.nowPlaying as SongResult | undefined;
+      const queueSnapshot = boot.queue || {};
+      const queueSongs: SongResult[] = Array.isArray(queueSnapshot.songs)
+        ? (queueSnapshot.songs as SongResult[])
+        : [];
+      const hasKernelTrack = !!kernelAudio.url;
+
+      // Rust 侧队列比 localStorage 新（界面销毁期间后台可能已经切歌）：
+      // 索引以 Rust 为准；列表内容对不上时同步覆盖，保证恢复后上一首/下一首和 Rust 一致。
+      let targetSong: SongResult | null = null;
+      if (queueSongs.length > 0) {
+        const index = Math.max(
+          0,
+          Math.min(Number(queueSnapshot.index) || 0, queueSongs.length - 1)
+        );
+        targetSong = queueSongs[index];
         try {
-          console.log('恢复上次播放的音乐:', playMusic.value.name);
-          // AMP-PATCH: 后台策略可能销毁过界面，此时内核还在播，界面要按播放态恢复。
-          const kernelPlaying = !!(window as any).__AMP_BOOTSTRAP__?.audio?.playing;
-          const isPlaying = settingStore.setData.autoPlay || kernelPlaying;
-
-          // 本地音乐（local:// 协议）不需要重新获取 URL，保留原始路径
-          const isLocalMusic = playMusic.value.playMusicUrl?.startsWith('local://');
-
-          await handlePlayMusic(
-            {
-              ...playMusic.value,
-              isFirstPlay: true,
-              playMusicUrl: isLocalMusic ? playMusic.value.playMusicUrl : undefined
-            },
-            isPlaying
-          );
+          const { usePlaylistStore } = await import('./playlist');
+          const playlistStore = usePlaylistStore();
+          const sameList =
+            playlistStore.playList?.length === queueSongs.length &&
+            String(playlistStore.playList?.[index]?.id) === String(targetSong?.id);
+          if (!sameList) {
+            playlistStore.playList = queueSongs;
+          }
+          playlistStore.playListIndex = index;
         } catch (error) {
-          console.error('重新获取音乐链接失败:', error);
-          play.value = false;
-          isPlay.value = false;
-          playMusic.value = {} as SongResult;
-          playMusicUrl.value = '';
+          console.warn('按 Rust 队列恢复播放列表失败:', error);
+        }
+      }
+
+      // 内核正在放的这首就是要恢复的目标：绕过 handlePlayMusic，直接接管内核。
+      // handlePlayMusic 会重新解析 URL 并 audio_play 从 0 解码，把后台播放顶掉。
+      const adoptKernel =
+        hasKernelTrack &&
+        !!kernelSong &&
+        kernelSong.id !== undefined &&
+        (!targetSong || String(targetSong.id) === String(kernelSong.id));
+
+      if (adoptKernel && kernelSong) {
+        const song = { ...(targetSong || kernelSong) } as SongResult;
+        if (!song.playMusicUrl) {
+          song.playMusicUrl = kernelAudio.url;
+        }
+        const kernelPlaying = kernelAudio.playing === true;
+        playMusic.value = song;
+        playMusicUrl.value = kernelAudio.url as string;
+        setIsPlay(kernelPlaying);
+        document.title = 'AlgerMusic - ' + (song.name || '');
+
+        try {
+          // audioService 内部会识别「内核在播同一首」并接管，不会重启解码链。
+          const sound = (await audioService.play(kernelAudio.url, song, kernelPlaying)) as any;
+          if (sound) {
+            window.dispatchEvent(
+              new CustomEvent('audio-ready', {
+                detail: { sound, shouldPlay: kernelPlaying }
+              })
+            );
+          }
+        } catch (error) {
+          console.error('接管内核播放失败，退回重新解析播放:', error);
+          await handlePlayMusic({ ...song, isFirstPlay: true, playMusicUrl: undefined }, true);
+        }
+
+        // 歌词不跟随音频内核（内核只有声音）：后台切歌后这里补拉一次，
+        // 否则界面重建后显示的还是上一首的歌词。
+        if (!song.lyric || !(song.lyric as any)?.lrcTimeArray?.length) {
+          void (async () => {
+            try {
+              const { loadLrc } = useLyrics();
+              const lyrics = await loadLrc(song.id);
+              if (lyrics) {
+                playMusic.value.lyric = lyrics;
+                const { reloadLyricsForCurrentSong } = await import('@/hooks/MusicHook');
+                await reloadLyricsForCurrentSong();
+              }
+            } catch (error) {
+              console.warn('恢复歌词失败（不影响播放）:', error);
+            }
+          })();
+        }
+      } else {
+        // 冷启动 / 内核没有在放东西：原来的恢复逻辑。
+        const restoreSong =
+          targetSong ??
+          (playMusic.value && Object.keys(playMusic.value).length > 0 ? playMusic.value : null);
+        if (restoreSong) {
+          try {
+            console.log('恢复上次播放的音乐:', restoreSong.name);
+            // AMP-PATCH: 后台策略可能销毁过界面，此时内核还在播，界面要按播放态恢复。
+            const kernelPlaying = !!(boot.audio?.playing);
+            const isPlaying = settingStore.setData.autoPlay || kernelPlaying;
+
+            // 本地音乐（local:// 协议）不需要重新获取 URL，保留原始路径
+            const isLocalMusic = restoreSong.playMusicUrl?.startsWith('local://');
+
+            await handlePlayMusic(
+              {
+                ...restoreSong,
+                isFirstPlay: true,
+                playMusicUrl: isLocalMusic ? restoreSong.playMusicUrl : undefined
+              },
+              isPlaying
+            );
+          } catch (error) {
+            console.error('重新获取音乐链接失败:', error);
+            play.value = false;
+            isPlay.value = false;
+            playMusic.value = {} as SongResult;
+            playMusicUrl.value = '';
+          }
         }
       }
 

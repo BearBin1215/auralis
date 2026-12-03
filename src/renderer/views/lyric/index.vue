@@ -700,6 +700,62 @@ watch(
   }
 );
 
+// ===== AMP-PATCH: 歌词窗自己跟内核进度 =====
+// 上游是主窗口定时把 nowTime/nowIndex 推过来（MusicHook 的 sendLyricToWin）；主窗口在
+// 后台策略下会被销毁，那时歌词窗就冻住。这里直接轮询音频内核 audio_status，把
+// positionSecs 当作唯一时间基准；推送数据仍然只负责歌词文本与歌曲信息（内核里没有歌词）。
+// 拿不到内核状态（非 Tauri、内核没在放东西）时自动退回原来的推送时间。
+const tauriInternals: any = (window as any).__TAURI_INTERNALS__;
+const canPollKernel = !!(tauriInternals && typeof tauriInternals.invoke === 'function');
+
+/** 用内核秒数算当前歌词行（lrcTimeArray 单位是毫秒，与 actualTime 的秒不同）。 */
+const syncIndexFromKernelTime = (timeSecs: number) => {
+  const times = staticData.value.lrcTimeArray;
+  if (!times || times.length === 0) return;
+  const timeMs = timeSecs * 1000;
+  let index = 0;
+  for (let i = 0; i < times.length; i += 1) {
+    if (times[i] <= timeMs) index = i;
+    else break;
+  }
+  if (index !== currentIndex.value) currentIndex.value = index;
+};
+
+let kernelSyncTimer: number | null = null;
+
+const pollKernelStatus = async () => {
+  try {
+    const status = await tauriInternals.invoke('audio_status');
+    // url 为空表示内核没在放任何东西：保留推送数据，别把界面清空。
+    if (!status || typeof status.positionSecs !== 'number' || !status.url) return;
+    // 整体替换 dynamicData：它上面的 deep watch 负责校正插值基准，避免出现两份时间源。
+    dynamicData.value = {
+      ...dynamicData.value,
+      nowTime: status.positionSecs,
+      isPlay: status.playing === true && status.paused !== true
+    };
+    if (typeof status.durationSecs === 'number' && status.durationSecs > 0) {
+      staticData.value.allTime = status.durationSecs;
+    }
+    syncIndexFromKernelTime(status.positionSecs);
+  } catch {
+    // 内核短暂不可用（切歌时重建解码链）就跳过这一拍
+  }
+};
+
+const startKernelSync = () => {
+  if (!canPollKernel || kernelSyncTimer) return;
+  // 150ms 足够跟住歌词行切换，又不会太费；行内进度仍由 requestAnimationFrame 插值。
+  kernelSyncTimer = window.setInterval(pollKernelStatus, 150);
+};
+
+const stopKernelSync = () => {
+  if (kernelSyncTimer) {
+    window.clearInterval(kernelSyncTimer);
+    kernelSyncTimer = null;
+  }
+};
+
 // 修改数据更新处
 const handleDataUpdate = (parsedData: {
   type?: string;
@@ -782,10 +838,14 @@ onMounted(() => {
 
   // 通知主窗口歌词窗口已就绪，请求发送完整歌词数据
   windowData.electron.ipcRenderer.send('lyric-ready');
+
+  // 主窗口可能已经不在了：自己按内核进度推进歌词。
+  startKernelSync();
 });
 
 onUnmounted(() => {
   window.removeEventListener('resize', updateContainerHeight);
+  stopKernelSync();
 });
 
 const checkTheme = () => {

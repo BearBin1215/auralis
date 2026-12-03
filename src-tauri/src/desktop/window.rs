@@ -107,18 +107,29 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = window.set_focus();
         return;
     }
-    // 窗口可能已被后台策略销毁：回到主线程重建（托盘/快捷键/第二实例都可能从别的线程进来）。
+    // 窗口可能已被后台策略销毁：回到主线程重建。
+    //
+    // 这里必须先从当前线程跳出去再投递，不能直接 `run_on_main_thread`：
+    // Tauri 在界面线程上调用它时会**当场嵌套执行**，嵌套里再建 WebView2 窗口
+    // 会把消息泵锁死（实测从歌词窗发 restore-window、或点托盘「显示主窗口」
+    // 会让整个应用卡住、invoke 永不返回）。转一手线程后投递的是「排队任务」。
     let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if app_handle.get_webview_window(MAIN_LABEL).is_some() {
-            return;
-        }
-        if let Err(err) = create_main_window(&app_handle) {
-            eprintln!("[window] 重建主窗口失败: {err}");
-        } else {
-            println!("[window] 界面已重建");
-        }
-    });
+    std::thread::Builder::new()
+        .name("amp-rebuild-main".into())
+        .spawn(move || {
+            let app_for_closure = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                if app_for_closure.get_webview_window(MAIN_LABEL).is_some() {
+                    return;
+                }
+                if let Err(err) = create_main_window(&app_for_closure) {
+                    eprintln!("[window] 重建主窗口失败: {err}");
+                } else {
+                    println!("[window] 界面已重建");
+                }
+            });
+        })
+        .expect("重建主窗口线程启动失败");
 }
 
 /// 后台策略：销毁界面进程 / 挂起 / 常驻。
@@ -242,7 +253,10 @@ pub fn enter_mini_mode(app: &AppHandle) {
 
 /// 退出迷你模式，恢复进入前的窗口状态。
 pub fn exit_mini_mode(app: &AppHandle) {
+    // 窗口可能已被后台策略销毁（用户从托盘隐藏过），这时"恢复窗口"要先把它建回来，
+    // 否则从迷你播放条/歌词窗发 restore-window 会没有任何反应。
     let Some(window) = app.get_webview_window(MAIN_LABEL) else {
+        show_main_window(app);
         return;
     };
     let state = app.state::<AppState>();

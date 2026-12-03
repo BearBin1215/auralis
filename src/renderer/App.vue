@@ -31,6 +31,7 @@ import { checkLoginStatus } from '@/utils/auth';
 import { initAudioListeners, initMusicHook } from './hooks/MusicHook';
 import { audioService } from './services/audioService';
 import { initLxMusicRunner } from './services/LxMusicSourceRunner';
+import { initQueueMirror } from './services/queueMirror';
 import { isMobile } from './utils';
 import { useAppShortcuts } from './utils/appShortcuts';
 
@@ -135,10 +136,12 @@ if (isElectron && !isLyricWindow.value) {
 useAppShortcuts();
 
 onMounted(async () => {
-  playerStore.setIsPlay(false);
   if (isLyricWindow.value) {
+    // 歌词窗不持有播放状态：这里不能像主窗口一样把 playing 置 false，
+    // 否则会把 Rust 侧真实的播放状态（托盘菜单、系统媒体卡片都靠它）覆盖掉。
     return;
   }
+  playerStore.setIsPlay(false);
 
   // 检查网络状态，离线时自动跳转到本地音乐页面
   if (!navigator.onLine) {
@@ -154,6 +157,8 @@ onMounted(async () => {
 
   // 初始化 MusicHook，注入 playerStore
   initMusicHook(playerStore);
+  // 队列镜像：界面被后台策略销毁后，托盘/媒体键的上一首、下一首靠它。
+  initQueueMirror();
   // 初始化播放状态
   await playerStore.initializePlayState();
 

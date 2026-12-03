@@ -7,7 +7,7 @@ import { audioService } from '@/services/audioService';
 import type { usePlayerStore } from '@/store';
 import type { AmpSound } from '@/types/audio';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
-import { isElectron } from '@/utils';
+import { isElectron, isLyricWindow } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
 import { parseLyrics } from '@/utils/yrcParser';
 
@@ -776,6 +776,33 @@ export const sendLyricToWin = () => {
   }
 };
 
+/**
+ * 重新解析当前曲目的歌词并刷新 lrcArray / lrcTimeArray。
+ *
+ * 正常切歌由上面 `playMusic.id` 的 watch 驱动；这里给「界面重建接管内核、只补了
+ * lyric 字段而 id 没再变化」的场景用（后台切歌后 Rust 侧换歌，渲染层补拉歌词）。
+ */
+export const reloadLyricsForCurrentSong = async () => {
+  if (!playerStore) return;
+  const lyricData: any = playMusic.value?.lyric;
+  if (!lyricData) return;
+  try {
+    if (typeof lyricData === 'string') {
+      const parsed = await parseLyricsString(lyricData);
+      lrcArray.value = parsed.lrcArray;
+      lrcTimeArray.value = parsed.lrcTimeArray;
+    } else {
+      lrcArray.value = lyricData.lrcArray || [];
+      lrcTimeArray.value = lyricData.lrcTimeArray || [];
+    }
+    if (isElectron && isLyricWindowOpen.value) {
+      sendLyricToWin();
+    }
+  } catch (error) {
+    console.error('重新解析歌词失败:', error);
+  }
+};
+
 // 歌词同步定时器
 let lyricSyncInterval: any = null;
 
@@ -935,6 +962,34 @@ if (isElectron) {
   });
 }
 
+// 歌词窗事件：注册在模块级而不是 initAudioListeners 里。
+// 原因：initAudioListeners 只在「挂载时已经有歌曲」才被调用；托盘在没有歌曲时也能打开
+// 歌词窗，之后第一首歌开始播放时同样要把歌词推过去，所以这里常驻监听。
+if (isElectron && !isLyricWindow.value) {
+  window.api.onLyricWindowClosed(() => {
+    isLyricWindowOpen.value = false;
+  });
+  // 收到 ready 说明歌词窗确实开着（可能是托盘菜单打开的，本地状态还是 false），
+  // 先同步状态再推数据，否则这里永远不发、歌词窗一直是空的。
+  window.api.onLyricWindowReady(() => {
+    isLyricWindowOpen.value = true;
+    sendLyricToWin();
+  });
+  // AMP-PATCH: 主窗口重建时歌词窗可能还开着（后台策略只销毁主窗口）。
+  // 这里直接问 Rust 真实状态：否则 isLyricWindowOpen 一直是 false，
+  // 重建后的主窗口永远不会再给已有的歌词窗推歌词。
+  void windowData.electron.ipcRenderer
+    .invoke('lyric:is-open')
+    .then((open: boolean) => {
+      if (!open) return;
+      isLyricWindowOpen.value = true;
+      sendLyricToWin();
+    })
+    .catch(() => {
+      // 非 Tauri 环境或通道未注册，忽略
+    });
+}
+
 // 在组件挂载时设置监听器
 export const initAudioListeners = async () => {
   try {
@@ -969,19 +1024,6 @@ export const initAudioListeners = async () => {
 
     // 初始化音频监听器
     setupAudioListeners();
-
-    // 监听歌词窗口事件
-    if (isElectron) {
-      window.api.onLyricWindowClosed(() => {
-        isLyricWindowOpen.value = false;
-      });
-      // 歌词窗口 Vue 加载完成后，发送完整歌词数据
-      window.api.onLyricWindowReady(() => {
-        if (isLyricWindowOpen.value) {
-          sendLyricToWin();
-        }
-      });
-    }
 
     // 获取最新的音频实例
     const finalSound = audioService.getCurrentSound();
