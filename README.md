@@ -23,7 +23,7 @@ Auralis 把 Alger Music Player 的 Electron 主进程整个换成 Rust + Tauri 2
 Vue 3 渲染层（按 `docs/patches.md` 打了少量适配补丁）。这样做的直接收益是体积与内存：
 
 - 不再打包 Chromium，安装包约 5 MB；
-- 播放、EQ、下载、媒体键全部在 Rust 侧，隐藏到托盘时把 WebView 进程整个销毁，后台常驻只剩 ~61 MB；
+- 播放、EQ、下载、媒体键全部在 Rust 侧，隐藏到托盘时把 WebView 进程整个销毁，后台常驻降到 45–65 MB（实测 45.6 MB，播放不断）；
 - 界面被销毁或崩溃时音乐不中断，重新唤起后接管正在播放的内核，不从头重放。
 
 ## 功能
