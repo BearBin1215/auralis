@@ -32,12 +32,13 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "publisher": "AMP",
+    "publisher": "Auralis",
     "copyright": "Copyright (c) 2026 Auralis contributors. Interface: Alger Music Player (c) 2026 Alger, MIT.",
     "category": "Music",
     "shortDescription": "Auralis：基于 Alger Music Player 界面的 Tauri 桌面音乐播放器",
     "longDescription": "Auralis 是 Alger Music Player 的 Tauri 2 重写版（非上游官方发布）：界面与业务逻辑沿用上游 Vue 3 渲染层，播放内核与桌面外壳用 Rust 实现。支持本地 NCM API、在线播放与下载、本地曲库、桌面歌词、外挂音源、全局快捷键与系统媒体控制。",
     "resources": {
+      "../LICENSE": "LICENSE",
       "../LICENSE.upstream": "LICENSE.upstream",
       "../NOTICE.md": "NOTICE.md"
     },
