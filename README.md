@@ -3,7 +3,8 @@
 Alger Music Player（[algerkong/AlgerMusicPlayer](https://github.com/algerkong/AlgerMusicPlayer)，MIT）的 Tauri 版：
 界面与业务逻辑沿用上游 Vue 3 渲染层，Electron 主进程用 Rust + Tauri 2 重写。
 
-> 状态：M2（原生播放内核）完成。界面加载、本地 NCM API、搜索/首页数据、播放/暂停/跳转/音量/10 段 EQ/输出设备切换均已打通。
+> 状态：M4（桌面外壳与后台策略）完成。界面加载、本地 NCM API、播放内核、托盘/迷你模式/全局快捷键/窗口状态都已接通；
+> 隐藏到托盘默认销毁 WebView，后台占用约 61 MB 且播放不中断。
 > 界面与业务逻辑版权归上游作者所有，本项目按 MIT 协议保留其声明；仅个人自用。
 
 ## 已实现
@@ -12,8 +13,10 @@ Alger Music Player（[algerkong/AlgerMusicPlayer](https://github.com/algerkong/A
 - 本地 NCM API：内嵌 `ncm-api-rs`（127.0.0.1，端口顺延），覆盖不可用的 `/song/url/v1`
 - 播放内核（Rust）：HTTP Range 流式读取、symphonia 解码、cpal 输出、10 段均衡器、输出设备枚举/切换；
   渲染层 `audioService` 只是适配层，窗口隐藏或 WebView 崩溃都不会打断播放
+- 桌面外壳：托盘菜单、单实例、窗口状态记忆、迷你播放条、全局快捷键；
+  隐藏到托盘默认销毁 WebView（`set.backgroundMode` 可切 `suspend`/`keep`），重建后接管在播的内核
 
-未做：托盘与迷你模式、桌面歌词窗、下载与本地曲库、扩展音源、自动更新（M4–M7）。
+未做：桌面歌词窗、下载与本地曲库、扩展音源、系统媒体控制（SMTC）、自动更新（M5–M7）。
 
 ## 技术构成
 

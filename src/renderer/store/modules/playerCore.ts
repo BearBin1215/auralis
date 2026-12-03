@@ -616,7 +616,9 @@ export const usePlayerCoreStore = defineStore(
       if (playMusic.value && Object.keys(playMusic.value).length > 0) {
         try {
           console.log('恢复上次播放的音乐:', playMusic.value.name);
-          const isPlaying = settingStore.setData.autoPlay;
+          // AMP-PATCH: 后台策略可能销毁过界面，此时内核还在播，界面要按播放态恢复。
+          const kernelPlaying = !!(window as any).__AMP_BOOTSTRAP__?.audio?.playing;
+          const isPlaying = settingStore.setData.autoPlay || kernelPlaying;
 
           // 本地音乐（local:// 协议）不需要重新获取 URL，保留原始路径
           const isLocalMusic = playMusic.value.playMusicUrl?.startsWith('local://');

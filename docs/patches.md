@@ -19,6 +19,11 @@
 | 10 | `src/renderer/types/audio.d.ts` | 新增 `AmpSound`、`PreloadedTrack` 类型 | 适配层的类型契约 |
 | 11 | `src/renderer/hooks/MusicHook.ts`、`src/renderer/store/modules/playerCore.ts` | 只改类型引用：`Howl` → `AmpSound` / `PreloadedTrack`，逻辑不动 | 同上 |
 | 12 | `package.json` | 移除 `howler`、`tunajs`、`@types/howler` | 不再需要，减小打包体积 |
+| 13 | `src-tauri/assets/preload_shim.js` | `ipcRenderer.on` 回调改成 Electron 形状 `(event, payload)`；`window.api.onX` 包装器只传 payload | 上游监听器普遍写 `(_, value)`，之前只传一个参数会拿到 undefined |
+| 14 | `src/renderer/App.vue` | 记录并恢复上次路由（`amp-last-route`，`/mini` 不参与） | 后台策略销毁界面后重建要回到原页面 |
+| 15 | `src/renderer/store/modules/playerCore.ts` | `initializePlayState` 把 `bootstrap.audio.playing` 也算作恢复播放态 | 界面重建时内核还在播，界面不能显示暂停 |
+| 16 | `src/renderer/services/audioService.ts` | 重建后的第一次 `play()` 接管仍在播放的内核（不重新解码） | 避免界面重建把正在放的歌从头重放 |
+| 17 | `src/renderer/services/preloadService.ts` | 内核正在播同一首歌时复用其地址与时长，跳过探测请求 | 同上，省一次网络请求 |
 
 ## 待办补丁（后续里程碑）
 

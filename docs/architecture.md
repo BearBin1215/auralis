@@ -14,7 +14,7 @@
                 ▼                         ▼
 ┌──────────────────────────┐   ┌──────────────────────────────┐
 │ Rust 外壳（src-tauri）    │   │ 回环 NCM API 服务              │
-│  · 窗口/托盘/快捷键        │   │ （ncm-api-rs，默认 30488）     │
+│  · 托盘/快捷键/窗口状态     │   │ （ncm-api-rs，默认 30488）     │
 │  · 配置读写               │   └──────────────────────────────┘
 │  · 原生播放内核（M2）      │
 │  · 下载/扫描/WebDAV/更新   │
@@ -122,6 +122,59 @@ Rust 建窗时用 `WebviewWindowBuilder::initialization_script` 注入，执行�
 
 - `ui_probe`：加载 3 秒后上报标题、路由、`#app` 子节点数、DOM 节点数、首屏文本长度与样本。
 - `ui_error`：捕获 `window.error`、`unhandledrejection`、`console.error`，最多 20 条。
+
+## 桌面外壳（M4，`src-tauri/src/desktop/`）
+
+| 模块 | 职责 |
+| --- | --- |
+| `window.rs` | 主窗口创建/显示/隐藏、迷你模式、窗口状态记忆、后台策略（销毁 / 挂起 / 常驻） |
+| `tray.rs` | 托盘图标与菜单（当前歌曲、显示、上一首/播放暂停/下一首/收藏、语言、退出） |
+| `shortcuts.rs` | 全局快捷键：Electron 加速器 → Win32 `RegisterHotKey`，一条带消息泵的线程 |
+
+**窗口与退出语义**（沿上游 Electron 版）：
+
+- 标题栏关闭按钮由渲染层按 `set.closeAction` 决定：`minimize` → `mini-tray`（隐藏到托盘），
+  `close` → `quit-app`（退出）。`close-window` 通道同样按退出处理。
+- Alt+F4 / 系统关闭请求先被 `CloseRequested` 拦下，转成隐藏到托盘；只有 `quit` 会真正退出
+  （`RunEvent::ExitRequested` 里用 `prevent_exit` 把「最后一个窗口关闭」挡成「继续驻留」）。
+- 单实例：第二次启动通过 `tauri-plugin-single-instance` 把已有窗口叫出来，然后自己退出。
+
+**窗口状态**：存在 `config.json` 的 `windowState`（`width/height/x/y/isMaximized`，与上游
+electron-store 同名同形状），移动/缩放时节流写盘，隐藏时强制写一次；启动时按它恢复，位置不在
+任何显示器工作区内就居中。
+
+**迷你模式**：窗口压到 340×64（展开播放列表 340×400）、置顶、不可缩放、放到当前屏幕右上角；
+状态在 Rust 侧（`mini_mode` + `pre_mini`），同时给渲染层发 `mini-mode` 事件让路由切到 `/mini`。
+
+**后台策略**（`set.backgroundMode`，默认 `destroy`）：
+
+| 值 | 做法 | 实测（release，界面 1000×700） |
+| --- | --- | --- |
+| `destroy` | 隐藏 180 ms 后 `window.destroy()`，只留 Rust 进程与音频线程 | 587.5 → 60.9 MB 工作集（私有 469.6 → 20.9 MB） |
+| `suspend` | 隐藏后调用 WebView2 `SetIsVisible(false)+TrySuspend` | 约 550 MB（见 performance.md） |
+| `keep` | 只隐藏 | 约 620 MB |
+
+**界面重建与状态回填**：`destroy` 之后调用方（托盘、快捷键、第二实例）都会走
+`show_main_window`，发现窗口没了就在主线程重建。重建时的初始化脚本会带上当前内核状态：
+
+```json
+{ "audio": { "playing": true, "positionSecs": 85.2, "durationSecs": 271, "url": "…" },
+  "nowPlaying": { "id": 2668397359, "name": "晴天" }, "playing": true }
+```
+
+渲染层据此做三件事：`App.vue` 恢复到上次路由（`amp-last-route`）；`preloadService` 遇到同一首
+歌直接复用内核地址与时长，不再发探测请求；`audioService.play()` 在重建后的第一次调用里接管
+内核播放（不重新解码），位置从内核快照接上。`playerCore.initializePlayState` 也会把
+`bootstrap.audio.playing` 算进「恢复为播放态」，避免界面显示暂停而实际在响。
+
+**托盘菜单动作**：播放/上一首/下一首/收藏都发 `global-shortcut` 事件给渲染层（队列与收藏逻辑在
+Vue 侧）；「显示」「退出」「语言」由 Rust 直接处理。`update-current-song` / `update-play-state`
+通道把当前歌曲与播放状态同步到托盘，用于菜单文案与提示文字。
+
+**全局快捷键**：动作表与默认键沿用 `src/shared/shortcuts.ts`（7 个动作，4 个默认 global）。
+`shortcuts:get-config` / `shortcuts:validate` / `shortcuts:save` 三个通道按上游形状返回，
+设置页保存后重新注册并把 `update-app-shortcuts` 事件推回渲染层。`toggleWindow` 由 Rust 直接
+显示/隐藏窗口，其余动作转发给渲染层。
 
 ## 待定
 

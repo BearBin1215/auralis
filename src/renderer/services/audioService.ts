@@ -35,6 +35,24 @@ type KernelAudioEvent =
   | { type: 'end' }
   | { type: 'error'; message: string };
 
+/** 启动时 Rust 注入的内核快照（窗口被后台策略销毁后重建时用来接管播放）。 */
+interface BootstrapAudio {
+  playing?: boolean;
+  paused?: boolean;
+  positionSecs?: number;
+  durationSecs?: number;
+  url?: string | null;
+}
+
+interface BootstrapSnapshot {
+  audio?: BootstrapAudio;
+  nowPlaying?: { id?: string | number; [key: string]: unknown } | null;
+}
+
+function readBootstrap(): BootstrapSnapshot {
+  return ((window as any).__AMP_BOOTSTRAP__ || {}) as BootstrapSnapshot;
+}
+
 /** EQ 频段顺序，必须与内核约定一致 */
 const EQ_FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 
@@ -164,6 +182,9 @@ class AudioService {
 
   /** 播放请求序号，用于丢弃被新请求取代的旧加载链 */
   private playSequence = 0;
+
+  /** 重建后的第一次播放尝试是否已经检查过内核接管 */
+  private adoptChecked = false;
 
   private unlistenKernel: UnlistenFn | null = null;
 
@@ -616,6 +637,61 @@ class AudioService {
 
   // ==================== 播放控制 ====================
 
+  /**
+   * 接上仍在播放的内核（窗口重建场景）。
+   * 只在重建后第一次 play 时尝试，且歌曲 id 必须与内核记录的一致。
+   */
+  private tryAdoptKernel(track: SongResult | null): KernelAmpSound | null {
+    if (this.adoptChecked) return null;
+    this.adoptChecked = true;
+
+    const boot = readBootstrap();
+    const audio = boot.audio;
+    if (!audio || audio.playing !== true || !audio.url) {
+      return null;
+    }
+
+    const kernelId = boot.nowPlaying?.id;
+    const requestedId = (track as any)?.id;
+    if (kernelId !== undefined && requestedId !== undefined && String(kernelId) !== String(requestedId)) {
+      console.log('audioService: 内核在播的是另一首歌，走正常播放流程');
+      return null;
+    }
+
+    const sound = new KernelAmpSound(this, audio.url);
+    sound.stateValue = 'loaded';
+    sound.durationSecs = audio.durationSecs ?? 0;
+    sound.lastPositionSecs = audio.positionSecs ?? 0;
+
+    this.currentSound = sound;
+    this.currentTrack = track;
+    this.durationSecs = audio.durationSecs ?? 0;
+    this.basePositionSecs = audio.positionSecs ?? 0;
+    this.baseTimestamp = performance.now();
+    this.lastLocalSeekTimestamp = performance.now();
+    this.kernelPlaying = audio.paused !== true;
+    this.loading = false;
+    this.transitioning = false;
+
+    console.log('audioService: 接管仍在播放的内核', {
+      position: this.basePositionSecs,
+      duration: this.durationSecs,
+      playing: this.kernelPlaying
+    });
+
+    if (track) {
+      this.updateMediaSessionMetadata(track);
+    }
+    this.updateMediaSessionState(this.kernelPlaying);
+    this.emit('load');
+    if (this.kernelPlaying) {
+      this.emit('play');
+    } else {
+      this.emit('pause');
+    }
+    return sound;
+  }
+
   public play(
     url: string,
     track: SongResult,
@@ -627,6 +703,12 @@ class AudioService {
     if (this.currentSound && !url && !track) {
       this.currentSound.play();
       return Promise.resolve(this.currentSound);
+    }
+
+    // 界面被后台策略销毁过、内核还在播：直接接管，不重启解码链。
+    const adopted = this.tryAdoptKernel(track);
+    if (adopted) {
+      return Promise.resolve(adopted);
     }
 
     // 新播放请求：强制重置旧锁，确保不会被遗留锁阻塞

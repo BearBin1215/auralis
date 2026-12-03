@@ -177,3 +177,81 @@ PASS  停止后清空  {"sound":null,"playing":false}
 - 播放速率用 rodio 的 `Speed`（改声明采样率、由输出端重采样），变速时音高随之变化，
   与 HTMLAudioElement 的 `playbackRate` 行为一致；EQ 在变速前处理，频段中心不随速率漂移。
 - 每次跳转会重新建立 HTTP 连接（约 0.2–0.5 s），不是原地 seek。
+
+## M4 桌面外壳与后台策略（2026-12-03）
+
+**范围**：托盘（菜单/提示/点击）、关闭语义（隐藏到托盘 vs 退出）、单实例、窗口状态记忆、迷你模式、
+全局快捷键（原生 `RegisterHotKey`）、`mini-tray`/`mini-window`/`resize-*`/`update-play-state`/
+`update-current-song` 等通道接通、后台策略（默认隐藏即销毁 WebView）、界面重建与内核播放接管。
+同时修掉一个真实 bug：外层覆盖路由 `/song/url/v1` 没有 CORS 头，渲染层取播放地址时一直
+Network Error（之前只在命令行验证过接口）。
+
+**命令与结果**
+
+| 步骤 | 命令 | 结果 |
+| --- | --- | --- |
+| Rust 检查 | `cargo clippy --all-targets -- -D warnings` | 退出码 0 |
+| 单测 | `cargo test --bin amp-tauri` | `5 passed`（EQ 3 + 快捷键解析 2） |
+| 前端类型 | `pnpm typecheck` | 退出码 0 |
+| 前端构建 | `pnpm build` | 退出码 0 |
+
+**启动日志（`docs/logs/m4-dev.log`）**
+
+```
+[api] listening on http://127.0.0.1:30488
+[tray] 托盘已创建
+[shortcuts] 全局快捷键 期望 4 条，失败 0 条 []
+[window] 主窗口已创建 1200x780
+[amp] config=C:\Users\15716\AppData\Roaming\com.amp.tauri\config.json api_port=30488
+```
+
+**行为实测（CDP 驱动真实页面）**
+
+| 场景 | 结果 |
+| --- | --- |
+| 迷你模式 | `mini-window` 后 `innerWidth×innerHeight = 340×64`，路由 `#/mini`，store `isMiniMode=true` |
+| 展开播放列表 | `resize-mini-window(true)` → 340×400 |
+| 退出迷你 | `restore-window` → 回到 1200×780、路由 `#/`、`isMiniMode=false` |
+| 隐藏到托盘 | `mini-tray` → 窗口隐藏，随后 WebView2 进程数 0（销毁策略生效） |
+| 从托盘恢复 | 第二次启动单实例唤起：窗口重建、页面重新加载、内核播放未中断 |
+| 单实例 | 再启动一个进程 0.7 s 内退出，已有实例日志 `[single-instance] 已有实例在运行，唤起主窗口` |
+| 关闭即退出 | `close-window` 后 `amp-tauri` 进程数 0 |
+| 窗口状态记忆 | `resize-window 1000×700` → `config.json#windowState` 落盘；重启后日志 `[window] 主窗口已创建 1000x700` |
+| 快捷键配置往返 | `shortcuts:get-config` 返回 7 个动作；`shortcuts:validate` 对默认配置 `hasBlockingIssue=false`，把 togglePlay 改成 `Alt+F4` 后返回 `reason=reserved` |
+| 事件形状 | `global-shortcut` / `mini-mode` 监听器收到 `(event, payload)`，payload 正确 |
+
+**后台内存（窗口 1000×700，进程树工作集/私有）**
+
+| 状态 | 进程数 | 工作集 | 私有内存 |
+| --- | --- | --- | --- |
+| 可见 | 8（1 主进程 + 7 WebView2） | 587.5 MB | 469.6 MB |
+| 隐藏 + 销毁界面 | 1（只有 Rust 主进程） | 60.9 MB | 20.9 MB |
+
+**界面重建与播放接管（`docs/logs/audio-status-m4.json`）**
+
+```
+隐藏前内核 pos=12.87s playing=True
+隐藏后（WebView2 进程数 0）内核 pos=23.34s playing=True
+唤起后内核 pos=36.24s playing=True
+重建后页面：bootAudio.playing=true, bootSong="晴天 (原唱 周杰伦)",
+            adopted=true, soundPlaying=true, pos=36s, storePlay=true, hash=#/
+```
+
+**结论**：托盘、单实例、迷你模式、窗口状态、快捷键、关闭语义都按上游行为接通；
+「隐藏即销毁」把后台占用从 587 MB 压到 61 MB，且重建后界面直接接管正在播放的内核，不重放。
+
+**未验证**
+
+- 托盘菜单与图标的真实鼠标操作（需要桌面操控授权）、托盘右键菜单在不同 DPI/多屏下的表现。
+- 全局快捷键的实际按键触发：只验证到 `RegisterHotKey` 注册成功（4 条、0 失败），没有模拟按键。
+- 语言子菜单切换后渲染层文案是否实时刷新（事件已发，未逐语言点验）。
+- `set.backgroundMode` 的 `suspend` / `keep` 两个分支本轮没再复测（`suspend` 在 M2 前测过）。
+- 系统媒体控制（SMTC）与媒体键：内核在 Rust 侧，Chromium 的 mediaSession 拿不到音频，
+  原生 SMTC 集成留到 M4 下一片。
+
+**已知差异**
+
+- 托盘菜单只有中/英两套文案（上游五语言），其余语言回退英文。
+- 快捷键服务端校验覆盖「格式非法 / 同 scope 冲突 / 系统保留键」，没有实现上游的按键录制态差异逻辑。
+- 关闭后驻留期间若界面已被销毁，托盘菜单的上一首/下一首/收藏事件没有接收者（播放/暂停可直接走内核，
+  队列逻辑依赖渲染层），这条链路 M5 一起补。

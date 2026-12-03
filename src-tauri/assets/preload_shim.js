@@ -60,7 +60,9 @@
         if (!set) return;
         set.forEach((cb) => {
           try {
-            cb(payload);
+            // Electron 的监听器签名是 (event, ...args)，上游代码普遍写成 (_, value)，
+            // 所以这里补一个空事件对象再传 payload。
+            cb({}, payload);
           } catch (err) {
             console.error('[amp-shim] listener error:', channel, err);
           }
@@ -177,21 +179,21 @@
     ...win,
     // 上游 preload 里的通用 IPC 透传（带通道白名单），这里直接转给 Rust。
     invoke: (channel, ...args) => invokeChannel(channel, ...args),
-    onWindowMaximizedState: (cb) => onChannel('window-maximized-state', cb),
-    onWindowFullScreenState: (cb) => onChannel('window-fullscreen-state', cb),
+    onWindowMaximizedState: (cb) => onChannel('window-maximized-state', (_e, v) => cb(v)),
+    onWindowFullScreenState: (cb) => onChannel('window-fullscreen-state', (_e, v) => cb(v)),
     openLyric: () => send('open-lyric'),
     sendLyric: (data) => send('send-lyric', data),
     sendSong: (data) => send('update-current-song', data),
-    onLyricWindowClosed: (cb) => onChannel('lyric-window-closed', cb),
-    onLyricWindowReady: (cb) => onChannel('lyric-window-ready', cb),
-    onLanguageChanged: (cb) => onChannel('language-changed', cb),
+    onLyricWindowClosed: (cb) => onChannel('lyric-window-closed', (_e, v) => cb(v)),
+    onLyricWindowReady: (cb) => onChannel('lyric-window-ready', (_e, v) => cb(v)),
+    onLanguageChanged: (cb) => onChannel('language-changed', (_e, v) => cb(v)),
     getSearchSuggestions: (keyword) => invokeChannel('get-search-suggestions', keyword),
     getAppUpdateState: () => invokeChannel('app-update:get-state'),
     checkAppUpdate: (manual) => invokeChannel('app-update:check', manual === true),
     downloadAppUpdate: () => invokeChannel('app-update:download'),
     installAppUpdate: () => invokeChannel('app-update:quit-and-install'),
     openAppUpdatePage: () => invokeChannel('app-update:open-release-page'),
-    onAppUpdateState: (cb) => onChannel('app-update:state', cb),
+    onAppUpdateState: (cb) => onChannel('app-update:state', (_e, v) => cb(v)),
     removeAppUpdateListeners: () => removeAllChannelListeners('app-update:state'),
     unblockMusic: (id, data, sources) => invokeChannel('unblock-music', id, data, sources),
     importCustomApiPlugin: () => invokeChannel('import-custom-api-plugin'),

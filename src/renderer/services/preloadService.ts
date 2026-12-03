@@ -67,6 +67,28 @@ class PreloadService {
 
     const url = song.playMusicUrl;
 
+    // 界面重建后内核可能还在播这首歌：直接用内核的地址与时长，不再发探测请求。
+    const boot = ((window as any).__AMP_BOOTSTRAP__ || {}) as {
+      audio?: { playing?: boolean; url?: string | null; durationSecs?: number };
+      nowPlaying?: { id?: string | number } | null;
+    };
+    const kernelAudio = boot.audio;
+    if (
+      kernelAudio?.playing &&
+      kernelAudio.url &&
+      boot.nowPlaying?.id !== undefined &&
+      String(boot.nowPlaying.id) === String(song.id)
+    ) {
+      const durationSecs = kernelAudio.durationSecs || 0;
+      console.log(`[PreloadService] 复用内核正在播放的音频: ${song.name}`);
+      return {
+        url: kernelAudio.url,
+        durationSecs,
+        state: () => 'loaded' as const,
+        duration: () => durationSecs
+      };
+    }
+
     // 用内核探测元数据（不占解码链）
     const probe = await invoke<AudioProbeResult>('audio_probe', { url });
     const duration = (probe?.durationMs || 0) / 1000;

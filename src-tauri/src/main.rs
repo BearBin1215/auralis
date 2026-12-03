@@ -3,24 +3,70 @@
 mod api_server;
 mod audio;
 mod bootstrap;
+mod desktop;
 mod webview_ext;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
+use audio::AudioEngine;
 use serde_json::{json, Value};
-use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, State};
 
-/// 进程级状态：配置的内存镜像 + 落盘路径。
+/// 主窗口 label，重创/查找都靠它。
+pub(crate) const MAIN_LABEL: &str = "main";
+
+/// 进程级状态：配置的内存镜像 + 落盘路径 + 桌面外壳用到的运行时状态。
 ///
 /// 渲染层沿用上游 Electron 的 store 语义（`set-store-value` / `get-store-value`），
-/// 这里保持同一份 JSON，后续里程碑再拆成更细的模块。
-struct AppState {
-    config: Mutex<Value>,
-    config_path: PathBuf,
+/// 这里保持同一份 JSON。
+pub(crate) struct AppState {
+    pub config: Mutex<Value>,
+    pub config_path: PathBuf,
     /// 未实现通道只提示一次，避免刷屏。
-    seen_unknown: Mutex<HashSet<String>>,
+    pub seen_unknown: Mutex<HashSet<String>>,
+    /// 渲染层 `update-current-song` 推上来的歌曲信息，托盘菜单与提示用。
+    pub now_playing: Mutex<Option<Value>>,
+    /// 渲染层 `update-play-state` 推上来的播放状态。
+    pub playing: Mutex<bool>,
+    /// 是否正在退出：退出时不再拦截窗口关闭。
+    pub quitting: AtomicBool,
+    /// 是否处于迷你播放条模式。
+    pub mini_mode: AtomicBool,
+    /// 进入迷你模式前的窗口状态。
+    pub pre_mini: Mutex<Option<desktop::window::WindowState>>,
+    /// 窗口状态落盘节流。
+    pub last_window_save: Mutex<Instant>,
+    pub api_port: u16,
+    pub app_data_dir: String,
+}
+
+impl AppState {
+    pub fn config_copy(&self) -> Value {
+        self.config.lock().map(|c| c.clone()).unwrap_or(Value::Null)
+    }
+
+    /// 改内存里的配置并立刻写盘。
+    pub fn mutate_config(&self, mutate: impl FnOnce(&mut Value)) {
+        let snapshot = {
+            let Ok(mut config) = self.config.lock() else {
+                eprintln!("[config] 锁异常");
+                return;
+            };
+            mutate(&mut config);
+            config.clone()
+        };
+        if let Err(err) = bootstrap::write_atomic(&self.config_path, &snapshot) {
+            eprintln!("[config] 写入失败: {err}");
+        }
+    }
+
+    pub fn set_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
 }
 
 fn value_at<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
@@ -178,20 +224,61 @@ fn ipc_send(
             let _ = window.minimize();
         }
         "maximize-window" => toggle_maximize(&window),
+        // 上游 Windows 语义：close = 退出（托盘常驻走 mini-tray）。
         "close-window" => {
-            let _ = window.close();
+            state.set_quitting();
+            window.app_handle().exit(0);
         }
-        "quit-app" => window.app_handle().exit(0),
+        "quit-app" => {
+            state.set_quitting();
+            window.app_handle().exit(0);
+        }
         "mini-tray" => {
-            // M0 还没有托盘，先最小化；M4 换成隐藏到托盘。
-            let _ = window.minimize();
+            desktop::window::hide_to_tray(&window.app_handle().clone());
         }
         "restore-window" => {
-            let _ = window.show();
-            let _ = window.set_focus();
+            let app = window.app_handle().clone();
+            desktop::window::exit_mini_mode(&app);
         }
-        "update-play-state" | "update-current-song" | "set-ignore-mouse" => {
-            // 播放状态、歌词窗鼠标穿透：M2/M5 接。
+        "mini-window" => {
+            desktop::window::enter_mini_mode(&window.app_handle().clone());
+        }
+        "resize-window" => {
+            let arr = args.as_array().cloned().unwrap_or_default();
+            let width = arr.first().and_then(Value::as_f64).unwrap_or(1200.0);
+            let height = arr.get(1).and_then(Value::as_f64).unwrap_or(780.0);
+            desktop::window::resize_window(&window.app_handle().clone(), width, height);
+        }
+        "resize-mini-window" => {
+            let show_playlist = args
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            desktop::window::resize_mini_window(&window.app_handle().clone(), show_playlist);
+        }
+        "update-play-state" => {
+            let playing = args
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Ok(mut slot) = state.playing.lock() {
+                *slot = playing;
+            }
+            desktop::tray::refresh(&window.app_handle().clone());
+        }
+        "update-current-song" => {
+            let song = args.as_array().and_then(|a| a.first()).cloned();
+            if let Ok(mut slot) = state.now_playing.lock() {
+                *slot = song;
+            }
+            desktop::tray::refresh(&window.app_handle().clone());
+        }
+        "disable-shortcuts" => desktop::shortcuts::disable(),
+        "enable-shortcuts" => desktop::shortcuts::enable(&window.app_handle().clone()),
+        "set-ignore-mouse" => {
+            // 歌词窗鼠标穿透：M5 接。
             log_unknown(&state, "send", channel.as_str());
         }
         other => log_unknown(&state, "send", other),
@@ -228,15 +315,39 @@ fn ipc_invoke(
             value_at(&config, key).cloned().unwrap_or(Value::Null)
         }
         "shortcuts:get-config" => {
-            let config = state
-                .config
-                .lock()
-                .map(|c| c.clone())
-                .unwrap_or(Value::Null);
+            let config = state.config_copy();
             config
                 .get("shortcuts")
                 .cloned()
                 .unwrap_or_else(|| json!({}))
+        }
+        "shortcuts:validate" => {
+            let payload = args
+                .as_array()
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or(Value::Null);
+            desktop::shortcuts::validate(&payload)
+        }
+        "shortcuts:save" => {
+            let payload = args
+                .as_array()
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or(Value::Null);
+            desktop::shortcuts::save(&window.app_handle().clone(), payload)
+        }
+        "get-window-state" => {
+            let config = state.config_copy();
+            config.get("windowState").cloned().unwrap_or(Value::Null)
+        }
+        "reset-window-state" => {
+            state.mutate_config(|config| {
+                if let Some(object) = config.as_object_mut() {
+                    object.remove("windowState");
+                }
+            });
+            Value::Null
         }
         "app-update:get-state" => json!({ "status": "idle" }),
         "get-system-fonts" => json!(system_fonts()),
@@ -298,20 +409,27 @@ fn toggle_maximize(window: &tauri::WebviewWindow) {
     }
 }
 
-fn build_init_script(
-    app: &tauri::AppHandle,
-    config: &Value,
-    app_data_dir: &str,
-    api_port: u16,
-) -> String {
+fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
+    let config = state.config_copy();
+    let now_playing = state.now_playing.lock().ok().and_then(|slot| slot.clone());
+    let playing = state.playing.lock().map(|p| *p).unwrap_or(false);
+    let audio = app
+        .try_state::<std::sync::Arc<AudioEngine>>()
+        .map(|engine| engine.status())
+        .unwrap_or(Value::Null);
+
     let bootstrap = json!({
         "set": config.get("set").cloned().unwrap_or_else(|| json!({})),
         "shortcuts": config.get("shortcuts").cloned().unwrap_or_else(|| json!({})),
-        "ports": { "api": api_port, "assets": 0 },
+        "ports": { "api": state.api_port, "assets": 0 },
         "version": app.package_info().version.to_string(),
         "platform": std::env::consts::OS,
         "isDev": cfg!(debug_assertions),
-        "appDataDir": app_data_dir,
+        "appDataDir": state.app_data_dir,
+        // 窗口被销毁重建时，渲染层据此接上仍在播放的内核状态。
+        "audio": audio,
+        "nowPlaying": now_playing,
+        "playing": playing,
     });
 
     format!(
@@ -322,7 +440,12 @@ fn build_init_script(
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // 第二次启动：把已有窗口叫出来。
+            println!("[single-instance] 已有实例在运行，唤起主窗口");
+            desktop::window::show_main_window(app);
+        }))
         .invoke_handler(tauri::generate_handler![
             ipc_send,
             ipc_invoke,
@@ -341,10 +464,13 @@ fn main() {
             audio::engine::audio_devices,
             audio::engine::audio_set_device,
             audio::engine::audio_status
-        ])
+        ]);
+
+    let app = builder
         .setup(|app| {
-            let (mut config, config_path) = bootstrap::load(app.handle())?;
-            let app_data_dir = app
+            let handle = app.handle().clone();
+            let (mut config, config_path) = bootstrap::load(&handle)?;
+            let app_data_dir = handle
                 .path()
                 .app_data_dir()
                 .map(|p| p.to_string_lossy().to_string())
@@ -363,17 +489,36 @@ fn main() {
                 }
             }
 
-            let script = build_init_script(app.handle(), &config, &app_data_dir, api_port);
-
             app.manage(AppState {
                 config: Mutex::new(config),
                 config_path: config_path.clone(),
                 seen_unknown: Mutex::new(HashSet::new()),
+                now_playing: Mutex::new(None),
+                playing: Mutex::new(false),
+                quitting: AtomicBool::new(false),
+                mini_mode: AtomicBool::new(false),
+                pre_mini: Mutex::new(None),
+                last_window_save: Mutex::new(Instant::now() - std::time::Duration::from_secs(1)),
+                api_port,
+                app_data_dir,
             });
 
-            // 原生播放内核：独立音频线程，窗口隐藏/WebView 挂起都不影响播放。
-            let audio_engine = std::sync::Arc::new(audio::AudioEngine::start(app.handle().clone()));
+            // 原生播放内核：独立音频线程，窗口隐藏/销毁都不影响播放。
+            let audio_engine = std::sync::Arc::new(AudioEngine::start(handle.clone()));
             app.manage(audio_engine.clone());
+
+            // 托盘、全局快捷键、主窗口。
+            if let Err(err) = desktop::tray::init(&handle) {
+                eprintln!("[tray] 初始化失败: {err}");
+            }
+            desktop::shortcuts::init(&handle);
+            desktop::window::create_main_window(&handle)?;
+
+            println!(
+                "[amp] config={} api_port={}",
+                config_path.display(),
+                api_port
+            );
 
             // 排障用自检：AMP_AUDIO_SELFTEST=1 时自动走一遍真实播放链路。
             if std::env::var("AMP_AUDIO_SELFTEST")
@@ -384,43 +529,24 @@ fn main() {
                 std::thread::spawn(move || audio::selftest::run(engine, api_port));
             }
 
-            let window =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .title("AMP Tauri")
-                    .inner_size(1200.0, 780.0)
-                    .min_inner_size(900.0, 600.0)
-                    .decorations(false)
-                    .center()
-                    .visible(true)
-                    .initialization_script(&script)
-                    .on_page_load(|webview, payload| {
-                        println!("[page-load] {} {}", webview.label(), payload.url());
-                    })
-                    .build()?;
-
-            println!(
-                "[amp] window={} config={} api_port={}",
-                window.label(),
-                config_path.display(),
-                api_port
-            );
-
             // 性能实验用：AMP_PERF_HIDE_SECS=5 启动 5 秒后隐藏窗口；
             // 再加 AMP_PERF_SUSPEND=1 会在隐藏后调用 WebView2 的 TrySuspend。
             if let Ok(secs) = std::env::var("AMP_PERF_HIDE_SECS") {
                 if let Ok(secs) = secs.parse::<u64>() {
-                    let win = window.clone();
+                    let handle = handle.clone();
                     let suspend = std::env::var("AMP_PERF_SUSPEND")
                         .map(|v| v == "1")
                         .unwrap_or(false);
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_secs(secs));
-                        let _ = win.hide();
+                        desktop::window::hide_to_tray(&handle);
                         println!("[perf] 已隐藏窗口（{secs}s 后）");
                         if suspend {
                             std::thread::sleep(std::time::Duration::from_millis(1200));
-                            let ok = webview_ext::try_suspend(&win);
-                            println!("[perf] try_suspend 已发起={ok}");
+                            if let Some(win) = handle.get_webview_window(MAIN_LABEL) {
+                                let ok = webview_ext::try_suspend(&win);
+                                println!("[perf] try_suspend 已发起={ok}");
+                            }
                         }
                     });
                 }
@@ -428,6 +554,16 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run AMP Tauri");
+        .build(tauri::generate_context!())
+        .expect("failed to build AMP Tauri");
+
+    app.run(|handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+            let state = handle.state::<AppState>();
+            // 窗口关掉不等于退出：托盘还在，播放内核还要继续跑。
+            if code.is_none() && !state.quitting.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
 }

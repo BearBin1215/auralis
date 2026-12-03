@@ -19,6 +19,7 @@ use axum::{Json, Router};
 use ncm_api_rs::server::ServerConfig;
 use ncm_api_rs::{create_client, ApiClient, Query};
 use serde_json::{json, Value};
+use tower_http::cors::{Any, CorsLayer};
 
 /// 只监听回环地址，来源不做限制（本地服务，认证靠 query 里的 cookie）。
 const CORS_ORIGIN: Option<&str> = None;
@@ -47,8 +48,15 @@ pub fn start(config: &Value) -> Result<u16, String> {
     let client = Arc::new(create_client(None));
     let upstream = ncm_api_rs::server::build_app_with_config((*client).clone(), &server_config);
 
+    // 上游 app 自带 CORS 层，外层覆盖路由必须自己加一份，否则浏览器会拒绝
+    // （实测症状：/song/url/v1 在渲染层报 Network Error，curl 正常）。
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
     let app = Router::new()
-        .route("/song/url/v1", get(song_url_v1))
+        .route("/song/url/v1", get(song_url_v1).layer(cors))
         .fallback_service(upstream)
         .layer(Extension(client));
 

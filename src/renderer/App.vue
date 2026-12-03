@@ -117,6 +117,20 @@ if (isElectron) {
   });
 }
 
+// 后台策略会销毁界面进程，重建时用这里记录的路由回到原页面（迷你模式路由不参与）。
+const LAST_ROUTE_KEY = 'amp-last-route';
+if (isElectron && !isLyricWindow.value) {
+  router.afterEach((to) => {
+    if (to.path !== '/mini') {
+      localStorage.setItem(LAST_ROUTE_KEY, to.fullPath);
+    }
+  });
+  const lastRoute = localStorage.getItem(LAST_ROUTE_KEY);
+  if (lastRoute && router.currentRoute.value.path === '/') {
+    void router.replace(lastRoute).catch(() => {});
+  }
+}
+
 // 使用应用内快捷键
 useAppShortcuts();
 
