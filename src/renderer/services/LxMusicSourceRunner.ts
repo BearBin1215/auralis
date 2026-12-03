@@ -153,6 +153,13 @@ export class LxMusicSourceRunner {
   private worker: Worker | null = null;
   private pendingInvocations = new Map<string, PendingInvocation>();
   private pendingHttpCancels = new Map<string, () => void>();
+  /** 主进程 HTTP 事件桥是否已挂上 */
+  private httpBridgeReady = false;
+  /** requestId -> 等待主进程响应的回调（Rust 侧写完响应后发 lx-music-http-response） */
+  private httpResponseWaiters = new Map<
+    string,
+    (err: Error | null, response: any, body: any) => void
+  >();
   private callSequence = 0;
 
   private initResolver: ((data: LxInitedData) => void) | null = null;
@@ -380,6 +387,32 @@ export class LxMusicSourceRunner {
   }
 
   /**
+   * 挂上主进程 HTTP 响应的事件桥。
+   *
+   * Rust 的 ipc_invoke 是同步命令、跑在主线程上，一次网络请求（脚本默认 30 秒超时）
+   * 会把界面和事件循环一起卡住，取消命令也排不上队；
+   * 所以主进程侧改成「立即返回 accepted，真正的响应通过 lx-music-http-response 事件回填」，
+   * 这里按 requestId 把事件派发回原来的回调。
+   */
+  private ensureHttpBridge() {
+    if (this.httpBridgeReady) return;
+    this.httpBridgeReady = true;
+    const ipc = window.electron?.ipcRenderer;
+    if (!ipc || typeof ipc.on !== 'function') return;
+    ipc.on('lx-music-http-response', (_event: any, payload: any) => {
+      const requestId = payload?.requestId;
+      if (typeof requestId !== 'string') return;
+      const waiter = this.httpResponseWaiters.get(requestId);
+      if (!waiter) return;
+      if (payload?.error) {
+        waiter(new Error(String(payload.error)), null, null);
+        return;
+      }
+      waiter(null, payload?.response ?? null, payload?.body ?? payload?.response?.body ?? null);
+    });
+  }
+
+  /**
    * 处理 HTTP 请求（优先使用主进程，绕过 CORS 限制）
    */
   private handleHttpRequest(
@@ -393,8 +426,28 @@ export class LxMusicSourceRunner {
     const requestId = `lx_http_${Date.now()}_${Math.random().toString(36).substring(7)}`;
 
     const hasMainProcessHttp = typeof window.api?.lxMusicHttpRequest === 'function';
+    const ipc = window.electron?.ipcRenderer;
 
-    if (hasMainProcessHttp) {
+    if (hasMainProcessHttp && ipc && typeof ipc.on === 'function') {
+      this.ensureHttpBridge();
+
+      let settled = false;
+      let timer: number | null = null;
+      const finish = (err: Error | null, response: any, body: any) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) window.clearTimeout(timer);
+        this.httpResponseWaiters.delete(requestId);
+        callback(err, response, body);
+      };
+      this.httpResponseWaiters.set(requestId, finish);
+
+      // 主进程自己有超时；这里再兜一层，防止事件丢失后脚本请求永远挂着。
+      timer = window.setTimeout(
+        () => finish(new Error('网络请求超时'), null, null),
+        timeout + 5000
+      );
+
       window.api
         .lxMusicHttpRequest({
           url,
@@ -404,15 +457,22 @@ export class LxMusicSourceRunner {
           },
           requestId
         })
-        .then((response: any) => {
-          callback(null, response, response.body);
+        .then((ack: any) => {
+          // 兼容「直接返回完整响应」的实现（以后主进程若改回阻塞式也能用）。
+          if (ack && typeof ack === 'object' && typeof ack.statusCode === 'number') {
+            finish(null, ack, ack.body ?? null);
+            return;
+          }
+          // 主进程只回 accepted:true，响应等事件；其他情况当失败处理。
+          if (!ack || ack.accepted !== true) {
+            finish(new Error(ack?.error || '主进程 HTTP 通道不可用'), null, null);
+          }
         })
-        .catch((error: Error) => {
-          callback(error, null, null);
-        });
+        .catch((error: Error) => finish(error, null, null));
 
       return () => {
         void window.api?.lxMusicHttpCancel?.(requestId);
+        finish(new Error('请求已取消'), null, null);
       };
     }
 

@@ -135,6 +135,16 @@ const getLocalIpAddresses = () => {
   }
 };
 
+// 读取远程控制配置。
+// Tauri 侧 get-remote-control-config 目前返回 null（main.rs 里有硬编码分支），
+// 配置实际落在 config 的 remoteControl 键上，所以退回用 get-store-value 读。
+const loadRemoteControlConfig = async (): Promise<any> => {
+  const config = await window.electron.ipcRenderer.invoke('get-remote-control-config');
+  if (config) return config;
+  const stored = await window.electron.ipcRenderer.invoke('get-store-value', 'remoteControl');
+  return stored || null;
+};
+
 // 添加IP地址
 const addIp = () => {
   remoteControlConfig.value.allowedIps.push('');
@@ -164,7 +174,7 @@ const saveConfig = () => {
 // 重置配置
 const resetConfig = () => {
   if (window.electron) {
-    window.electron.ipcRenderer.invoke('get-remote-control-config').then((config) => {
+    loadRemoteControlConfig().then((config) => {
       if (config) {
         remoteControlConfig.value = config;
       } else {
@@ -178,7 +188,7 @@ const resetConfig = () => {
 onMounted(async () => {
   if (window.electron) {
     try {
-      const config = await window.electron.ipcRenderer.invoke('get-remote-control-config');
+      const config = await loadRemoteControlConfig();
       if (config) {
         remoteControlConfig.value = config;
       }

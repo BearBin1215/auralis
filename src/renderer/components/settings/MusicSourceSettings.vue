@@ -410,7 +410,7 @@ const toggleSource = (sourceKey: string) => {
  */
 const importPlugin = async () => {
   try {
-    const result = await window.api.importCustomApiPlugin();
+    const result = (await window.api.importCustomApiPlugin()) as any;
     if (result && result.name && result.content) {
       settingsStore.setCustomApiPlugin(result);
       message.success(t('settings.playback.customApi.importSuccess', { name: result.name }));
@@ -419,6 +419,9 @@ const importPlugin = async () => {
       if (!selectedSources.value.includes('custom')) {
         selectedSources.value.push('custom');
       }
+    } else if (result && result.error) {
+      // Tauri 侧把校验失败放进返回值（invoke 异常会被兼容层吞掉），这里补一条提示。
+      message.error(result.error);
     }
   } catch (error: any) {
     message.error(t('settings.playback.customApi.importFailed', { message: error.message }));
@@ -430,9 +433,12 @@ const importPlugin = async () => {
  */
 const importLxMusicScript = async () => {
   try {
-    const result = await window.api.importLxMusicScript();
+    const result = (await window.api.importLxMusicScript()) as any;
     if (result && result.content) {
       await addLxMusicScript(result.content);
+    } else if (result && result.error) {
+      // 见 importPlugin 的注释：错误放在返回值里。
+      message.error(result.error);
     }
   } catch (error: any) {
     console.error('导入落雪音源脚本失败:', error);
