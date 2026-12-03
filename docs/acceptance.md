@@ -246,8 +246,7 @@ Network Error（之前只在命令行验证过接口）。
 - 全局快捷键的实际按键触发：只验证到 `RegisterHotKey` 注册成功（4 条、0 失败），没有模拟按键。
 - 语言子菜单切换后渲染层文案是否实时刷新（事件已发，未逐语言点验）。
 - `set.backgroundMode` 的 `suspend` / `keep` 两个分支本轮没再复测（`suspend` 在 M2 前测过）。
-- 系统媒体控制（SMTC）与媒体键：内核在 Rust 侧，Chromium 的 mediaSession 拿不到音频，
-  原生 SMTC 集成留到 M4 下一片。
+- ~~系统媒体控制（SMTC）与媒体键~~：已在 M4 收尾里补上，见下一节。
 
 **已知差异**
 
@@ -256,3 +255,38 @@ Network Error（之前只在命令行验证过接口）。
 - 界面被销毁驻留时：托盘/快捷键的播放/暂停已改成直接操作内核；上一首/下一首/收藏仍依赖渲染层队列，
   没有接收者，这条链路 M5 一起补。
 - 暂停状态下隐藏再重建也验证过：能接管暂停中的内核（位置 126 s 保留，不重放）。
+
+## M4 收尾：系统媒体控制（SMTC）
+
+**范围**：接 Windows SMTC（媒体卡片 + 硬件媒体键）。`windows` crate 没有生成
+`ISystemMediaTransportControlsInterop`，按 MIDL 手写互操作接口；SMTC 绑在自建的 1×1 隐藏宿主窗口上，
+所以主窗口被后台策略销毁后媒体键仍可用；状态/元数据/时间线由 `amp-smtc` 线程每 400 ms 从内核同步。
+
+**证据（`docs/logs/m5-smtc2.log`，`AMP_SMTC_DEBUG=1`）**
+
+播放中，从系统侧读当前媒体会话：
+
+```
+[smtc-debug] {"appId":"amp-tauri.exe","title":"晴天 (原唱 周杰伦)","artist":"RyaVocal","playbackStatus":4,"isPlaying":true}
+```
+
+隐藏到托盘、WebView2 进程数 0 之后：
+
+```
+[smtc-debug] 界面已销毁
+[smtc-debug] {"appId":"amp-tauri.exe","playbackStatus":4,"isPlaying":true,...}
+```
+
+（`playbackStatus 4` = Playing；会话按 appId 命中本进程，标题/歌手来自渲染层推给托盘的当前歌曲。）
+
+**后台占用**：界面销毁 + SMTC 线程 + 隐藏宿主窗口，主进程工作集 65.2 MB（加 SMTC 前后差约 2 MB）。
+
+**未验证**
+
+- 硬件媒体键的真实按键：SMTC 已注册、`ButtonPressed` 回调已挂，但没有模拟按键；需要真按一次
+  （播放/暂停/上一首/下一首）确认。
+- 系统媒体卡片的封面缩略图与拖动定位：缩略图没接（先不传），定位请求没回灌。
+
+**已知取舍**
+
+- SMTC 用隐藏宿主窗口而非主窗口，换来后台可用；代价是多一个不可见的 Win32 窗口（无 WebView，内存可忽略）。

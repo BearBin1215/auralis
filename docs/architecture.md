@@ -130,6 +130,7 @@ Rust 建窗时用 `WebviewWindowBuilder::initialization_script` 注入，执行�
 | `window.rs` | 主窗口创建/显示/隐藏、迷你模式、窗口状态记忆、后台策略（销毁 / 挂起 / 常驻） |
 | `tray.rs` | 托盘图标与菜单（当前歌曲、显示、上一首/播放暂停/下一首/收藏、语言、退出） |
 | `shortcuts.rs` | 全局快捷键：Electron 加速器 → Win32 `RegisterHotKey`，一条带消息泵的线程 |
+| `smtc.rs` | 系统媒体控制（Windows SMTC）：媒体卡片、硬件媒体键、标题/进度同步 |
 
 **窗口与退出语义**（沿上游 Electron 版）：
 
@@ -170,6 +171,17 @@ electron-store 同名同形状），移动/缩放时节流写盘，隐藏时强�
 **托盘菜单动作**：播放/上一首/下一首/收藏都发 `global-shortcut` 事件给渲染层（队列与收藏逻辑在
 Vue 侧）；「显示」「退出」「语言」由 Rust 直接处理。`update-current-song` / `update-play-state`
 通道把当前歌曲与播放状态同步到托盘，用于菜单文案与提示文字。
+
+**系统媒体控制（SMTC）**：音频在 Rust 侧输出，Chromium 的 `navigator.mediaSession` 注册不到系统，
+所以这里直接接 Windows SMTC：
+
+- SMTC 实例要绑一个 HWND（`ISystemMediaTransportControlsInterop::GetForWindow`，`windows` crate
+  没生成这个互操作接口，按 MIDL 手写）。主窗口在后台策略下会销毁，所以额外建一个 1×1 的**隐藏宿主窗口**
+  随进程常驻——界面没了媒体键照样可用，也不多占一个 WebView 进程。
+- 一条 `amp-smtc` 线程做所有 WinRT 调用（MTA）：每 400 ms 从内核快照同步播放状态、标题/歌手/专辑、
+  时间线（`UpdateTimelineProperties`）；`ButtonPressed` 回调把播放/暂停/上一首/下一首转给
+  `dispatch_action`，界面不在时播放/暂停直接操作内核。
+- 排障：`AMP_SMTC_DEBUG=1` 每 5 秒打印系统里当前媒体会话（appId/标题/播放状态），用来确认真的上屏了。
 
 **全局快捷键**：动作表与默认键沿用 `src/shared/shortcuts.ts`（7 个动作，4 个默认 global）。
 `shortcuts:get-config` / `shortcuts:validate` / `shortcuts:save` 三个通道按上游形状返回，

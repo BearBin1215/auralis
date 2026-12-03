@@ -385,6 +385,12 @@ fn ipc_invoke(
     }
 }
 
+/// 排障用：查系统里当前媒体会话，确认 SMTC 是否上屏。
+#[tauri::command]
+fn smtc_debug() -> Value {
+    desktop::smtc::debug_current_session()
+}
+
 #[tauri::command]
 fn shim_ready(payload: Option<Value>) {
     println!("[shim] ready {payload:?}");
@@ -463,7 +469,8 @@ fn main() {
             audio::engine::audio_set_eq,
             audio::engine::audio_devices,
             audio::engine::audio_set_device,
-            audio::engine::audio_status
+            audio::engine::audio_status,
+            smtc_debug
         ]);
 
     let app = builder
@@ -507,6 +514,9 @@ fn main() {
             let audio_engine = std::sync::Arc::new(AudioEngine::start(handle.clone()));
             app.manage(audio_engine.clone());
 
+            // 系统媒体控制（SMTC）线程，窗口创建后由 window 模块绑定 HWND。
+            desktop::smtc::init(&handle, audio_engine.clone());
+
             // 托盘、全局快捷键、主窗口。
             if let Err(err) = desktop::tray::init(&handle) {
                 eprintln!("[tray] 初始化失败: {err}");
@@ -519,6 +529,21 @@ fn main() {
                 config_path.display(),
                 api_port
             );
+
+            // 排障用：AMP_SMTC_DEBUG=1 时定期打印系统媒体会话，确认 SMTC 是否上屏。
+            if std::env::var("AMP_SMTC_DEBUG")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                let handle = handle.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    if handle.get_webview_window(MAIN_LABEL).is_none() {
+                        println!("[smtc-debug] 界面已销毁");
+                    }
+                    println!("[smtc-debug] {:?}", desktop::smtc::debug_current_session());
+                });
+            }
 
             // 排障用自检：AMP_AUDIO_SELFTEST=1 时自动走一遍真实播放链路。
             if std::env::var("AMP_AUDIO_SELFTEST")

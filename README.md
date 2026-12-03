@@ -13,10 +13,10 @@ Alger Music Player（[algerkong/AlgerMusicPlayer](https://github.com/algerkong/A
 - 本地 NCM API：内嵌 `ncm-api-rs`（127.0.0.1，端口顺延），覆盖不可用的 `/song/url/v1`
 - 播放内核（Rust）：HTTP Range 流式读取、symphonia 解码、cpal 输出、10 段均衡器、输出设备枚举/切换；
   渲染层 `audioService` 只是适配层，窗口隐藏或 WebView 崩溃都不会打断播放
-- 桌面外壳：托盘菜单、单实例、窗口状态记忆、迷你播放条、全局快捷键；
+- 桌面外壳：托盘菜单、单实例、窗口状态记忆、迷你播放条、全局快捷键、系统媒体控制（SMTC，含硬件媒体键）；
   隐藏到托盘默认销毁 WebView（`set.backgroundMode` 可切 `suspend`/`keep`），重建后接管在播的内核
 
-未做：桌面歌词窗、下载与本地曲库、扩展音源、系统媒体控制（SMTC）、自动更新（M5–M7）。
+未做：桌面歌词窗、下载与本地曲库、扩展音源、自动更新（M5–M7）。
 
 ## 技术构成
 

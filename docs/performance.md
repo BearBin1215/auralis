@@ -96,6 +96,9 @@ M4 落地时默认走 C，设置里保留 A/B 供对比与调试。
 
 配置项 `set.backgroundMode`：`destroy`（默认）/ `suspend` / `keep`，见 `docs/architecture.md`。
 
+补上 SMTC 之后（隐藏 + 界面销毁）主进程 65.2 MB，比没有 SMTC 时多约 2 MB：一个不可见宿主窗口 +
+一条每 400 ms 同步状态的线程。
+
 ## 待补的测量
 
 - 销毁界面后重建的耗时与状态回填正确性（M4）。
