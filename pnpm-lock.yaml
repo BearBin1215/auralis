@@ -23,9 +23,6 @@ importers:
       crypto-js:
         specifier: ^4.2.0
         version: 4.2.0
-      howler:
-        specifier: ^2.2.4
-        version: 2.2.4
       jsencrypt:
         specifier: ^3.5.4
         version: 3.5.4
@@ -53,9 +50,6 @@ importers:
       tinycolor2:
         specifier: ^1.6.0
         version: 1.6.0
-      tunajs:
-        specifier: ^1.0.15
-        version: 1.1.3
       vue:
         specifier: ^3.5.25
         version: 3.5.46(typescript@5.9.3)
@@ -69,9 +63,6 @@ importers:
       '@tauri-apps/cli':
         specifier: ^2.9.1
         version: 2.13.0
-      '@types/howler':
-        specifier: ^2.2.12
-        version: 2.2.13
       '@types/lodash':
         specifier: ^4.17.21
         version: 4.17.28
@@ -654,9 +645,6 @@ packages:
   '@types/estree@1.0.11':
     resolution: {integrity: sha512-YBdNe5JcjYR0sPhJW1QIeRCmI11YhYvaRuGCs9+WCeTTb+Yhb2BE2XMe5/wAqF10FK5g3+q1PDhQABfT7aX0gg==}
 
-  '@types/howler@2.2.13':
-    resolution: {integrity: sha512-40+EBjqIHHrC4VShlz/7i0lBUsE3QkgzZinQQji74Hd8sBkJZUBaT7LWFLK6rcabsDOOQpoMbEJvtaFQwxOu/g==}
-
   '@types/lodash-es@4.17.12':
     resolution: {integrity: sha512-0NgftHUcV4v34VhXm8QBSftKVXtbkBG3ViCjs6+eJ5a6y6Mi/jiFGPc1sC7QK+9BFhWrURE3EOggmWaSxL9OzQ==}
 
@@ -1049,9 +1037,6 @@ packages:
   hookable@5.5.3:
     resolution: {integrity: sha512-Yc+BQe8SvoXH1643Qez1zqLRmbA5rCL+sSmk6TVos0LWVfNIB7PGncdlId77WzLGSIB5KaWgTaNTs2lNVEI6VQ==}
 
-  howler@2.2.4:
-    resolution: {integrity: sha512-iARIBPgcQrwtEr+tALF+rapJ8qSc+Set2GJQl7xT1MQzWaVkFebdJhR3alVlSiUf5U7nAANKuj3aWpwerocD5w==}
-
   https-proxy-agent@5.0.1:
     resolution: {integrity: sha512-dFcAjpTQFgoLMzC2VwU+C/CbS7uRL0lWmxDITmqm7C+7F0Odmj6s9l6alZc6AELXhrnggM2CeWSXHGOdX2YtwA==}
     engines: {node: '>= 6'}
@@ -1399,9 +1384,6 @@ packages:
 
   ts-interface-checker@0.1.13:
     resolution: {integrity: sha512-Y/arvbn+rrz3JCKl9C4kVNfTfSm2/mEp5FSz5EsZSANGPSlQrpRI5M4PKF+mJnE52jOO90PnPSc3Ur3bTQw0gA==}
-
-  tunajs@1.1.3:
-    resolution: {integrity: sha512-i6X6iRKDr1iuvwMaJL2CWBpCep8A6s6OqrOCwtBIOy/ISRuiXEH23WORGIr0Qav2w8wWPTLbWsxprbiMoQ3Dhg==}
 
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
@@ -1898,8 +1880,6 @@ snapshots:
 
   '@types/estree@1.0.11': {}
 
-  '@types/howler@2.2.13': {}
-
   '@types/lodash-es@4.17.12':
     dependencies:
       '@types/lodash': 4.17.28
@@ -2335,8 +2315,6 @@ snapshots:
 
   hookable@5.5.3: {}
 
-  howler@2.2.4: {}
-
   https-proxy-agent@5.0.1:
     dependencies:
       agent-base: 6.0.0
@@ -2693,8 +2671,6 @@ snapshots:
   treemate@0.3.11: {}
 
   ts-interface-checker@0.1.13: {}
-
-  tunajs@1.1.3: {}
 
   typescript@5.9.3: {}
 

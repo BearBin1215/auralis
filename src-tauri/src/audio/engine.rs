@@ -1,0 +1,762 @@
+//! 播放内核：rodio 输出 + 自建解码链（HTTP Range 流 + symphonia + 10 段 EQ）。
+//!
+//! 线程模型：所有 rodio / cpal 对象（`OutputStream`、`Sink` 都不保证 Send）只活在
+//! 一条名为 `amp-audio` 的线程里，命令通过 mpsc 送进去、用一次性通道回收结果。
+//! 渲染层只跟 `AudioEngine` 交互，因此窗口隐藏、WebView 挂起都不会打断播放。
+
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, State};
+
+use super::eq::{EqHandle, EqParams, EqSource};
+use super::http_stream::HttpReader;
+
+/// 播放进度事件的推送间隔。
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+/// 命令线程空闲时的轮询切片，用来更新进度/判断播完。
+const IDLE_SLICE: Duration = Duration::from_millis(60);
+
+type Chain = rodio::source::Speed<EqSource<Decoder<HttpReader>>>;
+
+/// 播放内核对外返回的曲目信息。
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayInfo {
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+    #[serde(rename = "sampleRate")]
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Snapshot {
+    playing: bool,
+    paused: bool,
+    position_secs: f64,
+    duration_secs: f64,
+    rate: f32,
+    url: Option<String>,
+}
+
+enum Cmd {
+    Play {
+        url: String,
+        start_secs: f64,
+        reply: Sender<Result<PlayInfo, String>>,
+    },
+    Pause(Sender<Result<(), String>>),
+    Resume(Sender<Result<(), String>>),
+    Stop,
+    Seek {
+        secs: f64,
+        reply: Sender<Result<f64, String>>,
+    },
+    SetVolume(f32),
+    SetRate {
+        rate: f32,
+        reply: Sender<Result<(), String>>,
+    },
+    SetDevice {
+        id: String,
+        reply: Sender<Result<(), String>>,
+    },
+}
+
+/// 渲染层持有的内核句柄。
+pub struct AudioEngine {
+    tx: Mutex<Sender<Cmd>>,
+    snap: Arc<Mutex<Snapshot>>,
+    eq: Arc<EqHandle>,
+    /// 当前输出设备 id（空串表示系统默认）。
+    device: Mutex<String>,
+}
+
+impl AudioEngine {
+    /// 起音频线程并返回句柄。
+    pub fn start(app: AppHandle) -> Self {
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let snap = Arc::new(Mutex::new(Snapshot {
+            rate: 1.0,
+            ..Snapshot::default()
+        }));
+        let eq = Arc::new(EqHandle::default());
+
+        let mut worker = Worker {
+            app,
+            snap: snap.clone(),
+            eq: eq.clone(),
+            stream: None,
+            sink: None,
+            url: None,
+            duration: Duration::ZERO,
+            sample_rate: 44100,
+            channels: 2,
+            base_secs: 0.0,
+            rate: 1.0,
+            volume: 1.0,
+            paused: false,
+            ended: true,
+            device_id: String::new(),
+            last_progress: Instant::now(),
+            status_file: std::env::var("AMP_AUDIO_STATUS_FILE").ok(),
+        };
+
+        thread::Builder::new()
+            .name("amp-audio".into())
+            .spawn(move || worker.run(rx))
+            .expect("音频线程启动失败");
+
+        Self {
+            tx: Mutex::new(tx),
+            snap,
+            eq,
+            device: Mutex::new(String::new()),
+        }
+    }
+
+    fn request<T>(
+        &self,
+        build: impl FnOnce(Sender<Result<T, String>>) -> Cmd,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let (tx, rx) = mpsc::channel::<Result<T, String>>();
+        {
+            let guard = self.tx.lock().map_err(|_| "音频线程通道损坏".to_string())?;
+            guard
+                .send(build(tx))
+                .map_err(|_| "音频线程已退出".to_string())?;
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("音频内核响应超时".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("音频线程已退出".into()),
+        }
+    }
+
+    pub fn play(&self, url: &str, start_secs: f64) -> Result<PlayInfo, String> {
+        let url = url.to_string();
+        self.request(
+            move |reply| Cmd::Play {
+                url,
+                start_secs,
+                reply,
+            },
+            Duration::from_secs(30),
+        )
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.request(Cmd::Pause, Duration::from_secs(5))
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.request(Cmd::Resume, Duration::from_secs(5))
+    }
+
+    pub fn stop(&self) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(Cmd::Stop);
+        }
+    }
+
+    pub fn seek(&self, secs: f64) -> Result<f64, String> {
+        self.request(
+            move |reply| Cmd::Seek { secs, reply },
+            Duration::from_secs(30),
+        )
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(Cmd::SetVolume(volume.clamp(0.0, 1.0)));
+        }
+    }
+
+    pub fn set_rate(&self, rate: f32) -> Result<(), String> {
+        let rate = rate.clamp(0.25, 4.0);
+        self.request(
+            move |reply| Cmd::SetRate { rate, reply },
+            Duration::from_secs(30),
+        )
+    }
+
+    pub fn set_eq(&self, enabled: bool, gains: &[f32]) {
+        self.eq.set(EqParams::from_slice(enabled, gains));
+    }
+
+    pub fn set_device(&self, id: &str) -> Result<(), String> {
+        let id = id.to_string();
+        let result = self.request(
+            {
+                let id = id.clone();
+                move |reply| Cmd::SetDevice { id, reply }
+            },
+            Duration::from_secs(15),
+        );
+        if result.is_ok() {
+            if let Ok(mut current) = self.device.lock() {
+                *current = id;
+            }
+        }
+        result
+    }
+
+    pub fn current_device(&self) -> String {
+        let id = self.device.lock().map(|d| d.clone()).unwrap_or_default();
+        if id.is_empty() {
+            "default".into()
+        } else {
+            id
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        let snap = self.snap.lock().map(|s| s.clone()).unwrap_or_default();
+        json!({
+            "playing": snap.playing,
+            "paused": snap.paused,
+            "positionSecs": snap.position_secs,
+            "durationSecs": snap.duration_secs,
+            "rate": snap.rate,
+            "url": snap.url,
+        })
+    }
+}
+
+struct Worker {
+    app: AppHandle,
+    snap: Arc<Mutex<Snapshot>>,
+    eq: Arc<EqHandle>,
+    stream: Option<OutputStream>,
+    sink: Option<Sink>,
+    url: Option<String>,
+    duration: Duration,
+    /// 解码器给的采样率与声道数（用于回报给渲染层）。
+    sample_rate: u32,
+    channels: u16,
+    /// 当前链从哪一秒开始（重建/跳转后 sink 位置归零，用它换算真实进度）。
+    base_secs: f64,
+    rate: f32,
+    volume: f32,
+    paused: bool,
+    ended: bool,
+    device_id: String,
+    last_progress: Instant,
+    /// 排障用：设置 AMP_AUDIO_STATUS_FILE 时，把播放状态按 250ms 写进该文件。
+    status_file: Option<String>,
+}
+
+impl Worker {
+    fn run(&mut self, rx: mpsc::Receiver<Cmd>) {
+        loop {
+            match rx.recv_timeout(IDLE_SLICE) {
+                Ok(cmd) => self.handle(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            self.tick();
+        }
+        self.stop_playback();
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Play {
+                url,
+                start_secs,
+                reply,
+            } => {
+                let result = self.play(&url, start_secs);
+                let _ = reply.send(result);
+            }
+            Cmd::Pause(reply) => {
+                let result = self.pause();
+                let _ = reply.send(result);
+            }
+            Cmd::Resume(reply) => {
+                let result = self.resume();
+                let _ = reply.send(result);
+            }
+            Cmd::Stop => {
+                self.stop_playback();
+                self.emit_state();
+            }
+            Cmd::Seek { secs, reply } => {
+                let result = self.seek(secs);
+                let _ = reply.send(result);
+            }
+            Cmd::SetVolume(volume) => {
+                self.volume = volume;
+                if let Some(sink) = &self.sink {
+                    sink.set_volume(volume);
+                }
+            }
+            Cmd::SetRate { rate, reply } => {
+                let result = self.set_rate(rate);
+                let _ = reply.send(result);
+            }
+            Cmd::SetDevice { id, reply } => {
+                let result = self.set_device(&id);
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn play(&mut self, url: &str, start_secs: f64) -> Result<PlayInfo, String> {
+        self.stop_playback();
+        self.open_chain(url, start_secs.max(0.0), false)?;
+        self.emit_state();
+        let info = self.info();
+        Ok(info)
+    }
+
+    fn info(&self) -> PlayInfo {
+        PlayInfo {
+            duration_ms: self.duration.as_millis() as u64,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+        }
+    }
+
+    /// 建解码链并挂到输出上；`start_secs` 是媒体时间（秒）。
+    fn open_chain(&mut self, url: &str, start_secs: f64, paused: bool) -> Result<PlayInfo, String> {
+        self.ensure_stream()?;
+        let reader = HttpReader::open(url).map_err(|e| e.to_string())?;
+        let mut decoder = Decoder::new(reader).map_err(|e| format!("解码器初始化失败: {e}"))?;
+
+        let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
+        let sample_rate = decoder.sample_rate();
+        let channels = decoder.channels();
+
+        if start_secs > 0.5 {
+            decoder
+                .try_seek(Duration::from_secs_f64(start_secs))
+                .map_err(|e| format!("跳转失败: {e}"))?;
+        }
+
+        let eq_source = EqSource::new(decoder, self.eq.clone());
+        let chain: Chain = eq_source.speed(self.rate);
+
+        let Some(stream) = &self.stream else {
+            return Err("音频输出未就绪".into());
+        };
+        let sink = Sink::connect_new(stream.mixer());
+        sink.set_volume(self.volume);
+        sink.append(chain);
+        if paused {
+            sink.pause();
+        }
+
+        self.sink = Some(sink);
+        self.url = Some(url.to_string());
+        self.duration = duration;
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        self.base_secs = start_secs;
+        self.paused = paused;
+        self.ended = false;
+        self.last_progress = Instant::now();
+        self.update_snapshot(start_secs);
+
+        Ok(PlayInfo {
+            duration_ms: duration.as_millis() as u64,
+            sample_rate,
+            channels,
+        })
+    }
+
+    fn ensure_stream(&mut self) -> Result<(), String> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        let stream = if self.device_id.is_empty() {
+            OutputStreamBuilder::open_default_stream()
+                .map_err(|e| format!("打开默认音频输出失败: {e}"))?
+        } else {
+            let index: usize = self
+                .device_id
+                .parse()
+                .map_err(|_| format!("无效的输出设备: {}", self.device_id))?;
+            let device = output_devices()?
+                .into_iter()
+                .nth(index)
+                .ok_or_else(|| format!("输出设备不存在: {index}"))?;
+            let builder = OutputStreamBuilder::from_device(device)
+                .map_err(|e| format!("读取输出设备失败: {e}"))?;
+            builder
+                .open_stream_or_fallback()
+                .map_err(|e| format!("打开输出设备失败: {e}"))?
+        };
+        println!(
+            "[audio] 输出流已打开 sr={} ch={}",
+            stream.config().sample_rate(),
+            stream.config().channel_count()
+        );
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        if let Some(sink) = &self.sink {
+            sink.pause();
+            self.paused = true;
+            self.emit_state();
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        if let Some(sink) = &self.sink {
+            sink.play();
+            self.paused = false;
+            self.ended = false;
+            self.last_progress = Instant::now();
+            self.emit_state();
+        }
+        Ok(())
+    }
+
+    fn stop_playback(&mut self) {
+        self.sink = None;
+        self.url = None;
+        self.duration = Duration::ZERO;
+        self.base_secs = 0.0;
+        self.paused = false;
+        self.ended = true;
+        if let Ok(mut snap) = self.snap.lock() {
+            *snap = Snapshot {
+                rate: self.rate,
+                ..Snapshot::default()
+            };
+        }
+    }
+
+    fn seek(&mut self, secs: f64) -> Result<f64, String> {
+        let Some(url) = self.url.clone() else {
+            return Ok(0.0);
+        };
+        let target = secs.max(0.0).min(self.duration_secs());
+        let was_paused = self.paused;
+        self.sink = None;
+        self.open_chain(&url, target, was_paused)?;
+        self.emit_state();
+        Ok(target)
+    }
+
+    fn set_rate(&mut self, rate: f32) -> Result<(), String> {
+        let old = self.rate;
+        self.rate = rate;
+        if self.sink.is_none() {
+            self.update_snapshot(0.0);
+            return Ok(());
+        }
+        let Some(url) = self.url.clone() else {
+            return Ok(());
+        };
+        let position = self.position_secs();
+        let was_paused = self.paused;
+        self.sink = None;
+        if let Err(err) = self.open_chain(&url, position, was_paused) {
+            self.rate = old;
+            return Err(err);
+        }
+        self.update_snapshot(position);
+        self.emit_state();
+        Ok(())
+    }
+
+    fn set_device(&mut self, id: &str) -> Result<(), String> {
+        let next = if id == "default" { "" } else { id }.to_string();
+        if next == self.device_id {
+            return Ok(());
+        }
+        let resume = self.url.clone();
+        let position = self.position_secs();
+        let was_paused = self.paused;
+        let was_playing = self.sink.is_some();
+        self.sink = None;
+        self.stream = None;
+        self.device_id = next;
+        if !was_playing {
+            return Ok(());
+        }
+        let Some(url) = resume else {
+            return Ok(());
+        };
+        self.open_chain(&url, position, was_paused)?;
+        self.update_snapshot(position);
+        self.emit_state();
+        Ok(())
+    }
+
+    fn duration_secs(&self) -> f64 {
+        self.duration.as_secs_f64()
+    }
+
+    fn position_secs(&self) -> f64 {
+        match &self.sink {
+            Some(sink) => self.base_secs + sink.get_pos().as_secs_f64() * self.rate as f64,
+            None => 0.0,
+        }
+    }
+
+    fn update_snapshot(&mut self, position: f64) {
+        let playing = self.sink.is_some() && !self.paused;
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.playing = playing;
+            snap.paused = self.paused;
+            snap.position_secs = position;
+            snap.duration_secs = self.duration_secs();
+            snap.rate = self.rate;
+            snap.url = self.url.clone();
+        }
+    }
+
+    fn tick(&mut self) {
+        if self.sink.is_none() {
+            return;
+        }
+        let position = self.position_secs();
+        let duration = self.duration_secs();
+
+        // 播完检测：队列空了且不是暂停态。
+        if !self.paused && !self.ended {
+            let empty = self.sink.as_ref().map(Sink::empty).unwrap_or(true);
+            if empty && position > 0.2 {
+                self.ended = true;
+                if let Ok(mut snap) = self.snap.lock() {
+                    snap.playing = false;
+                    snap.paused = false;
+                    snap.position_secs = duration.max(position);
+                    snap.duration_secs = duration;
+                }
+                self.emit(&json!({ "type": "end" }));
+                self.sink = None;
+                self.url = None;
+                return;
+            }
+        }
+
+        self.update_snapshot(position);
+
+        if !self.paused && self.last_progress.elapsed() >= PROGRESS_INTERVAL {
+            self.last_progress = Instant::now();
+            self.emit(&json!({
+                "type": "progress",
+                "positionSecs": position,
+                "durationSecs": duration,
+                "playing": true,
+            }));
+            self.dump_status(position);
+        }
+    }
+
+    fn emit_state(&mut self) {
+        let position = self.position_secs();
+        self.update_snapshot(position);
+        self.dump_status(position);
+        self.emit(&json!({
+            "type": "state",
+            "playing": self.sink.is_some() && !self.paused,
+            "paused": self.paused,
+            "positionSecs": position,
+            "durationSecs": self.duration_secs(),
+        }));
+    }
+
+    /// 排障用状态落盘（只在 AMP_AUDIO_STATUS_FILE 设置时生效）。
+    fn dump_status(&self, position: f64) {
+        let Some(path) = &self.status_file else {
+            return;
+        };
+        let payload = json!({
+            "playing": self.sink.is_some() && !self.paused,
+            "paused": self.paused,
+            "positionSecs": position,
+            "durationSecs": self.duration_secs(),
+            "rate": self.rate,
+            "url": self.url,
+        });
+        if let Err(err) = std::fs::write(path, payload.to_string()) {
+            eprintln!("[audio] 状态文件写入失败: {err}");
+        }
+    }
+
+    fn emit(&self, payload: &Value) {
+        if let Err(err) = self.app.emit("audio:event", payload.clone()) {
+            eprintln!("[audio] 事件发送失败: {err}");
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.sink = None;
+        self.stream = None;
+    }
+}
+
+/// 枚举输出设备；id 用序号，渲染层原样保存。
+fn output_devices() -> Result<Vec<rodio::Device>, String> {
+    let host = rodio::cpal::default_host();
+    use rodio::cpal::traits::HostTrait;
+    let devices = host
+        .output_devices()
+        .map_err(|e| format!("枚举输出设备失败: {e}"))?
+        .collect::<Vec<_>>();
+    Ok(devices)
+}
+
+fn device_label(device: &rodio::Device) -> String {
+    use rodio::cpal::traits::DeviceTrait;
+    device.name().unwrap_or_else(|_| "未知设备".into())
+}
+
+// ============================================================================
+// Tauri 命令
+// ============================================================================
+
+#[tauri::command]
+pub async fn audio_probe(url: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || probe_blocking(&url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn probe_blocking(url: &str) -> Result<Value, String> {
+    let reader = HttpReader::open(url).map_err(|e| e.to_string())?;
+    let decoder = Decoder::new(reader).map_err(|e| format!("无法解码音频: {e}"))?;
+    Ok(json!({
+        "durationMs": decoder.total_duration().map(|d| d.as_millis() as u64).unwrap_or(0),
+        "sampleRate": decoder.sample_rate(),
+        "channels": decoder.channels(),
+    }))
+}
+
+#[tauri::command]
+pub async fn audio_play(
+    state: State<'_, Arc<AudioEngine>>,
+    url: String,
+    start_secs: Option<f64>,
+) -> Result<Value, String> {
+    let engine = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .play(&url, start_secs.unwrap_or(0.0))
+            .map(|info| serde_json::to_value(info).unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn audio_pause(state: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
+    let engine = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || engine.pause())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn audio_resume(state: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
+    let engine = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || engine.resume())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn audio_stop(state: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
+    state.inner().stop();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn audio_seek(state: State<'_, Arc<AudioEngine>>, secs: f64) -> Result<Value, String> {
+    let engine = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .seek(secs)
+            .map(|position| json!({ "positionSecs": position }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn audio_set_volume(
+    state: State<'_, Arc<AudioEngine>>,
+    volume: f32,
+) -> Result<(), String> {
+    state.inner().set_volume(volume);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn audio_set_rate(state: State<'_, Arc<AudioEngine>>, rate: f32) -> Result<(), String> {
+    let engine = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || engine.set_rate(rate))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn audio_set_eq(
+    state: State<'_, Arc<AudioEngine>>,
+    enabled: bool,
+    gains: Vec<f32>,
+) -> Result<(), String> {
+    state.inner().set_eq(enabled, &gains);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn audio_devices(state: State<'_, Arc<AudioEngine>>) -> Result<Value, String> {
+    let current = state.inner().current_device();
+    tauri::async_runtime::spawn_blocking(move || {
+        let devices = output_devices()?;
+        let default_name = {
+            use rodio::cpal::traits::HostTrait;
+            rodio::cpal::default_host()
+                .default_output_device()
+                .map(|d| device_label(&d))
+        };
+        let list: Vec<Value> = devices
+            .iter()
+            .enumerate()
+            .map(|(index, device)| {
+                let label = device_label(device);
+                json!({
+                    "id": index.to_string(),
+                    "label": label,
+                    "isDefault": default_name.as_deref() == Some(label.as_str()),
+                })
+            })
+            .collect();
+        Ok(json!({ "devices": list, "currentId": current }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn audio_set_device(
+    state: State<'_, Arc<AudioEngine>>,
+    device_id: String,
+) -> Result<(), String> {
+    let engine = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || engine.set_device(&device_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn audio_status(state: State<'_, Arc<AudioEngine>>) -> Result<Value, String> {
+    Ok(state.inner().status())
+}

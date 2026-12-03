@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api_server;
+mod audio;
 mod bootstrap;
 mod webview_ext;
 
@@ -323,7 +324,23 @@ fn build_init_script(
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
-            ipc_send, ipc_invoke, shim_ready, ui_probe, ui_error
+            ipc_send,
+            ipc_invoke,
+            shim_ready,
+            ui_probe,
+            ui_error,
+            audio::engine::audio_probe,
+            audio::engine::audio_play,
+            audio::engine::audio_pause,
+            audio::engine::audio_resume,
+            audio::engine::audio_stop,
+            audio::engine::audio_seek,
+            audio::engine::audio_set_volume,
+            audio::engine::audio_set_rate,
+            audio::engine::audio_set_eq,
+            audio::engine::audio_devices,
+            audio::engine::audio_set_device,
+            audio::engine::audio_status
         ])
         .setup(|app| {
             let (mut config, config_path) = bootstrap::load(app.handle())?;
@@ -353,6 +370,19 @@ fn main() {
                 config_path: config_path.clone(),
                 seen_unknown: Mutex::new(HashSet::new()),
             });
+
+            // 原生播放内核：独立音频线程，窗口隐藏/WebView 挂起都不影响播放。
+            let audio_engine = std::sync::Arc::new(audio::AudioEngine::start(app.handle().clone()));
+            app.manage(audio_engine.clone());
+
+            // 排障用自检：AMP_AUDIO_SELFTEST=1 时自动走一遍真实播放链路。
+            if std::env::var("AMP_AUDIO_SELFTEST")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                let engine = audio_engine.clone();
+                std::thread::spawn(move || audio::selftest::run(engine, api_port));
+            }
 
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

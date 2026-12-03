@@ -13,15 +13,16 @@
 | 4 | `src/renderer/views/set/tabs/SystemTab.vue` | 同上 | 同上 |
 | 5 | `src/renderer/types/electron.d.ts` | 按注入脚本的实际形状重写：声明 `window.electron/ipcRenderer/api`、`__AMP_BOOTSTRAP__`、`$message` 等；未实现接口留索引签名 | 上游这份类型依赖被移除的 `src/preload`，且与桥接层不一致 |
 | 6 | `src/renderer/utils/request.ts` | `withCredentials: false`；301 或 401 都按登录失效处理 | 本地 API 的 CORS 不带凭据；Rust 版把未登录映射成 401 |
+| 7 | `src/renderer/services/audioService.ts` | 整体重写为 Rust 播放内核的适配层：删掉 Howl/Howler、Web Audio EQ 图与 `<audio>` 节点，改为 `audio_*` 命令 + `audio:event` 事件；类名、方法名、事件名、localStorage 键全部保持不变 | 播放必须活过窗口隐藏/WebView 崩溃，只能放在 Rust |
+| 8 | `src/renderer/services/preloadService.ts` | 预加载改成调用内核 `audio_probe`（只探元数据），返回 `PreloadedTrack`；时长校验与 `audio-duration-mismatch` 事件保留 | 页面不再持有 audio 元素，原「预加载一个音频实例」失去意义 |
+| 9 | `src/renderer/services/eqService.ts` | 删除 | 全仓库无引用的死代码，且依赖 howler/tunajs；EQ 已在 Rust 内核实现 |
+| 10 | `src/renderer/types/audio.d.ts` | 新增 `AmpSound`、`PreloadedTrack` 类型 | 适配层的类型契约 |
+| 11 | `src/renderer/hooks/MusicHook.ts`、`src/renderer/store/modules/playerCore.ts` | 只改类型引用：`Howl` → `AmpSound` / `PreloadedTrack`，逻辑不动 | 同上 |
+| 12 | `package.json` | 移除 `howler`、`tunajs`、`@types/howler` | 不再需要，减小打包体积 |
 
 ## 待办补丁（后续里程碑）
 
 | 里程碑 | 文件 | 计划改动 |
 | --- | --- | --- |
-| M2 | `src/renderer/services/audioService.ts` | 内部换成 Rust 播放内核的适配器，公开方法与事件名保持不变 |
-| M2 | `src/renderer/services/eqService.ts` | EQ 参数改发命令给 Rust |
-| M2 | `src/renderer/services/musicSource/*`、`api/music.ts` | 解析结果直接交给播放内核，不再拼 `<audio>` 地址 |
-| M1 | `src/renderer/utils/request.ts` | `withCredentials: false`；端口取 bootstrap |
 | M1 | `src/renderer/utils/index.ts` | `local://` 图片改走 Tauri asset 协议 |
 | M3+ | `src/renderer/utils/update.ts` 等 | 更新流程改 Tauri 命令 |
-| M0 收尾 | `src/renderer/types/electron.d.ts` | 按 shim 实际形状重写 |

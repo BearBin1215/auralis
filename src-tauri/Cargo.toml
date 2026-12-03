@@ -18,6 +18,8 @@ tokio = { version = "1.53.3", features = ["net", "rt"] }
 axum = "0.8.4"
 serde_urlencoded = "0.7.1"
 winreg = "0.56.0"
+rodio = "0.21.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 
 [profile.dev]
 incremental = true

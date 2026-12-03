@@ -1,17 +1,25 @@
-import { Howl } from 'howler';
+import { invoke } from '@tauri-apps/api/core';
 
+import type { PreloadedTrack } from '@/types/audio';
 import type { SongResult } from '@/types/music';
 
+/** Rust 内核 audio_probe 的返回值 */
+interface AudioProbeResult {
+  durationMs: number;
+  sampleRate: number;
+  channels: number;
+}
+
 class PreloadService {
-  private loadingPromises: Map<string | number, Promise<Howl>> = new Map();
-  private preloadedSounds: Map<string | number, Howl> = new Map();
+  private loadingPromises: Map<string | number, Promise<PreloadedTrack>> = new Map();
+  private preloadedTracks: Map<string | number, PreloadedTrack> = new Map();
 
   /**
-   * 加载并验证音频
+   * 加载并验证音频（使用内核 audio_probe 只探测元数据）
    * 如果已经在加载中，返回现有的 Promise
-   * 如果已经加载完成，返回缓存的 Howl 实例
+   * 如果已经加载完成，返回缓存的 PreloadedTrack
    */
-  public async load(song: SongResult): Promise<Howl> {
+  public async load(song: SongResult): Promise<PreloadedTrack> {
     if (!song || !song.id) {
       throw new Error('无效的歌曲对象');
     }
@@ -23,14 +31,14 @@ class PreloadService {
     }
 
     // 2. 检查是否有已完成的缓存
-    if (this.preloadedSounds.has(song.id)) {
-      const sound = this.preloadedSounds.get(song.id)!;
-      if (sound.state() === 'loaded') {
+    if (this.preloadedTracks.has(song.id)) {
+      const track = this.preloadedTracks.get(song.id)!;
+      if (track.state() === 'loaded') {
         console.log(`[PreloadService] 歌曲 ${song.name} 已预加载完成，直接使用`);
-        return sound;
+        return track;
       } else {
         // 如果缓存的音频状态不正常，清理并重新加载
-        this.preloadedSounds.delete(song.id);
+        this.preloadedTracks.delete(song.id);
       }
     }
 
@@ -39,29 +47,29 @@ class PreloadService {
     this.loadingPromises.set(song.id, loadPromise);
 
     try {
-      const sound = await loadPromise;
-      this.preloadedSounds.set(song.id, sound);
-      return sound;
+      const track = await loadPromise;
+      this.preloadedTracks.set(song.id, track);
+      return track;
     } finally {
       this.loadingPromises.delete(song.id);
     }
   }
 
   /**
-   * 执行实际的加载和验证逻辑
+   * 执行实际的探测和校验逻辑
    */
-  private async _performLoad(song: SongResult): Promise<Howl> {
+  private async _performLoad(song: SongResult): Promise<PreloadedTrack> {
     console.log(`[PreloadService] 开始加载歌曲: ${song.name}`);
 
     if (!song.playMusicUrl) {
       throw new Error('歌曲没有 URL');
     }
 
-    // 创建初始音频实例
-    const sound = await this._createSound(song.playMusicUrl);
+    const url = song.playMusicUrl;
 
-    // 检查时长
-    const duration = sound.duration();
+    // 用内核探测元数据（不占解码链）
+    const probe = await invoke<AudioProbeResult>('audio_probe', { url });
+    const duration = (probe?.durationMs || 0) / 1000;
     const expectedDuration = (song.dt || 0) / 1000;
 
     if (expectedDuration > 0 && duration > 0) {
@@ -89,54 +97,45 @@ class PreloadService {
       }
     }
 
-    return sound;
-  }
-
-  private _createSound(url: string): Promise<Howl> {
-    return new Promise((resolve, reject) => {
-      const sound = new Howl({
-        src: [url],
-        html5: true,
-        preload: true,
-        autoplay: false,
-        onload: () => resolve(sound),
-        onloaderror: (_, err) => reject(err)
-      });
-    });
+    return {
+      url,
+      durationSecs: duration,
+      state: () => 'loaded' as const,
+      duration: () => duration
+    };
   }
 
   /**
-   * 取消特定歌曲的预加载（如果可能）
+   * 取消特定歌曲的预加载
    * 注意：Promise 无法真正取消，但我们可以清理结果
    */
   public cancel(songId: string | number) {
-    if (this.preloadedSounds.has(songId)) {
-      const sound = this.preloadedSounds.get(songId)!;
-      sound.unload();
-      this.preloadedSounds.delete(songId);
+    if (this.preloadedTracks.has(songId)) {
+      this.preloadedTracks.delete(songId);
+      console.log(`[PreloadService] 取消预加载: ${songId}`);
     }
-    // loadingPromises 中的任务会继续执行，但因为 preloadedSounds 中没有记录，
-    // 下次请求时会重新加载（或者我们可以让 _performLoad 检查一个取消标记，但这增加了复杂性）
+    // loadingPromises 中的任务会继续执行，但因为 preloadedTracks 中没有记录，
+    // 下次请求时会重新加载
   }
 
   /**
-   * 获取已预加载的音频实例（如果存在）
+   * 获取已预加载的音频元数据（如果存在）
    */
-  public getPreloadedSound(songId: string | number): Howl | undefined {
-    return this.preloadedSounds.get(songId);
+  public getPreloadedSound(songId: string | number): PreloadedTrack | undefined {
+    return this.preloadedTracks.get(songId);
   }
 
   /**
    * 消耗（使用）已预加载的音频
-   * 从缓存中移除但不 unload（由调用方管理生命周期）
-   * @returns 预加载的 Howl 实例，如果没有则返回 undefined
+   * 从缓存中移除（生命周期由调用方管理）
+   * @returns 预加载的 PreloadedTrack，如果没有则返回 undefined
    */
-  public consume(songId: string | number): Howl | undefined {
-    const sound = this.preloadedSounds.get(songId);
-    if (sound) {
-      this.preloadedSounds.delete(songId);
+  public consume(songId: string | number): PreloadedTrack | undefined {
+    const track = this.preloadedTracks.get(songId);
+    if (track) {
+      this.preloadedTracks.delete(songId);
       console.log(`[PreloadService] 消耗预加载的歌曲: ${songId}`);
-      return sound;
+      return track;
     }
     return undefined;
   }
@@ -145,8 +144,7 @@ class PreloadService {
    * 清理所有预加载资源
    */
   public clearAll() {
-    this.preloadedSounds.forEach((sound) => sound.unload());
-    this.preloadedSounds.clear();
+    this.preloadedTracks.clear();
     this.loadingPromises.clear();
   }
 }

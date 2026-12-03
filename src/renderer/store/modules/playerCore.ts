@@ -10,7 +10,7 @@ import { audioService } from '@/services/audioService';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
 import { preloadService } from '@/services/preloadService';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
-import type { AudioOutputDevice } from '@/types/audio';
+import type { AudioOutputDevice, PreloadedTrack } from '@/types/audio';
 import type { Platform, SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { getImageLinearBackground } from '@/utils/linearColor';
@@ -427,7 +427,7 @@ export const usePlayerCoreStore = defineStore(
         // 使用 PreloadService 获取音频
         // 优先使用已预加载的 sound（通过 consume 获取并从缓存中移除）
         // 如果没有预加载，则进行加载
-        let sound: Howl;
+        let sound: PreloadedTrack;
         try {
           // 先尝试消耗预加载的 sound
           const preloadedSound = preloadService.consume(playMusic.value.id);

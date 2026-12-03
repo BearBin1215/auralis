@@ -1,33 +1,176 @@
-import { Howl, Howler } from 'howler';
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
-import type { AudioOutputDevice } from '@/types/audio';
+import type { AmpSound, AudioOutputDevice, PreloadedTrack } from '@/types/audio';
 import type { SongResult } from '@/types/music';
-import { isElectron } from '@/utils'; // 导入isElectron常量
+
+/** Rust 内核 audio_play / audio_probe 的返回值 */
+interface AudioInfoResult {
+  durationMs: number;
+  sampleRate: number;
+  channels: number;
+}
+
+/** Rust 内核 audio_seek 的返回值 */
+interface AudioSeekResult {
+  positionSecs: number;
+}
+
+/** Rust 内核 audio_devices 的返回值 */
+interface AudioDeviceInfo {
+  id: string;
+  label: string;
+  isDefault: boolean;
+}
+
+interface AudioDevicesResult {
+  devices: AudioDeviceInfo[];
+  currentId: string;
+}
+
+/** Rust 内核通过 audio:event 推送的事件 */
+type KernelAudioEvent =
+  | { type: 'progress'; positionSecs: number; durationSecs: number; playing: boolean }
+  | { type: 'state'; playing: boolean; positionSecs: number; durationSecs: number }
+  | { type: 'end' }
+  | { type: 'error'; message: string };
+
+/** EQ 频段顺序，必须与内核约定一致 */
+const EQ_FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
+
+/** 本地检查 seek 后多久内忽略内核推来的旧位置（ms） */
+const SEEK_SETTLE_MS = 400;
+
+/**
+ * 原生内核适配出来的音频对象，实现 AmpSound 接口。
+ * 位置、时长等状态由 AudioService 统一维护（内核只有一条解码链）。
+ */
+class KernelAmpSound implements AmpSound {
+  public url: string;
+
+  public stateValue: 'loaded' | 'loading' | 'unloaded' = 'loading';
+
+  public durationSecs = 0;
+
+  public lastPositionSecs = 0;
+
+  private readonly service: AudioService;
+
+  constructor(service: AudioService, url: string) {
+    this.service = service;
+    this.url = url;
+  }
+
+  public state(): 'loaded' | 'loading' | 'unloaded' {
+    return this.stateValue;
+  }
+
+  public seek(): number;
+  public seek(to: number): void;
+  public seek(to?: number): number | void {
+    if (to === undefined) {
+      if (this.service.getCurrentSound() === this) {
+        return this.service.getCurrentPosition();
+      }
+      return this.lastPositionSecs;
+    }
+    // 只有当前活跃的 sound 才驱动内核；过期的 sound 只更新自己的本地位置
+    if (this.service.getCurrentSound() === this) {
+      this.service.seek(to);
+    } else {
+      this.lastPositionSecs = Math.max(0, to);
+    }
+  }
+
+  public duration(): number {
+    if (this.service.getCurrentSound() === this) {
+      return this.service.getCurrentDuration();
+    }
+    return this.durationSecs;
+  }
+
+  public playing(): boolean {
+    if (this.service.getCurrentSound() !== this) {
+      return false;
+    }
+    return this.service.isKernelPlaying();
+  }
+
+  public play(): void {
+    this.service.resume();
+  }
+
+  public pause(): void {
+    this.service.pause();
+  }
+
+  public stop(): void {
+    this.service.stopSound(this);
+  }
+
+  public unload(): void {
+    this.service.unloadSound(this);
+  }
+
+  public volume(v?: number): number {
+    if (v === undefined) {
+      return this.service.getVolumeValue();
+    }
+    this.service.setVolume(v);
+    return this.service.getVolumeValue();
+  }
+
+  public rate(r?: number): void {
+    if (r !== undefined) {
+      this.service.setPlaybackRate(r);
+    }
+  }
+}
 
 class AudioService {
-  private currentSound: Howl | null = null;
-  private pendingSound: Howl | null = null;
+  private currentSound: KernelAmpSound | null = null;
 
   private currentTrack: SongResult | null = null;
 
-  private context: AudioContext | null = null;
+  // ==================== 内核播放状态（单一解码链） ====================
+  private kernelPlaying = false;
 
-  private filters: BiquadFilterNode[] = [];
+  private loading = false;
 
-  private source: MediaElementAudioSourceNode | null = null;
+  private transitioning = false;
 
-  private gainNode: GainNode | null = null;
+  /** 最近一次已知的基准播放位置（秒） */
+  private basePositionSecs = 0;
+
+  /** 基准位置对应的 performance.now() 时间戳 */
+  private baseTimestamp = 0;
+
+  private durationSecs = 0;
+
+  private playbackRate = 1.0;
+
+  private volumeValue = 1;
 
   private bypass = false;
 
-  private playbackRate = 1.0; // 添加播放速度属性
-
   private currentSinkId: string = 'default';
 
-  private contextStateMonitoringInitialized = false;
+  /** 最近一次本地发起 seek 的时间戳，用于忽略内核短时间内的旧位置 */
+  private lastLocalSeekTimestamp = 0;
+
+  private seekRequestId = 0;
+
+  private pendingPlayReject: ((error: Error) => void) | null = null;
+
+  /** 播放请求序号，用于丢弃被新请求取代的旧加载链 */
+  private playSequence = 0;
+
+  private unlistenKernel: UnlistenFn | null = null;
+
+  private retryCount = 0;
 
   // 预设的 EQ 频段
-  private readonly frequencies = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+  private readonly frequencies: readonly number[] = EQ_FREQUENCIES;
 
   // 默认的 EQ 设置
   private defaultEQSettings: { [key: string]: number } = {
@@ -43,26 +186,34 @@ class AudioService {
     '16000': 0
   };
 
-  private retryCount = 0;
-
-  private seekLock = false;
-
-  private seekDebounceTimer: NodeJS.Timeout | null = null;
-
   // 添加操作锁防止并发操作
   private operationLock = false;
-  private operationLockTimer: NodeJS.Timeout | null = null;
+  private operationLockTimer: ReturnType<typeof setTimeout> | null = null;
   private operationLockTimeout = 5000; // 5秒超时
   private operationLockStartTime: number = 0;
   private operationLockId: string = '';
+
+  // 事件处理相关
+  private callbacks: { [key: string]: Function[] } = {};
 
   constructor() {
     if ('mediaSession' in navigator) {
       this.initMediaSession();
     }
+
     // 从本地存储加载 EQ 开关状态
     const bypassState = localStorage.getItem('eqBypass');
     this.bypass = bypassState ? JSON.parse(bypassState) : false;
+
+    // 从本地存储加载音量（内核是唯一音量通道）
+    const savedVolume = localStorage.getItem('volume');
+    const parsedVolume = savedVolume ? parseFloat(savedVolume) : 1;
+    this.volumeValue = Number.isFinite(parsedVolume)
+      ? Math.max(0, Math.min(1, parsedVolume))
+      : 1;
+
+    // 只记录上次选择的输出设备，不主动切换（内核默认设备即可）
+    this.currentSinkId = localStorage.getItem('audioOutputDeviceId') || 'default';
 
     // 页面加载时立即强制重置操作锁
     this.forceResetOperationLock();
@@ -71,15 +222,131 @@ class AudioService {
     window.addEventListener('beforeunload', () => {
       this.forceResetOperationLock();
     });
+
+    // 订阅内核事件（进度 / 状态 / 结束 / 错误）
+    this.initKernelEventListener();
+  }
+
+  // ==================== 内核事件 ====================
+
+  private async initKernelEventListener() {
+    try {
+      this.unlistenKernel = await listen<KernelAudioEvent>('audio:event', (event) => {
+        this.handleKernelEvent(event.payload);
+      });
+    } catch (error) {
+      console.error('注册音频内核事件监听失败:', error);
+    }
+  }
+
+  private handleKernelEvent(event: KernelAudioEvent) {
+    if (!event || typeof event !== 'object') return;
+
+    switch (event.type) {
+      case 'progress':
+      case 'state': {
+        this.updateFromKernel(
+          event.positionSecs,
+          event.durationSecs,
+          event.playing,
+          !this.transitioning
+        );
+        break;
+      }
+      case 'end': {
+        if (this.transitioning) return;
+        this.handleKernelEnd();
+        break;
+      }
+      case 'error': {
+        if (this.transitioning) return;
+        const message = typeof event.message === 'string' ? event.message : String(event.message);
+        console.error('音频内核报错:', message);
+        if (this.kernelPlaying) {
+          this.kernelPlaying = false;
+          this.emit('playerror', { track: this.currentTrack, error: message });
+        }
+        this.emit('audio_error', { type: 'kernel_error', message });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /**
+   * 用内核推来的数据更新本地位置/状态。
+   * allowEmit=false 时只同步状态，不对外派发 play/pause（用于切歌加载中）。
+   */
+  private updateFromKernel(
+    positionSecs: number,
+    durationSecs: number,
+    playing: boolean,
+    allowEmit: boolean
+  ) {
+    const previousPlaying = this.kernelPlaying;
+    const now = performance.now();
+
+    if (typeof durationSecs === 'number' && Number.isFinite(durationSecs) && durationSecs > 0) {
+      this.durationSecs = durationSecs;
+      if (this.currentSound) {
+        this.currentSound.durationSecs = durationSecs;
+      }
+    }
+
+    const skipPosition = now - this.lastLocalSeekTimestamp < SEEK_SETTLE_MS;
+
+    if (previousPlaying && !playing) {
+      // 暂停：把插值冻结在当前时刻
+      const frozen = this.getCurrentPosition();
+      this.basePositionSecs = frozen;
+      this.baseTimestamp = now;
+    } else if (!skipPosition && typeof positionSecs === 'number' && Number.isFinite(positionSecs)) {
+      this.basePositionSecs = Math.max(0, positionSecs);
+      this.baseTimestamp = now;
+    }
+
+    this.kernelPlaying = playing;
+    if (this.currentSound) {
+      this.currentSound.lastPositionSecs = this.basePositionSecs;
+    }
+
+    if (!allowEmit || previousPlaying === playing) return;
+
+    if (playing) {
+      this.updateMediaSessionState(true);
+      this.emit('play');
+    } else {
+      this.updateMediaSessionState(false);
+      this.emit('pause');
+    }
+  }
+
+  private handleKernelEnd() {
+    const sound = this.currentSound;
+    if (!sound) return;
+
+    const now = performance.now();
+    this.kernelPlaying = false;
+    this.basePositionSecs = this.durationSecs;
+    this.baseTimestamp = now;
+    sound.lastPositionSecs = this.basePositionSecs;
+
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'none';
+    }
+
+    this.emit('end');
   }
 
   private initMediaSession() {
     navigator.mediaSession.setActionHandler('play', () => {
-      this.currentSound?.play();
+      // 恢复播放，而不是重新走 play(url) 的加载流程
+      this.resume();
     });
 
     navigator.mediaSession.setActionHandler('pause', () => {
-      this.currentSound?.pause();
+      this.pause();
     });
 
     navigator.mediaSession.setActionHandler('stop', () => {
@@ -88,32 +355,29 @@ class AudioService {
 
     navigator.mediaSession.setActionHandler('seekto', (event) => {
       if (event.seekTime && this.currentSound) {
-        // this.currentSound.seek(event.seekTime);
         this.seek(event.seekTime);
       }
     });
 
     navigator.mediaSession.setActionHandler('seekbackward', (event) => {
       if (this.currentSound) {
-        const currentTime = this.currentSound.seek() as number;
+        const currentTime = this.getCurrentPosition();
         this.seek(currentTime - (event.seekOffset || 10));
       }
     });
 
     navigator.mediaSession.setActionHandler('seekforward', (event) => {
       if (this.currentSound) {
-        const currentTime = this.currentSound.seek() as number;
+        const currentTime = this.getCurrentPosition();
         this.seek(currentTime + (event.seekOffset || 10));
       }
     });
 
     navigator.mediaSession.setActionHandler('previoustrack', () => {
-      // 这里需要通过回调通知外部
       this.emit('previoustrack');
     });
 
     navigator.mediaSession.setActionHandler('nexttrack', () => {
-      // 这里需要通过回调通知外部
       this.emit('nexttrack');
     });
   }
@@ -145,30 +409,35 @@ class AudioService {
   }
 
   private updateMediaSessionState(isPlaying: boolean) {
-    if (!('mediaSession' in navigator)) return;
-
-    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-    this.updateMediaSessionPositionState();
+    try {
+      if (!('mediaSession' in navigator)) return;
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      this.updateMediaSessionPositionState();
+    } catch (error) {
+      console.error('更新媒体会话状态时出错:', error);
+    }
   }
 
   private updateMediaSessionPositionState() {
     try {
       if (!this.currentSound || !('mediaSession' in navigator)) return;
-      if ('setPositionState' in navigator.mediaSession) {
-        navigator.mediaSession.setPositionState({
-          duration: this.currentSound.duration(),
-          playbackRate: this.playbackRate,
-          position: this.currentSound.seek() as number
-        });
-      }
+      if (!('setPositionState' in navigator.mediaSession)) return;
+
+      const duration = this.getCurrentDuration();
+      const position = this.getCurrentPosition();
+      if (!Number.isFinite(duration) || duration <= 0) return;
+
+      navigator.mediaSession.setPositionState({
+        duration,
+        playbackRate: this.playbackRate,
+        position: Math.max(0, Math.min(position, duration))
+      });
     } catch (error) {
       console.error('更新媒体会话位置状态时出错:', error);
     }
   }
 
   // 事件处理相关
-  private callbacks: { [key: string]: Function[] } = {};
-
   private emit(event: string, ...args: any[]) {
     const eventCallbacks = this.callbacks[event];
     if (eventCallbacks) {
@@ -190,7 +459,12 @@ class AudioService {
     }
   }
 
-  // EQ 相关方法
+  clearAllListeners() {
+    this.callbacks = {};
+  }
+
+  // ==================== EQ 相关方法 ====================
+
   public isEQEnabled(): boolean {
     return !this.bypass;
   }
@@ -198,25 +472,21 @@ class AudioService {
   public setEQEnabled(enabled: boolean) {
     this.bypass = !enabled;
     localStorage.setItem('eqBypass', JSON.stringify(this.bypass));
-
-    if (this.source && this.gainNode && this.context) {
-      this.applyBypassState();
-    }
+    this.applyEQ();
   }
 
   public setEQFrequencyGain(frequency: string, gain: number) {
     const filterIndex = this.frequencies.findIndex((f) => f.toString() === frequency);
-    if (filterIndex !== -1 && this.filters[filterIndex]) {
-      this.filters[filterIndex].gain.setValueAtTime(gain, this.context?.currentTime || 0);
-      this.saveEQSettings(frequency, gain);
-    }
+    if (filterIndex === -1) return;
+
+    const clampedGain = Math.max(-12, Math.min(12, gain));
+    this.saveEQSettings(frequency, clampedGain);
+    this.applyEQ();
   }
 
   public resetEQ() {
-    this.filters.forEach((filter) => {
-      filter.gain.setValueAtTime(0, this.context?.currentTime || 0);
-    });
     localStorage.removeItem('eqSettings');
+    this.applyEQ();
   }
 
   public getAllEQSettings(): { [key: string]: number } {
@@ -231,194 +501,30 @@ class AudioService {
 
   private loadEQSettings(): { [key: string]: number } {
     const savedSettings = localStorage.getItem('eqSettings');
-    return savedSettings ? JSON.parse(savedSettings) : { ...this.defaultEQSettings };
-  }
-
-  private async disposeEQ(keepContext = false) {
     try {
-      // 清理音频节点连接
-      if (this.source) {
-        this.source.disconnect();
-        this.source = null;
-      }
-
-      // 清理滤波器
-      this.filters.forEach((filter) => {
-        try {
-          filter.disconnect();
-        } catch (e) {
-          console.warn('清理滤波器时出错:', e);
-        }
-      });
-      this.filters = [];
-
-      // 清理增益节点
-      if (this.gainNode) {
-        this.gainNode.disconnect();
-        this.gainNode = null;
-      }
-
-      // 如果不需要保持上下文，则关闭它
-      if (!keepContext && this.context) {
-        try {
-          await this.context.close();
-          this.context = null;
-        } catch (e) {
-          console.warn('关闭音频上下文时出错:', e);
-        }
-      }
-    } catch (error) {
-      console.error('清理EQ资源时出错:', error);
+      return savedSettings ? JSON.parse(savedSettings) : { ...this.defaultEQSettings };
+    } catch {
+      return { ...this.defaultEQSettings };
     }
   }
 
-  private async setupEQ(sound: Howl) {
-    try {
-      if (!isElectron) {
-        console.log('Web环境中跳过EQ设置，避免CORS问题');
-        this.bypass = true;
-        return;
-      }
-      const howl = sound as any;
-
-      const audioNode = howl._sounds?.[0]?._node;
-
-      if (!audioNode || !(audioNode instanceof HTMLMediaElement)) {
-        if (this.retryCount < 3) {
-          console.warn('等待音频节点初始化，重试次数:', this.retryCount + 1);
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          this.retryCount++;
-          return await this.setupEQ(sound);
-        }
-        throw new Error('无法获取音频节点，请重试');
-      }
-
-      this.retryCount = 0;
-
-      // 确保使用 Howler 的音频上下文
-      this.context = Howler.ctx as AudioContext;
-
-      if (!this.context || this.context.state === 'closed') {
-        Howler.ctx = new AudioContext();
-        this.context = Howler.ctx;
-        Howler.masterGain = this.context.createGain();
-        Howler.masterGain.connect(this.context.destination);
-      }
-
-      if (this.context.state === 'suspended') {
-        await this.context.resume();
-      }
-
-      // 设置 AudioContext 状态监控
-      this.setupContextStateMonitoring();
-
-      // 恢复保存的音频输出设备
-      this.restoreSavedAudioDevice();
-
-      // 清理现有连接
-      await this.disposeEQ(true);
-
-      try {
-        // 检查节点是否已经有源
-        const existingSource = (audioNode as any).source as MediaElementAudioSourceNode;
-        if (existingSource?.context === this.context) {
-          console.log('复用现有音频源节点');
-          this.source = existingSource;
-        } else {
-          // 创建新的源节点
-          console.log('创建新的音频源节点');
-          this.source = this.context.createMediaElementSource(audioNode);
-          (audioNode as any).source = this.source;
-        }
-      } catch (e) {
-        console.error('创建音频源节点失败:', e);
-        throw e;
-      }
-
-      // 创建增益节点
-      this.gainNode = this.context.createGain();
-
-      // 创建滤波器
-      this.filters = this.frequencies.map((freq) => {
-        const filter = this.context!.createBiquadFilter();
-        filter.type = 'peaking';
-        filter.frequency.value = freq;
-        filter.Q.value = 1;
-        filter.gain.value = this.loadEQSettings()[freq.toString()] || 0;
-        return filter;
-      });
-
-      // 应用EQ状态
-      this.applyBypassState();
-
-      // 从 localStorage 应用音量到增益节点
-      const savedVolume = localStorage.getItem('volume');
-      if (savedVolume) {
-        this.applyVolume(parseFloat(savedVolume));
-      } else {
-        this.applyVolume(1);
-      }
-
-      console.log('EQ initialization successful');
-    } catch (error) {
-      console.error('EQ initialization failed:', error);
-      await this.disposeEQ();
-      throw error;
-    }
+  /** 把 10 个频段的增益合成数组，一次性下发给内核 */
+  private getEQGains(): number[] {
+    const settings = this.loadEQSettings();
+    return this.frequencies.map((freq) => {
+      const value = Number(settings[freq.toString()]);
+      return Number.isFinite(value) ? Math.max(-12, Math.min(12, value)) : 0;
+    });
   }
 
-  private applyBypassState() {
-    if (!this.source || !this.gainNode || !this.context) return;
-
-    try {
-      // 断开所有现有连接（捕获已断开的错误）
-      try {
-        this.source.disconnect();
-      } catch {
-        /* already disconnected */
-      }
-      this.filters.forEach((filter) => {
-        try {
-          filter.disconnect();
-        } catch {
-          /* already disconnected */
-        }
-      });
-      try {
-        this.gainNode.disconnect();
-      } catch {
-        /* already disconnected */
-      }
-
-      if (this.bypass) {
-        // EQ被禁用时，直接连接到输出
-        this.source.connect(this.gainNode);
-        this.gainNode.connect(this.context.destination);
-      } else {
-        // EQ启用时，通过滤波器链连接
-        this.source.connect(this.filters[0]);
-        this.filters.forEach((filter, index) => {
-          if (index < this.filters.length - 1) {
-            filter.connect(this.filters[index + 1]);
-          }
-        });
-        this.filters[this.filters.length - 1].connect(this.gainNode);
-        this.gainNode.connect(this.context.destination);
-      }
-    } catch (error) {
-      console.error('Error applying EQ state, attempting fallback:', error);
-      // Fallback: connect source directly to destination
-      try {
-        if (this.source && this.context) {
-          this.source.connect(this.context.destination);
-          console.log('Fallback: connected source directly to destination');
-        }
-      } catch (fallbackError) {
-        console.error('Fallback connection also failed:', fallbackError);
-        this.emit('audio_error', { type: 'graph_disconnected', error: fallbackError });
-      }
-    }
+  private applyEQ() {
+    const payload = { enabled: !this.bypass, gains: this.getEQGains() };
+    invoke('audio_set_eq', payload).catch((error) => {
+      console.warn('下发 EQ 设置失败:', error);
+    });
   }
+
+  // ==================== 操作锁 ====================
 
   // 设置操作锁，带超时自动释放
   private setOperationLock(): boolean {
@@ -501,24 +607,24 @@ class AudioService {
       this.operationLockTimer = null;
     }
 
-    // 清除存储的锁
-    localStorage.removeItem('audioOperationLock');
+    try {
+      localStorage.removeItem('audioOperationLock');
+    } catch (error) {
+      console.error('清除存储的操作锁信息失败:', error);
+    }
   }
 
-  // 播放控制相关
+  // ==================== 播放控制 ====================
+
   public play(
     url: string,
     track: SongResult,
     isPlay: boolean = true,
     seekTime: number = 0,
-    existingSound?: Howl
-  ): Promise<Howl> {
+    existingSound?: PreloadedTrack | null
+  ): Promise<AmpSound> {
     // 如果没有提供新的 URL 和 track，且当前有音频实例，则继续播放当前音频
     if (this.currentSound && !url && !track) {
-      if (this.seekLock && this.seekDebounceTimer) {
-        clearTimeout(this.seekDebounceTimer);
-        this.seekLock = false;
-      }
       this.currentSound.play();
       return Promise.resolve(this.currentSound);
     }
@@ -540,365 +646,375 @@ class AudioService {
       return Promise.reject(new Error('缺少必要参数: url和track'));
     }
 
-    // 检查是否是同一首歌曲的无缝切换（Hot-Swap）
-    const isHotSwap =
-      this.currentTrack && track && this.currentTrack.id === track.id && this.currentSound;
+    // 如果有尚未结束的上一次播放请求，直接终结它，避免两条加载链互相覆盖
+    if (this.pendingPlayReject) {
+      const rejectPending = this.pendingPlayReject;
+      this.pendingPlayReject = null;
+      rejectPending(new Error('操作锁激活：新的播放请求已取代当前请求'));
+    }
+
+    const isHotSwap = !!(this.currentTrack && this.currentSound && this.currentTrack.id === track.id);
 
     if (isHotSwap) {
       console.log('audioService: 检测到同一首歌曲的源切换，启用无缝切换模式');
     }
 
-    return new Promise<Howl>((resolve, reject) => {
-      let retryCount = 0;
-      const maxRetries = 1;
-
-      // 如果有正在加载的 pendingSound，先清理掉
-      if (this.pendingSound) {
-        console.log('audioService: 清理正在加载的 pendingSound');
-        this.pendingSound.unload();
-        this.pendingSound = null;
+    // 预加载探测出的时长作为兜底
+    let fallbackDuration = 0;
+    try {
+      if (existingSound) {
+        fallbackDuration = existingSound.duration() || 0;
       }
+    } catch {
+      fallbackDuration = 0;
+    }
 
-      const tryPlay = async () => {
+    const maxRetries = 1;
+    const sequence = ++this.playSequence;
+
+    const playPromise = new Promise<AmpSound>((resolve, reject) => {
+      let retryCount = 0;
+
+      const finalize = () => {
+        this.pendingPlayReject = null;
+        this.transitioning = false;
+        this.loading = false;
+      };
+
+      /** 若本次请求已被更晚的播放请求取代，则安静地终结自己 */
+      const abortIfStale = (): boolean => {
+        if (sequence === this.playSequence) return false;
+        console.warn('audioService: 本次播放请求已被新的请求取代，丢弃旧加载链');
+        if (this.pendingPlayReject === reject) {
+          this.pendingPlayReject = null;
+        }
+        reject(new Error('操作锁激活：播放请求已被新的请求取代'));
+        return true;
+      };
+
+      const attempt = async () => {
+        if (abortIfStale()) return;
+
         try {
-          console.log('audioService: 开始创建音频对象');
+          this.transitioning = true;
+          this.loading = true;
 
-          // 确保 Howler 上下文已初始化
-          if (!Howler.ctx) {
-            console.log('audioService: 初始化 Howler 上下文');
-            Howler.ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-          }
+          const oldSound = this.currentSound;
 
-          // 确保使用同一个音频上下文
-          if (Howler.ctx.state === 'closed') {
-            console.log('audioService: 重新创建音频上下文');
-            Howler.ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-            this.context = Howler.ctx;
-            Howler.masterGain = this.context.createGain();
-            Howler.masterGain.connect(this.context.destination);
-            // 重新创建上下文后恢复输出设备
-            this.restoreSavedAudioDevice();
-          }
-
-          // 恢复上下文状态
-          if (Howler.ctx.state === 'suspended') {
-            console.log('audioService: 恢复暂停的音频上下文');
-            await Howler.ctx.resume();
-          }
-
-          // 非热切换模式下，先停止并清理现有的音频实例
-          if (!isHotSwap && this.currentSound) {
-            console.log('audioService: 停止并清理现有的音频实例');
-            // 确保任何进行中的seek操作被取消
-            if (this.seekLock && this.seekDebounceTimer) {
-              clearTimeout(this.seekDebounceTimer);
-              this.seekLock = false;
-            }
-            this.currentSound.stop();
-            this.currentSound.unload();
-            this.currentSound = null;
-          }
-
-          // 清理 EQ 但保持上下文 (热切换时暂时不清理，等切换完成后再处理)
-          if (!isHotSwap) {
-            console.log('audioService: 清理 EQ');
-            await this.disposeEQ(true);
-          }
-
-          // 如果不是热切换，立即更新 currentTrack
-          if (!isHotSwap) {
-            this.currentTrack = track;
-          }
-
-          let newSound: Howl;
-
-          if (existingSound) {
-            console.log('audioService: 使用预加载的 Howl 对象');
-            newSound = existingSound;
-            // 确保 volume 和 rate 正确
-            newSound.volume(1); // 内部 volume 设为 1，由 Howler.masterGain 控制实际音量
-            newSound.rate(this.playbackRate);
-
-            // 重新绑定事件监听器，因为 PreloadService 可能没有绑定这些
-            // 注意：Howler 允许重复绑定，但最好先清理（如果无法清理，就直接绑定，Howler 是 EventEmitter）
-            // 这里我们假设 existingSound 是干净的或者我们只绑定我们需要关心的
-          } else {
-            console.log('audioService: 创建新的 Howl 对象');
-            newSound = new Howl({
-              src: [url],
-              html5: true,
-              autoplay: false,
-              volume: 1, // 禁用 Howler.js 音量控制
-              rate: this.playbackRate,
-              format: ['mp3', 'aac']
-            });
-          }
-
-          // 统一设置事件处理
-          const setupEvents = () => {
-            newSound.off('loaderror');
-            newSound.off('playerror');
-            newSound.off('load');
-
-            newSound.on('loaderror', (_, error) => {
-              console.error('Audio load error:', error);
-              this.emit('loaderror', { track, error });
-              if (retryCount < maxRetries && !existingSound) {
-                // 预加载的音频通常已经 loaded，不应重试
-                retryCount++;
-                console.log(`Retrying playback (${retryCount}/${maxRetries})...`);
-                setTimeout(tryPlay, 1000 * retryCount);
-              } else {
-                this.emit('url_expired', track);
-                this.releaseOperationLock();
-                if (isHotSwap) this.pendingSound = null;
-                reject(new Error('音频加载失败，请尝试切换其他歌曲'));
-              }
-            });
-
-            newSound.on('playerror', (_, error) => {
-              console.error('Audio play error:', error);
-              this.emit('playerror', { track, error });
-              if (retryCount < maxRetries) {
-                retryCount++;
-                console.log(`Retrying playback (${retryCount}/${maxRetries})...`);
-                setTimeout(tryPlay, 1000 * retryCount);
-              } else {
-                this.emit('url_expired', track);
-                this.releaseOperationLock();
-                if (isHotSwap) this.pendingSound = null;
-                reject(new Error('音频播放失败，请尝试切换其他歌曲'));
-              }
-            });
-
-            const onLoaded = async () => {
-              try {
-                // 如果是热切换，现在执行切换逻辑
-                if (isHotSwap) {
-                  console.log('audioService: 执行无缝切换');
-
-                  // 1. 获取当前播放进度或使用指定的 seekTime
-                  let targetPos = 0;
-                  if (seekTime > 0) {
-                    // 如果有指定的 seekTime（如恢复播放进度），优先使用
-                    targetPos = seekTime;
-                    console.log(`audioService: 使用指定的 seekTime: ${seekTime}s`);
-                  } else if (this.currentSound) {
-                    // 否则同步当前进度
-                    targetPos = this.currentSound.seek() as number;
-                  }
-
-                  // 2. 同步新音频进度
-                  newSound.seek(targetPos);
-
-                  // 3. 初始化新音频的 EQ
-                  await this.disposeEQ(true);
-                  await this.setupEQ(newSound);
-
-                  // 4. 播放新音频
-                  if (isPlay) {
-                    newSound.play();
-                  }
-
-                  // 5. 停止旧音频
-                  if (this.currentSound) {
-                    this.currentSound.stop();
-                    this.currentSound.unload();
-                  }
-
-                  // 6. 更新引用
-                  this.currentSound = newSound;
-                  this.currentTrack = track;
-                  this.pendingSound = null;
-
-                  console.log(`audioService: 无缝切换完成，进度同步至 ${targetPos}s`);
-                } else {
-                  // 普通加载逻辑
-                  await this.setupEQ(newSound);
-                  this.currentSound = newSound;
-                }
-
-                // 重新应用已保存的音量
-                const savedVolume = localStorage.getItem('volume');
-                if (savedVolume) {
-                  this.applyVolume(parseFloat(savedVolume));
-                }
-
-                if (this.currentSound) {
-                  try {
-                    if (!isHotSwap && seekTime > 0) {
-                      this.currentSound.seek(seekTime);
-                    }
-
-                    console.log('audioService: 音频加载成功，设置 EQ');
-                    this.updateMediaSessionMetadata(track);
-                    this.updateMediaSessionPositionState();
-                    this.emit('load');
-
-                    if (!isHotSwap) {
-                      console.log('audioService: 音频完全初始化，isPlay =', isPlay);
-                      if (isPlay) {
-                        console.log('audioService: 开始播放');
-                        this.currentSound.play();
-                      }
-                    }
-
-                    resolve(this.currentSound);
-                  } catch (error) {
-                    console.error('Audio initialization failed:', error);
-                    reject(error);
-                  }
-                }
-              } catch (error) {
-                console.error('Audio initialization failed:', error);
-                reject(error);
-              }
-            };
-
-            if (newSound.state() === 'loaded') {
-              onLoaded();
-            } else {
-              newSound.once('load', onLoaded);
-            }
-          };
-
-          setupEvents();
-
+          // 计算起点位置：热切换沿用当前播放位置
+          let targetPosition = 0;
           if (isHotSwap) {
-            this.pendingSound = newSound;
+            if (seekTime > 0) {
+              targetPosition = seekTime;
+              console.log(`audioService: 使用指定的 seekTime: ${seekTime}s`);
+            } else {
+              targetPosition = this.getCurrentPosition();
+            }
           } else {
-            this.currentSound = newSound;
+            targetPosition = Math.max(0, seekTime);
           }
 
-          // 设置音频事件监听 (play, pause, end, seek)
-          // ... (保持原有的事件监听逻辑不变，但需要确保绑定到 newSound)
-          const soundInstance = newSound;
-          if (soundInstance) {
-            // 清除旧的监听器以防重复
-            soundInstance.off('play');
-            soundInstance.off('pause');
-            soundInstance.off('end');
-            soundInstance.off('seek');
+          // 内核 audio_play 内部会先停掉旧的解码链（单解码链内核），这里只同步本地引用
+          if (oldSound) {
+            oldSound.stateValue = 'unloaded';
+          }
 
-            soundInstance.on('play', () => {
-              if (this.currentSound === soundInstance) {
-                this.updateMediaSessionState(true);
-                this.emit('play');
-              }
-            });
+          this.currentTrack = track;
 
-            soundInstance.on('pause', () => {
-              if (this.currentSound === soundInstance) {
-                this.updateMediaSessionState(false);
-                this.emit('pause');
-              }
-            });
+          const newSound = new KernelAmpSound(this, url);
+          newSound.stateValue = 'loading';
+          newSound.durationSecs = fallbackDuration;
+          this.currentSound = newSound;
+          this.durationSecs = fallbackDuration;
+          this.pendingPlayReject = reject;
 
-            soundInstance.on('end', () => {
-              if (this.currentSound === soundInstance) {
-                this.emit('end');
-              }
-            });
+          const args: { url: string; startSecs?: number } = { url };
+          if (targetPosition > 0) {
+            args.startSecs = targetPosition;
+          }
 
-            soundInstance.on('seek', () => {
-              if (this.currentSound === soundInstance) {
-                this.updateMediaSessionPositionState();
-                this.emit('seek');
-              }
-            });
+          console.log('audioService: 调用内核 audio_play 开始解码');
+          const info = await invoke<AudioInfoResult>('audio_play', args);
+
+          if (abortIfStale()) return;
+
+          const durationSecs = (info?.durationMs || 0) / 1000;
+          this.durationSecs = durationSecs > 0 ? durationSecs : fallbackDuration;
+          newSound.durationSecs = this.durationSecs;
+          newSound.stateValue = 'loaded';
+          newSound.lastPositionSecs = Math.max(0, targetPosition);
+
+          this.basePositionSecs = Math.max(0, targetPosition);
+          this.baseTimestamp = performance.now();
+          this.lastLocalSeekTimestamp = performance.now();
+          this.retryCount = 0;
+
+          // 补发当前 EQ / 音量 / 播放速率
+          this.applyEQ();
+          try {
+            await invoke('audio_set_volume', { volume: this.volumeValue });
+          } catch (error) {
+            console.warn('下发音量失败:', error);
+          }
+          if (this.playbackRate !== 1) {
+            try {
+              await invoke('audio_set_rate', { rate: this.playbackRate });
+            } catch (error) {
+              console.warn('下发播放速率失败:', error);
+            }
+          }
+
+          // 更新 MediaSession
+          this.updateMediaSessionMetadata(track);
+          this.updateMediaSessionPositionState();
+
+          this.emit('load');
+
+          if (isPlay) {
+            this.kernelPlaying = true;
+            this.transitioning = false;
+            this.loading = false;
+            this.pendingPlayReject = null;
+            this.updateMediaSessionState(true);
+            this.emit('play');
+            resolve(newSound);
+          } else {
+            try {
+              await invoke('audio_pause');
+            } catch (error) {
+              console.warn('audioService: 加载后暂停失败:', error);
+            }
+            this.kernelPlaying = false;
+            finalize();
+            resolve(newSound);
           }
         } catch (error) {
-          console.error('Error creating audio instance:', error);
-          this.releaseOperationLock();
-          reject(error);
+          if (abortIfStale()) return;
+
+          console.error('Audio load error:', error);
+          this.emit('loaderror', { track, error });
+
+          if (retryCount < maxRetries) {
+            retryCount++;
+            this.retryCount = retryCount;
+            console.log(`Retrying playback (${retryCount}/${maxRetries})...`);
+            setTimeout(() => {
+              void attempt();
+            }, 1000 * retryCount);
+            return;
+          }
+
+          this.emit('url_expired', track);
+          this.kernelPlaying = false;
+          if (this.currentSound) {
+            this.currentSound.stateValue = 'unloaded';
+            this.currentSound.durationSecs = 0;
+          }
+          finalize();
+          reject(new Error('音频加载失败，请尝试切换其他歌曲'));
         }
       };
 
-      tryPlay();
-    }).finally(() => {
+      void attempt();
+    });
+
+    return playPromise.finally(() => {
       // 无论成功或失败都解除操作锁
       this.releaseOperationLock();
     });
   }
 
-  getCurrentSound() {
+  public getCurrentSound(): AmpSound | null {
     return this.currentSound;
   }
 
-  getCurrentTrack() {
+  public getCurrentTrack() {
     return this.currentTrack;
   }
 
-  stop() {
+  /** 恢复播放（内核当前处于暂停态时使用），不重新加载 URL */
+  public resume(): void {
+    this.forceResetOperationLock();
+
+    if (!this.currentSound) {
+      // 没有音频对象时，直接尝试让内核恢复
+      invoke('audio_resume').catch((error) => {
+        console.error('恢复播放失败:', error);
+      });
+      return;
+    }
+
+    if (this.kernelPlaying) return;
+
+    void this.resumeKernelPlayback(0);
+  }
+
+  private async resumeKernelPlayback(retry: number): Promise<void> {
+    try {
+      await invoke('audio_resume');
+      this.kernelPlaying = true;
+      this.baseTimestamp = performance.now();
+      this.updateMediaSessionState(true);
+      this.emit('play');
+    } catch (error) {
+      console.error('Audio play error:', error);
+      this.emit('playerror', { track: this.currentTrack, error });
+
+      if (retry < 1) {
+        console.log('Retrying resume (1/1)...');
+        setTimeout(() => {
+          void this.resumeKernelPlayback(retry + 1);
+        }, 1000);
+      } else {
+        this.emit('url_expired', this.currentTrack);
+      }
+    }
+  }
+
+  public stop() {
     // 强制重置操作锁并继续执行
     this.forceResetOperationLock();
 
     try {
       if (this.currentSound) {
-        try {
-          // 确保任何进行中的seek操作被取消
-          if (this.seekLock && this.seekDebounceTimer) {
-            clearTimeout(this.seekDebounceTimer);
-            this.seekLock = false;
-          }
-          this.currentSound.stop();
-          this.currentSound.unload();
-        } catch (error) {
+        invoke('audio_stop').catch((error) => {
           console.error('停止音频失败:', error);
-        }
-        this.currentSound = null;
+        });
+        this.currentSound.stateValue = 'unloaded';
       }
 
+      this.currentSound = null;
       this.currentTrack = null;
+      this.kernelPlaying = false;
+      this.loading = false;
+      this.basePositionSecs = 0;
+      this.baseTimestamp = 0;
+      this.durationSecs = 0;
+
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'none';
       }
-      this.disposeEQ();
     } catch (error) {
       console.error('停止音频时发生错误:', error);
     }
   }
 
+  /** AmpSound.stop() 的实现入口：停止当前内核播放，但保留 sound 引用（与旧实现一致） */
+  public stopSound(sound: KernelAmpSound): void {
+    this.forceResetOperationLock();
+
+    if (sound.stateValue !== 'unloaded') {
+      invoke('audio_stop').catch((error) => {
+        console.error('停止音频失败:', error);
+      });
+    }
+
+    sound.stateValue = 'unloaded';
+    sound.lastPositionSecs = 0;
+
+    if (this.currentSound === sound) {
+      this.kernelPlaying = false;
+      this.basePositionSecs = 0;
+      this.baseTimestamp = performance.now();
+    }
+  }
+
+  /** AmpSound.unload() 的实现入口：释放内核资源并清空当前引用 */
+  public unloadSound(sound: KernelAmpSound): void {
+    this.stopSound(sound);
+    sound.stateValue = 'unloaded';
+    sound.durationSecs = 0;
+
+    if (this.currentSound === sound) {
+      this.currentSound = null;
+      this.kernelPlaying = false;
+      this.loading = false;
+      this.basePositionSecs = 0;
+      this.durationSecs = 0;
+    }
+  }
+
   setVolume(volume: number) {
-    this.applyVolume(volume);
+    const normalizedVolume = Math.max(0, Math.min(1, volume));
+    this.volumeValue = normalizedVolume;
+    localStorage.setItem('volume', normalizedVolume.toString());
+
+    invoke('audio_set_volume', { volume: normalizedVolume }).catch((error) => {
+      console.warn('设置音量失败:', error);
+    });
+  }
+
+  public getVolumeValue(): number {
+    return this.volumeValue;
   }
 
   seek(time: number) {
     // 直接强制重置操作锁
     this.forceResetOperationLock();
 
-    if (this.currentSound) {
-      try {
-        // 直接执行seek操作
-        this.currentSound.seek(time);
-        // 触发seek事件
+    const target = Math.max(0, Number.isFinite(time) ? time : 0);
+    const now = performance.now();
+
+    // 先让 UI 立刻跟手
+    this.emit('seek_start', target);
+    this.basePositionSecs = target;
+    this.baseTimestamp = now;
+    this.lastLocalSeekTimestamp = now;
+
+    if (!this.currentSound) return;
+
+    this.currentSound.lastPositionSecs = target;
+
+    const requestId = ++this.seekRequestId;
+    invoke<AudioSeekResult>('audio_seek', { secs: target })
+      .then((result) => {
+        if (requestId !== this.seekRequestId) return;
+
+        const positionSecs =
+          typeof result?.positionSecs === 'number' && Number.isFinite(result.positionSecs)
+            ? Math.max(0, result.positionSecs)
+            : target;
+
+        this.basePositionSecs = positionSecs;
+        this.baseTimestamp = performance.now();
+        this.lastLocalSeekTimestamp = performance.now();
+        if (this.currentSound) {
+          this.currentSound.lastPositionSecs = positionSecs;
+        }
+
         this.updateMediaSessionPositionState();
-        this.emit('seek', time);
-      } catch (error) {
+        this.emit('seek', positionSecs);
+      })
+      .catch((error) => {
         console.error('Seek操作失败:', error);
-      }
-    }
+        this.emit('audio_error', { type: 'seek_failed', error });
+      });
   }
 
   pause() {
     this.forceResetOperationLock();
 
-    if (this.currentSound) {
-      try {
-        // 确保任何进行中的seek操作被取消
-        if (this.seekLock && this.seekDebounceTimer) {
-          clearTimeout(this.seekDebounceTimer);
-          this.seekLock = false;
-        }
-        this.currentSound.pause();
-      } catch (error) {
-        console.error('暂停音频失败:', error);
-      }
-    }
-  }
+    const sound = this.currentSound;
+    if (!sound) return;
 
-  clearAllListeners() {
-    this.callbacks = {};
+    try {
+      const frozen = this.getCurrentPosition();
+      const now = performance.now();
+
+      this.kernelPlaying = false;
+      this.basePositionSecs = frozen;
+      this.baseTimestamp = now;
+      sound.lastPositionSecs = frozen;
+
+      this.updateMediaSessionState(false);
+      this.emit('pause');
+
+      invoke('audio_pause').catch((error) => {
+        console.error('暂停音频失败:', error);
+      });
+    } catch (error) {
+      console.error('暂停音频失败:', error);
+    }
   }
 
   public getCurrentPreset(): string | null {
@@ -909,29 +1025,72 @@ class AudioService {
     localStorage.setItem('currentPreset', preset);
   }
 
+  public setPlaybackRate(rate: number) {
+    const targetRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+
+    // 先把当前插值位置结算掉，避免换速率后位置跳变
+    const currentPosition = this.getCurrentPosition();
+    this.basePositionSecs = currentPosition;
+    this.baseTimestamp = performance.now();
+    this.playbackRate = targetRate;
+
+    if ('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession) {
+      this.updateMediaSessionPositionState();
+    }
+
+    if (!this.currentSound) return;
+
+    invoke('audio_set_rate', { rate: targetRate }).catch((error) => {
+      console.warn('设置播放速率失败:', error);
+      this.emit('audio_error', { type: 'rate_failed', error });
+    });
+  }
+
+  public getPlaybackRate(): number {
+    return this.playbackRate;
+  }
+
+  // ==================== 位置 / 时长 ====================
+
+  /** 当前播放位置（秒，带插值；暂停时冻结） */
+  public getCurrentPosition(): number {
+    const sound = this.currentSound;
+    if (!sound) return 0;
+
+    let position = this.basePositionSecs;
+    if (this.kernelPlaying && this.baseTimestamp > 0) {
+      position += ((performance.now() - this.baseTimestamp) / 1000) * this.playbackRate;
+    }
+
+    if (this.durationSecs > 0) {
+      position = Math.min(position, this.durationSecs);
+    }
+
+    return Math.max(0, position);
+  }
+
+  public getCurrentDuration(): number {
+    return this.durationSecs;
+  }
+
+  public isKernelPlaying(): boolean {
+    return this.kernelPlaying;
+  }
+
   // ==================== 音频输出设备管理 ====================
 
   /**
-   * 获取可用的音频输出设备列表
+   * 获取可用的音频输出设备列表（由内核枚举）
    */
   public async getAudioOutputDevices(): Promise<AudioOutputDevice[]> {
     try {
-      // 先尝试获取一个临时音频流来触发权限授予
-      // 确保 enumerateDevices 返回完整的设备信息（包括 label）
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        stream.getTracks().forEach((track) => track.stop());
-      } catch {
-        // 即使失败也继续，可能已有权限
-      }
+      const result = await invoke<AudioDevicesResult>('audio_devices');
+      const devices = Array.isArray(result?.devices) ? result.devices : [];
 
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const audioOutputs = devices.filter((d) => d.kind === 'audiooutput');
-
-      return audioOutputs.map((device, index) => ({
-        deviceId: device.deviceId,
+      return devices.map((device, index) => ({
+        deviceId: device.id,
         label: device.label || `Speaker ${index + 1}`,
-        isDefault: device.deviceId === 'default' || device.deviceId === ''
+        isDefault: !!device.isDefault
       }));
     } catch (error) {
       console.error('枚举音频设备失败:', error);
@@ -940,23 +1099,15 @@ class AudioService {
   }
 
   /**
-   * 设置音频输出设备
-   * 使用 AudioContext.setSinkId() 而不是 HTMLMediaElement.setSinkId()
-   * 因为音频通过 MediaElementAudioSourceNode 进入 Web Audio 图后，
-   * HTMLMediaElement.setSinkId() 不再生效
+   * 设置音频输出设备（由内核切换）
    */
   public async setAudioOutputDevice(deviceId: string): Promise<boolean> {
     try {
-      if (this.context && typeof (this.context as any).setSinkId === 'function') {
-        await (this.context as any).setSinkId(deviceId);
-        this.currentSinkId = deviceId;
-        localStorage.setItem('audioOutputDeviceId', deviceId);
-        console.log('音频输出设备已切换:', deviceId);
-        return true;
-      } else {
-        console.warn('AudioContext.setSinkId 不可用');
-        return false;
-      }
+      await invoke('audio_set_device', { deviceId });
+      this.currentSinkId = deviceId;
+      localStorage.setItem('audioOutputDeviceId', deviceId);
+      console.log('音频输出设备已切换:', deviceId);
+      return true;
     } catch (error) {
       console.error('设置音频输出设备失败:', error);
       return false;
@@ -970,159 +1121,31 @@ class AudioService {
     return this.currentSinkId;
   }
 
-  /**
-   * 恢复保存的音频输出设备设置
-   */
-  private async restoreSavedAudioDevice(): Promise<void> {
-    const savedDeviceId = localStorage.getItem('audioOutputDeviceId');
-    if (savedDeviceId && savedDeviceId !== 'default') {
-      try {
-        await this.setAudioOutputDevice(savedDeviceId);
-      } catch (error) {
-        console.warn('恢复音频输出设备失败，回退到默认设备:', error);
-        localStorage.removeItem('audioOutputDeviceId');
-        this.currentSinkId = 'default';
-      }
-    }
-  }
+  // ==================== 状态查询 ====================
 
-  /**
-   * 设置 AudioContext 状态监控
-   * 监听上下文状态变化，自动恢复 suspended 状态
-   */
-  private setupContextStateMonitoring() {
-    if (!this.context || this.contextStateMonitoringInitialized) return;
-
-    this.context.addEventListener('statechange', async () => {
-      console.log('AudioContext state changed:', this.context?.state);
-
-      if (this.context?.state === 'suspended' && this.currentSound?.playing()) {
-        console.log('AudioContext suspended while playing, attempting to resume...');
-        try {
-          await this.context.resume();
-          console.log('AudioContext resumed successfully');
-        } catch (e) {
-          console.error('Failed to resume AudioContext:', e);
-          this.emit('audio_error', { type: 'context_suspended', error: e });
-        }
-      } else if (this.context?.state === 'closed') {
-        console.warn('AudioContext was closed unexpectedly');
-        this.emit('audio_error', { type: 'context_closed' });
-      }
-    });
-
-    this.contextStateMonitoringInitialized = true;
-    console.log('AudioContext state monitoring initialized');
-  }
-
-  /**
-   * 验证音频图是否正确连接
-   * 用于检测音频播放前的图状态
-   */
-  // 检查音频图是否连接（调试用，保留供 EQ 诊断）
-  // @ts-ignore 保留供调试使用
-  private isAudioGraphConnected(): boolean {
-    if (!this.context || !this.gainNode || !this.source) {
-      return false;
-    }
-
-    try {
-      // 检查 context 是否运行
-      if (this.context.state !== 'running') {
-        console.warn('AudioContext is not running, state:', this.context.state);
-        return false;
-      }
-
-      // Web Audio API 不直接暴露连接状态，
-      // 但我们可以验证节点存在且 context 有效
-      return true;
-    } catch (e) {
-      console.error('Error checking audio graph:', e);
-      return false;
-    }
-  }
-
-  public setPlaybackRate(rate: number) {
-    if (!this.currentSound) return;
-    this.playbackRate = rate;
-
-    // Howler 的 rate() 在 html5 模式下不生效
-    this.currentSound.rate(rate);
-
-    // 取出底层 HTMLAudioElement，改原生 playbackRate
-    const sounds = (this.currentSound as any)._sounds as any[];
-    sounds.forEach(({ _node }) => {
-      if (_node instanceof HTMLAudioElement) {
-        _node.playbackRate = rate;
-      }
-    });
-
-    // 同步给 Media Session UI
-    if ('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession) {
-      navigator.mediaSession.setPositionState({
-        duration: this.currentSound.duration(),
-        playbackRate: rate,
-        position: this.currentSound.seek() as number
-      });
-    }
-  }
-
-  public getPlaybackRate(): number {
-    return this.playbackRate;
-  }
-
-  // 新的音量调节方法
-  private applyVolume(volume: number) {
-    // 确保值在0到1之间
-    const normalizedVolume = Math.max(0, Math.min(1, volume));
-
-    // 使用线性缩放音量
-    const linearVolume = normalizedVolume;
-
-    // 将音量应用到所有相关节点
-    if (this.gainNode) {
-      // 立即设置音量
-      this.gainNode.gain.cancelScheduledValues(this.context!.currentTime);
-      this.gainNode.gain.setValueAtTime(linearVolume, this.context!.currentTime);
-    } else {
-      this.currentSound?.volume(linearVolume);
-    }
-
-    // 保存值
-    localStorage.setItem('volume', linearVolume.toString());
-
-    console.log('Volume applied (linear):', linearVolume);
-  }
-
-  // 添加方法检查当前音频是否在加载状态
+  // 检查当前音频是否在加载状态（audio_play 尚未完成）
   isLoading(): boolean {
-    if (!this.currentSound) return false;
-
-    // 检查Howl对象的内部状态
-    // 如果状态为1表示已经加载但未完成，状态为2表示正在加载
-    const state = (this.currentSound as any)._state;
-    // 如果操作锁激活也认为是加载状态
-    return this.operationLock || state === 'loading' || state === 1;
+    if (this.loading) return true;
+    return this.currentSound?.stateValue === 'loading';
   }
 
-  // 检查音频是否真正在播放
+  // 检查音频是否真正在播放：内核 playing + 已加载 + 未暂停
   isActuallyPlaying(): boolean {
-    if (!this.currentSound) return false;
+    const sound = this.currentSound;
+    if (!sound) return false;
+    if (this.isLoading()) return false;
+    if (sound.stateValue !== 'loaded') return false;
+    return this.kernelPlaying;
+  }
 
-    try {
-      // 核心判断：Howler API 是否报告正在播放 + 音频上下文是否正常
-      // 注意：不再检查 isAudioGraphConnected()，因为 EQ 重建期间
-      // source/gainNode 会暂时为 null，导致误判为未播放
-      const isPlaying = this.currentSound.playing();
-      const isLoading = this.isLoading();
-      const contextRunning = Howler.ctx && Howler.ctx.state === 'running';
-
-      return isPlaying && !isLoading && contextRunning;
-    } catch (error) {
-      console.error('检查播放状态出错:', error);
-      return false;
+  /** 供调试/外部查看是否还有内核事件订阅 */
+  public disposeKernelListener(): void {
+    if (this.unlistenKernel) {
+      this.unlistenKernel();
+      this.unlistenKernel = null;
     }
   }
 }
 
 export const audioService = new AudioService();
+export type { AmpSound };

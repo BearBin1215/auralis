@@ -90,3 +90,90 @@
 
 - Rust 版把「未登录」映射成 HTTP 401（响应体 `code=301`），已在 `request.ts` 里把 301/401 一并当登出处理。
 - `/song/url/v1` 用 v0 接口 + 码率映射兜底，音质档位语义略有差异（`hires` 与 `sky` 都按最高码率要）。
+
+## M2 原生播放内核（2026-12-03）
+
+**范围**：Rust 侧播放内核（HTTP Range 流式读取 + symphonia 解码 + rodio/cpal 输出 + 10 段 EQ +
+设备枚举/切换 + 进度事件）；渲染层 `audioService` 改为内核适配层，`preloadService` 改为元数据探测；
+删除 howler/tunajs 与死代码 `eqService.ts`。
+
+**命令与结果**
+
+| 步骤 | 命令 | 结果 |
+| --- | --- | --- |
+| 前端类型 | `pnpm typecheck` | 退出码 0 |
+| 前端构建 | `pnpm build` | 退出码 0（25.4 s） |
+| Rust 检查 | `cargo clippy --all-targets -- -D warnings` | 退出码 0 |
+| 内核单测 | `cargo test --bin amp-tauri` | `3 passed`（EQ：直通、低频 +12 dB 增益、旁路） |
+| 格式 | `cargo fmt --check` | 通过 |
+| release 构建 | `pnpm tauri build --no-bundle` | 退出码 0（7 min 22 s） |
+
+**内核自检（`docs/logs/m2-dev.log`，`AMP_AUDIO_SELFTEST=1`）**
+
+```
+[selftest] 曲目 id=509781655 url=http://m702.music.126.net/...
+[audio] 输出流已打开 sr=48000 ch=2
+[selftest] play ok 时长=45000ms 采样率=48000 声道=2
+[selftest] 进度推进 2.99s -> 4.94s（差 1.95s，应接近 2s）
+[selftest] seek 到 30.0s，实际 30.98s
+[selftest] 暂停后位置应不动 31.00s -> 31.00s
+[selftest] 恢复后位置 31.98s
+[selftest] EQ/音量下发后位置 32.98s（仍在推进说明链路未断）
+[selftest] stop 后状态 {"durationSecs":0.0,"paused":false,"playing":false,"positionSecs":0.0,"rate":1.0,"url":null}
+```
+
+**渲染层适配层联调（`scripts/audio-adapter-test.mjs`，CDP 驱动真实页面）**
+
+```
+PASS  audioService.play 成功  {"ok":true,"duration":45,"state":"loaded"}
+PASS  进度推进  2s 内推进 2.01s（dur=45.0s, playing=true）
+PASS  seek 到 20s  实际 21.29s
+PASS  暂停冻结位置  21.29s -> 21.29s
+PASS  恢复播放  位置 21.29s -> 23.29s
+PASS  EQ/音量下发后继续播放  位置 23.29s -> 25.07s
+PASS  设备枚举  [{"deviceId":"0","label":"XG27UCGR (NVIDIA High Definition Audio)","isDefault":false}, ...]
+PASS  停止后清空  {"sound":null,"playing":false}
+联调通过
+```
+
+**播放不依赖渲染进程（崩溃测试）**
+
+`AMP_AUDIO_STATUS_FILE` 让内核每 250 ms 落一次状态；在播放中强杀本应用的 WebView2 渲染进程
+（`msedgewebview2.exe --type=renderer`，命令行含 `com.amp.tauri`）后继续读状态文件：
+
+```
+杀渲染进程前： playing=true positionSecs=13.67 durationSecs=45
+杀渲染进程后： playing=true positionSecs=26.39
+再等几秒：     playing=true positionSecs=41.60
+```
+
+页面随后由 WebView2 自动重建（日志里出现新的 `page-load` / `shim ready`），播放从未中断。
+
+**release 构建占用（自检模式，播放中采样 6 s）**
+
+| 状态 | Rust 主进程 CPU | 工作集 |
+| --- | --- | --- |
+| 播放中 | 0.26 % 单核 | 43.1 MB |
+| 播放停止后静置 | 0.26 % 单核 | 41.5 MB |
+
+解码线程开销可以忽略，播放期间的主进程 CPU 与空闲态基本一致；界面开销仍在 WebView2 进程中
+（见 `docs/performance.md`）。
+
+**结论**：播放链路（拉流、解码、输出、跳转、暂停/恢复、EQ、设备枚举、停止）在真实歌曲上全部通过；
+播放只依赖 Rust 线程，渲染层崩溃或重载都不影响。
+
+**未验证**
+
+- 耳朵听感：环境里没有音频回放通道可确认「确实有声音」，只验证到输出流打开、采样时钟推进、
+  状态机正确。
+- 连续播放 1 小时的 CPU/内存曲线；长播与弱网下的缓冲策略（当前 6 MiB 窗口，无重试退避）。
+- 切设备后的实际出声（枚举与重建链路已跑通，但没有逐个设备试听）。
+- 本地音乐 `local://`、VIP 歌曲、`unblock` 音源（M6/M7）。
+- 播放中解码失败的错误事件：内核目前只有 `end` 与命令返回的错误，没有中途 `<error>` 事件
+  （弱网断流会被当成播完，M4 补）。
+
+**已知差异**
+
+- 播放速率用 rodio 的 `Speed`（改声明采样率、由输出端重采样），变速时音高随之变化，
+  与 HTMLAudioElement 的 `playbackRate` 行为一致；EQ 在变速前处理，频段中心不随速率漂移。
+- 每次跳转会重新建立 HTTP 连接（约 0.2–0.5 s），不是原地 seek。

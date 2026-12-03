@@ -24,6 +24,64 @@
 播放内核放在 Rust 的理由：Tauri 的 `window.close()` 会销毁 WebView，播放若在渲染层就会随窗口一起停。
 播放状态由 Rust 通过事件推送，渲染层只负责 UI 与队列规则。
 
+## 播放内核（M2，`src-tauri/src/audio/`）
+
+```
+渲染层 audioService（适配层）
+   │  invoke: audio_play / audio_pause / audio_seek / audio_set_eq ...
+   │  listen: audio:event  ← progress / state / end / error
+   ▼
+AudioEngine（命令入口，Arc 单例，放在 Tauri managed state）
+   │  mpsc 命令 → 结果用一次性通道回传
+   ▼
+amp-audio 线程（rodio / cpal 对象只活在这里）
+   ├─ OutputStream（cpal，懒打开，切设备时重建）
+   ├─ Sink（每次播放/跳转重建）
+   └─ 解码链：HttpReader → Decoder(symphonia) → EqSource(10 段 biquad) → Speed(rate)
+```
+
+**为什么单线程 + 消息传递**：`rodio::OutputStream` 与 `cpal::Stream` 不保证 `Send`，
+塞进共享状态会牵出一堆锁与生命周期问题。改成「音频线程独占全部 rodio 对象 + mpsc 收命令」后，
+命令线程只碰 `Arc<Mutex<Snapshot>>` 与参数槽，窗口隐藏、WebView 挂起都不影响这条线程。
+
+**流式读取（`http_stream.rs`）**：`HttpReader` 实现 `Read + Seek`，后台线程按 Range 请求
+（32 KiB 一片）把数据灌进 6 MiB 内存窗口，读过的部分按 2 MiB 回收；`seek` 只是移动游标并让
+后台重新定位。服务器返回 200（不支持 Range）时会先丢弃游标前的字节，保证仍能顺序播放。
+
+**跳转**：不用 `Sink::try_seek`，而是「丢掉旧 Sink → 在目标位置重建解码链」。
+后者在暂停态也能立即生效，不会卡在等音频线程反馈；代价是每次跳转要重连一次 HTTP（约 0.2–0.5 s）。
+进度换算成 `base_secs + sink.get_pos() * rate`，`base_secs` 是本次解码链的起点。
+
+**EQ（`eq.rs`）**：RBJ peaking biquad 级联，Q=1，频段 31…16000 Hz，参数放在 `EqHandle`
+（`Mutex<EqParams>` + 版本号）里。播放中改增益不重建链路：采样计数器每 256 个采样查一次版本，
+变了才重算系数。`enabled=false` 或全 0 增益时直接直通。
+
+**命令与事件契约**（渲染层只认这一层）：
+
+| 命令 | 参数 | 返回 |
+| --- | --- | --- |
+| `audio_probe` | `url` | `{ durationMs, sampleRate, channels }` |
+| `audio_play` | `url, startSecs?` | 同上 |
+| `audio_pause` / `audio_resume` / `audio_stop` | — | `null` |
+| `audio_seek` | `secs` | `{ positionSecs }` |
+| `audio_set_volume` | `volume` (0–1) | `null` |
+| `audio_set_rate` | `rate` (0.25–4) | `null` |
+| `audio_set_eq` | `enabled, gains[10]` | `null` |
+| `audio_devices` | — | `{ devices: [{id, label, isDefault}], currentId }` |
+| `audio_set_device` | `deviceId` | `null` |
+| `audio_status` | — | `{ playing, paused, positionSecs, durationSecs, rate, url }` |
+
+事件 `audio:event`：`progress`（播放中约 4 Hz）、`state`（play/pause/seek 时）、`end`、`error`。
+
+**排障开关**（都不影响正常使用）：
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `AMP_AUDIO_SELFTEST=1` | 启动后自动取一首真实歌曲，跑「探测→播放→进度→跳转→暂停/恢复→EQ→停止」并打日志 |
+| `AMP_AUDIO_STATUS_FILE=<路径>` | 内核每 250 ms 把播放状态写进该文件，用于验证「窗口/渲染进程没了播放还在」 |
+
+`scripts/audio-adapter-test.mjs` 是渲染层适配层的联调脚本（CDP 驱动真实页面）。
+
 ## 兼容层（src-tauri/assets/preload_shim.js）
 
 Rust 建窗时用 `WebviewWindowBuilder::initialization_script` 注入，执行早于页面脚本，因此
@@ -67,9 +125,9 @@ Rust 建窗时用 `WebviewWindowBuilder::initialization_script` 注入，执行�
 
 ## 待定
 
-- 播放内核的 HTTP Range 拉流与 seek：M2 先做原型验证（symphonia + cpal）。
 - NCM API 用 `ncm-api-rs` 的 axum 路由，若接口不齐则 vendor 补；退路是 Node sidecar。
 - 桌面歌词窗的透明与点击穿透：M5 单独验证。
+- 播放内核的跨平台音频后端：目前 rodio/cpal 在 Windows 上验证，其它平台待测。
 
 ## 本地 API 的覆盖点（M1）
 

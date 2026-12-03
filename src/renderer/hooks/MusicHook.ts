@@ -5,6 +5,7 @@ import { computed, type ComputedRef, nextTick, onUnmounted, ref, watch } from 'v
 import useIndexedDB from '@/hooks/IndexDBHook';
 import { audioService } from '@/services/audioService';
 import type { usePlayerStore } from '@/store';
+import type { AmpSound } from '@/types/audio';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
@@ -45,7 +46,7 @@ export const nowTime = ref(0); // 当前播放时间
 export const allTime = ref(0); // 总播放时间
 export const nowIndex = ref(0); // 当前播放歌词
 export const currentLrcProgress = ref(0); // 来存储当前歌词的进度
-export const sound = ref<Howl | null>(audioService.getCurrentSound());
+export const sound = ref<AmpSound | null>(audioService.getCurrentSound());
 export const isLyricWindowOpen = ref(false); // 新增状态
 export const textColors = ref<any>(getTextColors());
 
@@ -448,7 +449,7 @@ const setupAudioListeners = () => {
       // 重新播放当前歌曲
       if (getPlayerStore().playMusicUrl && playMusic.value) {
         const newSound = await audioService.play(getPlayerStore().playMusicUrl, playMusic.value);
-        sound.value = newSound as Howl;
+        sound.value = newSound as AmpSound;
         setupAudioListeners();
       } else {
         console.error('单曲循环：无可用 URL 或歌曲数据');
@@ -1025,7 +1026,7 @@ window.addEventListener('audio-ready', ((event: CustomEvent) => {
     const { sound: newSound } = event.detail;
     if (newSound) {
       // 更新本地 sound 引用
-      sound.value = newSound as Howl;
+      sound.value = newSound as AmpSound;
 
       // 设置音频监听器
       setupAudioListeners();
