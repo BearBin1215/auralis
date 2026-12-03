@@ -290,3 +290,223 @@ Network Error（之前只在命令行验证过接口）。
 **已知取舍**
 
 - SMTC 用隐藏宿主窗口而非主窗口，换来后台可用；代价是多一个不可见的 Win32 窗口（无 WebView，内存可忽略）。
+
+## M5 桌面歌词窗与后台队列（2026-12-03）
+
+**范围**：独立歌词窗（透明/无边框/置顶/不占任务栏/鼠标穿透/位置记忆）、托盘「桌面歌词」开关、
+歌词进度改由内核驱动；界面被后台策略销毁后，托盘与媒体键的上一首/下一首改由 Rust 按队列镜像
+自行解析播放；界面重建后以 Rust 的队列索引为准接管，不再回放 localStorage 里的旧歌。
+
+**新增与改动的文件**
+
+| 位置 | 内容 |
+| --- | --- |
+| `src-tauri/src/desktop/lyric.rs`（新） | 窗口创建/位置记忆/穿透/拖动/通道转发，托盘勾选联动 |
+| `src-tauri/src/desktop/queue.rs`（新） | 队列镜像（songs/index/level/cookie）、后台切歌、`snapshot` 快照 |
+| `src-tauri/src/desktop/{tray,mod,window}.rs` | 托盘菜单项；`dispatch_action` 接上/下一首；`restore-window` 在窗口已销毁时重建 |
+| `src-tauri/src/main.rs` | `ipc_send` 兜底通道改走专用队列线程；`ipc_invoke` 改 async + `spawn_blocking`；bootstrap 注入 `queue`；`AMP_DEBUG_IPC` 排障通道 |
+| `src/renderer/services/queueMirror.ts`（新）等 | 队列同步、歌词窗内核进度、重建恢复（补丁 18–22） |
+
+**顺带修掉的三个真 bug**（都是本轮实测才暴露的）
+
+1. 在界面线程上同步创建 WebView2 窗口会把消息泵锁死：`open-lyric` 一发整个应用卡住、invoke 永不返回。
+   `run_on_main_thread` 在界面线程上会当场嵌套执行，所以建窗类通道改走专用队列线程。
+2. 窗口已被销毁时 `restore-window` 什么都不做（`exit_mini_mode` 拿不到窗口就直接 return），
+   从歌词窗/迷你条点「恢复」没反应。
+3. `show_main_window` 在界面线程上调用 `run_on_main_thread` 会嵌套建窗卡死；改成先起一次性线程再投递。
+   第 4 条并发风险也一并处理：`ipc_invoke` 原先是同步命令，外挂音源最坏 3×8 秒、整目录扫描都会卡界面。
+
+**实测（`docs/logs/m5-verify.mjs`，CDP 驱动真实窗口）9/9**
+
+```
+PASS  open-lyric 打开了歌词窗  "http://127.0.0.1:1420/index.html#/lyric"
+PASS  歌词窗页面已挂载  {"hash":"#/lyric","nodes":312,"w":800,"h":200}
+PASS  歌词窗路由正确
+PASS  歌词窗就绪后主窗口收到 lyric-window-ready  {"ready":2}
+PASS  歌词窗渲染出了歌词行  {"rows":64,"sample":["晴天 (原唱 周杰伦)","词：周杰伦","曲：周杰伦"]}
+PASS  穿透与置顶切换后窗口仍在
+PASS  歌词窗 control-back 传到主窗口  ["playpause"]
+PASS  close-lyric 关掉了歌词窗
+PASS  主窗口收到 lyric-window-closed  {"closed":2}
+```
+
+**实测（`docs/logs/m5-queue.mjs`）14/14**，关键证据：
+
+```
+PASS  内核开始播放第一首  {"durationMs":270738}
+PASS  主窗口已被销毁（后台只剩歌词窗）
+PASS  后台切歌后仍在播放  {"pos":3.73,"playing":true}
+PASS  播放地址换成了第二首
+PASS  当前歌曲信息已更新为第二首  509781655
+PASS  后台「上一首」回到第一首  2668397359
+PASS  主窗口已重建
+PASS  重建后队列索引以 Rust 为准  {"queueIndex":0,"bootAudio":true,"nowPlayingId":2668397359,"storeSongId":2668397359,"storePlaying":true}
+```
+
+对应日志：`[debug] dispatch nexttrack` → `[queue] 后台切歌成功 index=1 id=509781655` →
+`[debug] dispatch previoustrack` → `[queue] 后台切歌成功 index=0 id=2668397359` → `[window] 界面已重建`。
+
+**未验证**
+
+- 托盘菜单与歌词窗图标按钮的真实鼠标点击（需要桌面操控授权）；媒体键真按仍未做。
+- 多显示器 / 不同 DPI 下的歌词窗拖动与位置记忆、跨重启恢复。
+- 歌词窗锁图标（`set-ignore-mouse`）的真实穿透手感：只验证了调用不报错、窗口仍在。
+
+**已知取舍**
+
+- 后台切歌只支持网易云曲目；本地文件与其它音源需要渲染层解析链路，界面不在时跳过并打日志。
+- 后台切歌不写 localStorage：界面重建靠 `bootstrap.queue` 回填；但后台切歌后直接退出应用再冷启动会回到旧歌。
+- 队列 payload 未带播放模式，后台「下一首」按循环推进。
+- 界面销毁、歌词窗仍开着时切歌：歌词文本要等主窗口重建补推后才更新（内核只有音频没有歌词）。
+- 界面不在时的「收藏」动作没有接收者，只打一行日志。
+
+## M6 下载与本地曲库（2026-12-03）
+
+**范围**：下载队列（进度/完成/失败事件、直链重取、`.part` 临时文件、标签与封面写入、歌词另存、
+已下载记录与删除）、本地曲库扫描与元数据解析、磁盘缓存统计/清理/切目录、文件夹选择与打开目录；
+播放内核补上本地文件直读（`local:///`）。
+
+**实测（`docs/logs/m6-verify.mjs`）12/12**
+
+```
+PASS  get-downloads-path 返回目录  "C:\\Users\\15716\\Downloads"
+PASS  scan-local-music-with-stats 扫到文件  {"count":1,...}
+PASS  parse-local-music-metadata 读出时长/采样率  {"duration":1000}
+PASS  下载完成事件到达  {"filename":"AMP下载测试-晴天.mp3","size":6499053,"path":"C:\\Users\\15716\\Downloads\\晴天 (原唱 周杰伦) - RyaVocal.mp3"}
+PASS  进度事件有推送  {"progress":100,"loaded":6499053,"total":6499053}
+PASS  get-downloaded-music 里出现刚下载的歌  {"count":1,"keys":["al","ar","downloadTime","filename","id","lyric","name","path","picUrl","size","type"]}
+PASS  下载文件真的落盘了
+PASS  resolve-cached-music-url 能处理已下载文件
+PASS  删除后列表不再包含该歌
+PASS  get-disk-cache-stats 返回统计字段  ["cleanupPolicy","directory","enabled","lyricFiles","lyricSizeBytes","maxSizeMB","musicFiles","musicSizeBytes","totalFiles","totalSizeBytes","usage"]
+PASS  歌词缓存写入后能读回
+```
+
+本地元数据字段与 `types/localMusic.ts#LocalMusicMeta` 逐一核对（9 个字段全一致）：
+
+```
+{"album":"未知专辑","artist":"未知艺术家","cover":null,"duration":1000,
+ "filePath":"…\\测试音源 01.wav","fileSize":16044,"lyrics":null,"modifiedTime":…,"title":"测试音源 01"}
+```
+
+**本地文件播放实测**（`m7-verify.mjs` 后半段，同一个内核）：
+
+```
+PASS  audio_probe 能读本地文件时长  {"channels":1,"durationMs":20000,"sampleRate":44100}
+PASS  audio_play 接受 local:/// 地址
+PASS  本地文件播放进度在走  {"pos":2.18,"playing":true}
+PASS  本地文件可以 seek  {"seek":{"positionSecs":8},"pos":9.19}
+PASS  本地文件可以暂停  {"playing":false,"pos":9.22}
+```
+
+**未验证**
+
+- 原生文件夹选择对话框（`select-directory`）与「在资源管理器打开」的真实交互：前者会弹系统窗口、后者会开窗口，属于桌面可见动作，未自动测。
+- flac/m4a/ogg 的标签与封面写入、超大曲库（上千文件）首次解析耗时可接受性。
+- 磁盘缓存的「命中」逻辑本轮未实现（`musicEntries` 恒为空、`cached` 恒为 false），只做了统计/清理/切目录。
+
+**已知差异**
+
+- 下载记录放 `media/downloads.json`（上游塞在 `config.json` 顶层）：记录里带歌词对象，混进主配置会让每次读写配置都变重。
+- 删除已下载歌曲时会连带删除同名 `.lrc`（上游只删音频）；封面 >4 MiB 不嵌入（没有图像压缩依赖）。
+- `clear-audio-cache` 实际只清理历史版本可能残留的缓存文件：内核直接 HTTP 流播放，没有上游那层音频缓存目录。
+- `get-downloads-path` 优先返回配置里的目录，未配置才是系统下载目录。
+
+## M7 扩展能力与外挂音源（2026-12-03）
+
+**范围**：lx-music 脚本 HTTP 代理（异步事件回填 + 取消）、自定义音源插件/lx 脚本导入与落盘、
+网易云登录窗（cookie 转发）、自动更新检查与下载、远程控制配置、语言切换、通知降级、GPU 加速开关、
+重启；外挂音源（unblock）用 Rust 直连酷我/咪咕/酷狗，替代上游 `@unblockneteasemusic/server`。
+
+**实测（`docs/logs/m7-verify.mjs`）14/14**
+
+```
+PASS  lx-music-http-request 立即回执  {"accepted":true,"requestId":"m7-test-…"}
+PASS  lx 代理返回响应事件  {"code":200,"error":null}
+PASS  lx 代理拿到了本地 API 的响应体
+PASS  更新检查通过事件回报状态  {"status":"error","msg":"未配置更新源：请在设置里填写更新仓库（owner/repo）"}
+PASS  get-remote-control-config 返回配置对象  ["allowedIps","enabled","port"]
+PASS  update-remote-control-config 写入后能读回  {"enabled":true,"port":34567}
+PASS  change-language 触发 language-changed 事件  ["en-US"]
+PASS  update-gpu-acceleration 触发事件  [false]
+PASS  show-notification 不抛错
+PASS  本地文件播放（探测/播放/seek/暂停，见 M6）
+```
+
+**外挂音源实测**（开发过程中的命令行与隔离冒烟，12/12 组合解析成功）
+
+```
+kuwo: 起风了 OK 536ms size=3939864 | migu: 起风了 OK 509ms size=5215087 | kugou: 起风了 OK 372ms size=5182475
+kuwo: 海阔天空 OK … | migu: 海阔天空 OK … | kugou: 海阔天空 OK …
+不存在的歌 -> None 1886ms（三平台各自失败，无 panic）
+```
+
+三条平台直链在**不带 UA、不带 Referer** 的情况下都能 `HTTP 206` 分片下载（前 64 KiB 魔数为
+`ID3` 或 MPEG 帧头），所以播放内核的取流层不需要加请求头支持。
+
+**未验证**
+
+- 插件导入（`import-custom-api-plugin` 等）会弹原生文件对话框，未自动测；落盘与返回值结构只做了代码级核对。
+- 登录窗能否真的从 WebView cookie 里拿到 `MUSIC_U`（需要真人扫码，且登录窗口交互属桌面可见动作）。
+- 完整的「VIP 歌 → 外挂音源换源 → 界面点播出声」链路：只分别验证了换源解析与本地文件播放。
+- 自动更新下载安装包（网络到 GitHub 不通时会走错误分支，未测成功路径）。
+
+**已知缺口**
+
+- 自动更新的「安装」一步未接（只到下载完成），且默认没有发布仓库：检查更新会明确回报「未配置更新源」。
+- 系统通知降级为托盘提示；远程控制只做了配置持久化，没有服务端与手机端页面。
+- 外挂音源 `pyncmd` 平台不可用（没有公开接口）；`br` 固定 128000；VIP 曲目可能只返回试听片段。
+- lx 音源代理统一按 `Accept-Encoding: identity` 发请求（没有开 gzip 解压特性）。
+- 退出时 `restart` 通道未做端到端实测（会重启应用，属可见动作）。
+
+## M8 安装包与发布准备（2026-12-03）
+
+**范围**：应用图标换成上游真图标（`pnpm tauri icon`）、NSIS 打包元数据、CSP 收紧、许可证与归属文件、
+打包文档；release 包端到端冒烟。
+
+**配置**
+
+- `tauri.conf.json`：`publisher/copyright/category/shortDescription/longDescription`，
+  把 `LICENSE.upstream` 与 `NOTICE.md` 作为安装包资源；NSIS `currentUser` + 简中/英文、自定义安装图标。
+- CSP（原来 `null` 全放行）：
+
+```
+default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline';
+img-src 'self' data: blob: http: https:; media-src 'self' data: blob: http: https:;
+font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http: https:;
+worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'
+```
+
+**release 包实测（`docs/logs/m8-release-check.mjs`）14/14**
+
+```
+PASS  打包版界面已挂载  {"href":"http://tauri.localhost/#/","nodes":1012,"buttons":60,"hasShim":true}
+PASS  兼容层在生产协议下生效
+PASS  生产包能取到播放地址（CSP 允许本地 API）
+PASS  生产包内核开始播放  {"durationMs":270738}
+PASS  生产包播放进度在走  {"pos":2.5}
+PASS  生产包能开桌面歌词窗 / 渲染出歌词 / 能关掉歌词窗
+PASS  生产包 get-downloads-path / get-downloaded-music / 磁盘缓存统计正常
+PASS  生产包 lx 音源代理可用  {"code":200}
+PASS  生产包更新检查有明确结论  {"status":"error","msg":"未配置更新源…"}
+PASS  生产包没有 CSP 违规报错  []
+```
+
+**未验证**
+
+- 安装包文件的安装/卸载实测：不在这台机器上真装（会写注册表、建快捷方式，属系统级可见动作）。
+- 代码签名（无证书），装包时 SmartScreen 会提示未知发布者。
+
+**产物**
+
+| 项 | 值 |
+| --- | --- |
+| NSIS 安装包 | `src-tauri\target\release\bundle\nsis\AMP Tauri_0.1.0_x64-setup.exe`，5,634,651 字节 |
+| 主程序 | `src-tauri\target\release\amp-tauri.exe`，13,402,112 字节 |
+| 构建耗时 | Vite 10.8 s + release 编译 3 min 00 s + NSIS ~10 s（增量；首次全量约 8 min） |
+| Rust 警告 | 0 |
+
+**已知缺口**
+
+- 打包走本地 NSIS（`NSIS_PATH`）+ 离线工具链：`tauri build` 默认会去 GitHub 下载 NSIS，本机直连超时。
+- 自动更新安装端未接（见 M7）。

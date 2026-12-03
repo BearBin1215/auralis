@@ -24,10 +24,18 @@
 | 15 | `src/renderer/store/modules/playerCore.ts` | `initializePlayState` 把 `bootstrap.audio.playing` 也算作恢复播放态 | 界面重建时内核还在播，界面不能显示暂停 |
 | 16 | `src/renderer/services/audioService.ts` | 重建后的第一次 `play()` 接管仍在播放的内核（不重新解码） | 避免界面重建把正在放的歌从头重放 |
 | 17 | `src/renderer/services/preloadService.ts` | 内核正在播同一首歌时复用其地址与时长，跳过探测请求 | 同上，省一次网络请求 |
+| 18 | `src/renderer/services/queueMirror.ts` | 新增：watch 播放列表/索引/音质，400 ms 合并后 `queue:sync` 给 Rust（歌曲对象裁掉 lyric/playMusicUrl 等大字段） | 界面销毁后上一首/下一首要在 Rust 侧可执行 |
+| 19 | `src/renderer/App.vue` | 启动时 `initQueueMirror()`；歌词窗里不再 `setIsPlay(false)` | 同上；否则歌词窗会把 Rust 的真实播放态覆盖成暂停 |
+| 20 | `src/renderer/hooks/MusicHook.ts` | 歌词窗 ready/close 监听提到模块级；收到 ready 先置 `isLyricWindowOpen` 再推歌词；主窗口重建时回填并补推；新增 `reloadLyricsForCurrentSong()` | 托盘直接开歌词窗、后台切歌后重建都需要 |
+| 21 | `src/renderer/store/modules/playerCore.ts` | `initializePlayState` 增加「界面重建恢复」分支：优先 `bootstrap.queue`（索引以 Rust 为准），内核在播同曲就直接接管不重放，接管后补拉歌词 | 后台切歌后重建不能回滚到 localStorage 里的旧歌 |
+| 22 | `src/renderer/views/lyric/index.vue` | 歌词进度改成 150 ms 轮询内核 `audio_status`（`positionSecs` 为唯一时间基准），拿不到再退回推送时间 | 主窗口销毁后歌词窗要能继续跟唱 |
+| 23 | `src/renderer/services/LxMusicSourceRunner.ts` | lx 音源 HTTP 改成「立即回执 + `lx-music-http-response` 事件回填」，兼容旧的同步返回 | 同步等 30 秒会把界面卡住，取消也排不上队 |
+| 24 | `src/renderer/components/settings/MusicSourceSettings.vue` | 显示导入失败原因（后端把错误放在返回值里，shim 吞异常） | 导入失败时要能看见为什么 |
+| 25 | `src/renderer/components/settings/ServerSetting.vue` | 读远程控制配置时回退 `get-store-value('remoteControl')` | 配置由 Rust 侧持久化，通道未通时仍有兜底 |
 
 ## 待办补丁（后续里程碑）
 
 | 里程碑 | 文件 | 计划改动 |
 | --- | --- | --- |
 | M1 | `src/renderer/utils/index.ts` | `local://` 图片改走 Tauri asset 协议 |
-| M3+ | `src/renderer/utils/update.ts` 等 | 更新流程改 Tauri 命令 |
+| M8 | `src/renderer/utils/update.ts` 等 | 更新流程改 Tauri 命令（目前检查走 `app-update:check` 事件链，安装端未接） |
