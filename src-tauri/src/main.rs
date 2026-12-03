@@ -145,7 +145,8 @@ fn apply_webview_flags(config: &Value) {
 /// send-lyric」这类先后关系。
 type SendJob = (tauri::AppHandle, String, Value);
 
-static SEND_JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<SendJob>> = std::sync::OnceLock::new();
+static SEND_JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<SendJob>> =
+    std::sync::OnceLock::new();
 
 fn send_jobs() -> &'static std::sync::mpsc::Sender<SendJob> {
     SEND_JOBS.get_or_init(|| {

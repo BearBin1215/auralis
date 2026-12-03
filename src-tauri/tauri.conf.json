@@ -12,12 +12,35 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self' blob:",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' data: blob: http: https:",
+        "media-src": "'self' data: blob: http: https:",
+        "font-src": "'self' data:",
+        "connect-src": "'self' ipc: http://ipc.localhost http: https:",
+        "worker-src": "'self' blob:",
+        "frame-src": "'none'",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'self'"
+      },
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "AMP",
+    "copyright": "Copyright (c) 2026 AMP Tauri contributors. Interface: Alger Music Player (c) 2026 Alger, MIT.",
+    "category": "Music",
+    "shortDescription": "Alger Music Player 界面的 Tauri 桌面音乐播放器",
+    "longDescription": "AMP Tauri 是 Alger Music Player 的 Tauri 2 重写版：界面与业务逻辑沿用上游 Vue 3 渲染层，播放内核与桌面外壳用 Rust 实现。支持本地 NCM API、在线播放与下载、本地曲库、桌面歌词、外挂音源、全局快捷键与系统媒体控制。",
+    "resources": {
+      "../LICENSE.upstream": "LICENSE.upstream",
+      "../NOTICE.md": "NOTICE.md"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -28,7 +51,10 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["SimpChinese", "English"]
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
       }
     }
   }
