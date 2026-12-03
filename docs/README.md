@@ -8,6 +8,7 @@
 | 文档 | 用来回答什么问题 | 什么时候读 |
 | --- | --- | --- |
 | [architecture.md](architecture.md) | 分层怎么切、播放内核/桌面外壳/歌词窗/媒体层/扩展层各自负责什么、线程与窗口纪律 | 改后端、排查卡死/时序问题 |
+| [../UPSTREAM.md](../UPSTREAM.md) | 上游基线（仓库 / 版本 / commit）与「整份导入 + 重放补丁」的同步方式 | 同步上游、判断某处是不是原样代码 |
 | [patches.md](patches.md) | 对上游 `src/renderer` 改了哪些地方、为什么改 | 同步上游、判断某处能不能动 |
 | [acceptance.md](acceptance.md) | 每个里程碑跑了什么命令、看到什么证据、哪些没验证 | 接手项目、发布前自查 |
 | [performance.md](performance.md) | 内存与 CPU 实测、后台策略的取舍 | 调性能、回答「为什么这么占内存」 |

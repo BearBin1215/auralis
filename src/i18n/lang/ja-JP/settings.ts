@@ -9,7 +9,6 @@ export default {
     application: 'アプリケーション設定',
     network: 'ネットワーク設定',
     system: 'システム管理',
-    donation: '寄付サポート',
     about: 'について'
   },
   basic: {
@@ -276,10 +275,6 @@ export default {
     latest: '現在最新バージョンです',
     hasUpdate: '新しいバージョンが見つかりました',
     gotoUpdate: '更新へ',
-    manualUpdate: '手動更新',
-    gotoGithub: 'Githubへ',
-    author: '作者',
-    authorDesc: 'algerkong スターを付けてください🌟',
     messages: {
       checkError: '更新確認に失敗しました。後でもう一度お試しください'
     }

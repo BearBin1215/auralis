@@ -9,7 +9,6 @@ export default {
     application: 'Application Settings',
     network: 'Network Settings',
     system: 'System Management',
-    donation: 'Donation',
     about: 'About'
   },
   basic: {
@@ -277,10 +276,6 @@ export default {
     latest: 'Already latest version',
     hasUpdate: 'New version available',
     gotoUpdate: 'Go to Update',
-    manualUpdate: 'Manual Update',
-    gotoGithub: 'Go to Github',
-    author: 'Author',
-    authorDesc: 'algerkong Give a star🌟',
     upstreamVersion:
       'UI and business logic come from upstream AlgerMusicPlayer v5.1.0 (this build is not an official upstream release)',
     relationTitle: 'Relationship to upstream',
