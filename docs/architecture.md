@@ -70,3 +70,13 @@ Rust 建窗时用 `WebviewWindowBuilder::initialization_script` 注入，执行�
 - 播放内核的 HTTP Range 拉流与 seek：M2 先做原型验证（symphonia + cpal）。
 - NCM API 用 `ncm-api-rs` 的 axum 路由，若接口不齐则 vendor 补；退路是 Node sidecar。
 - 桌面歌词窗的透明与点击穿透：M5 单独验证。
+
+## 本地 API 的覆盖点（M1）
+
+`ncm-api-rs` 的 `/song/url/v1` 实测返回 400（该接口在增强版里走 xeapi 加密，Rust 版只实现
+weapi/eapi/linuxapi）。处理办法是在外层 axum Router 上覆盖该路由：把 `level` 换算成 `br`，
+走可用的 v0 接口 `/api/song/enhance/player/url`，再把响应补成 v1 形状（补 `level`/`encodeType`）。
+渲染层调用点不需要改。
+
+其它接口先按原样使用；某个接口实测不可用时，优先用同样的「外层覆盖」办法处理，避免 fork 整个
+API crate。

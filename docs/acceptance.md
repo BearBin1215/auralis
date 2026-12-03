@@ -42,3 +42,51 @@
 
 - 启动时控制台大量 `AxiosError: Network Error`：M0 还没有本地 NCM API 服务，属预期，M1 消失。
 - 三个未实现的通道各提示一次（`get-content-zoom`、`update-play-state` 等），后续里程碑接上。
+
+## M1 本地 NCM API 打通（2026-12-03）
+
+**范围**：内嵌 `ncm-api-rs` 起 127.0.0.1 的 HTTP 服务；端口探活与回写；CORS；覆盖不可用的
+`/song/url/v1`；补齐 `get-system-fonts` 等设置通道；修 301/401 登录失效处理与 `withCredentials`。
+
+**端口与生命周期**
+
+- 默认 30488，被占用时在 30488–30497 内顺延，实际端口写回 `config.json` 并注入渲染层。
+- 地址读到了实际端口：`[amp] window=main ... api_port=30488`。
+- 路由挂在 Tauri 自带 tokio 运行时上（`[api] listening on http://127.0.0.1:30488`）。
+
+**接口实测（Invoke-WebRequest，直接打本地服务）**
+
+| 接口 | 结果 |
+| --- | --- |
+| `GET /` | `{"code":200,"msg":"NCM API Rust Server is running"}` |
+| `GET /search?keywords=晴天&type=1&limit=3` | 返回歌曲列表（晴天原唱等） |
+| `GET /song/url/v1?id=2668397359&level=exhigh` | `code=200 br=320000 type=mp3 level=exhigh url=http://m801.music.126.net/...` |
+| `GET /lyric/new?id=2668397359` | 返回 `lrc/klyric/tlyric` 等字段 |
+| `GET /login/qr/key` | `{"code":200,"unikey":"54d3e0b2-..."}` |
+| `GET /check/music?id=...` | 200，带音质档位信息 |
+
+**渲染层证据（`docs/logs/m1-dev2.log`）**
+
+```
+[api] listening on http://127.0.0.1:30488
+[amp] window=main config=... api_port=30488
+[ui] probe ... "nodes": 992, "buttons": 58, "textLength": 1366,
+  "textSample": "Alger Music 首页 歌单 专辑 排行榜 MV 本地音乐 登录 每日推荐 34 首 1 无名之辈 陈雪燃 2 Lost Control NENX ...
+   精选歌单 ... 19.2万 通勤元气弹！请听华语快乐歌 ..."
+```
+
+本次启动之后 `ui_error` 计数为 0（M0 的字体报错已由 `get-system-fonts` 实现消除）。
+
+**结论**：渲染层已经能通过本地 API 拿到真实数据并渲染首页；点击歌单页、搜索页的数据链路可用。
+播放还没接（M2）。
+
+**未验证**
+
+- 扫码登录全流程（需要人拿手机扫一次）。
+- VIP 歌曲与下载链接（`/song/download/url/v1` 未接，M6 处理）。
+- 登录后「每日推荐/我喜欢的」等需要 cookie 的接口。
+
+**已知差异**
+
+- Rust 版把「未登录」映射成 HTTP 401（响应体 `code=301`），已在 `request.ts` 里把 301/401 一并当登出处理。
+- `/song/url/v1` 用 v0 接口 + 码率映射兜底，音质档位语义略有差异（`hires` 与 `sky` 都按最高码率要）。

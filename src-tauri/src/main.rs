@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod api_server;
 mod bootstrap;
 
 use std::collections::HashSet;
@@ -58,6 +59,99 @@ fn log_unknown(state: &AppState, kind: &str, channel: &str) {
     let key = format!("{kind}:{channel}");
     if seen.insert(key) {
         println!("[ipc] 未实现（仅提示一次） {kind} {channel}");
+    }
+}
+
+/// 枚举系统字体（注册表里的显示名，够字体选择器用）。
+fn system_fonts() -> Vec<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+
+    let paths = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+        ),
+    ];
+
+    let mut names = std::collections::BTreeSet::new();
+    for (root, path) in paths {
+        if let Ok(key) = RegKey::predef(root).open_subkey_with_flags(path, KEY_READ) {
+            for name in key.enum_keys().flatten() {
+                let cleaned = clean_font_name(&name);
+                if !cleaned.is_empty() {
+                    names.insert(cleaned);
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// 去掉注册表字体名里的样式后缀与竖排标记。
+fn clean_font_name(raw: &str) -> String {
+    let name = raw.trim_start_matches('@');
+    let base = name.split(" (").next().unwrap_or(name);
+    base.trim().to_string()
+}
+
+/// 取本机对外 IPv4（远程控制页要展示给手机访问）。
+fn local_ip_addresses() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("223.5.5.5:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    if !v4.is_loopback() {
+                        out.push(v4.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn disk_cache_config(config: &Value) -> Value {
+    json!({
+        "enabled": config.pointer("/set/enableDiskCache").cloned().unwrap_or(json!(true)),
+        "directory": config.pointer("/set/diskCacheDir").cloned().unwrap_or(json!("")),
+        "maxSizeMB": config.pointer("/set/diskCacheMaxSizeMB").cloned().unwrap_or(json!(4096)),
+        "cleanupPolicy": config.pointer("/set/diskCacheCleanupPolicy").cloned().unwrap_or(json!("lru")),
+    })
+}
+
+fn apply_disk_cache_config(state: &AppState, next: &Value) {
+    let snapshot = {
+        let mut config = match state.config.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("[config] 锁异常: {e}");
+                return;
+            }
+        };
+        if let Some(set) = config.get_mut("set").and_then(Value::as_object_mut) {
+            if let Some(v) = next.get("enabled") {
+                set.insert("enableDiskCache".into(), v.clone());
+            }
+            if let Some(v) = next.get("directory") {
+                set.insert("diskCacheDir".into(), v.clone());
+            }
+            if let Some(v) = next.get("maxSizeMB") {
+                set.insert("diskCacheMaxSizeMB".into(), v.clone());
+            }
+            if let Some(v) = next.get("cleanupPolicy") {
+                set.insert("diskCacheCleanupPolicy".into(), v.clone());
+            }
+        }
+        config.clone()
+    };
+    if let Err(e) = bootstrap::write_atomic(&state.config_path, &snapshot) {
+        eprintln!("[config] 写入失败: {e}");
     }
 }
 
@@ -143,6 +237,34 @@ fn ipc_invoke(
                 .unwrap_or_else(|| json!({}))
         }
         "app-update:get-state" => json!({ "status": "idle" }),
+        "get-system-fonts" => json!(system_fonts()),
+        "get-local-ip-addresses" => json!(local_ip_addresses()),
+        "get-content-zoom" => {
+            let config = state
+                .config
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or(Value::Null);
+            config
+                .pointer("/set/contentZoomFactor")
+                .cloned()
+                .unwrap_or(json!(1))
+        }
+        "get-disk-cache-config" => {
+            let config = state
+                .config
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or(Value::Null);
+            disk_cache_config(&config)
+        }
+        "set-disk-cache-config" => {
+            if let Some(next) = args.as_array().and_then(|a| a.first()).cloned() {
+                apply_disk_cache_config(&state, &next);
+            }
+            Value::Null
+        }
+        "get-remote-control-config" => Value::Null,
         other => {
             log_unknown(&state, "invoke", other);
             Value::Null
@@ -174,12 +296,16 @@ fn toggle_maximize(window: &tauri::WebviewWindow) {
     }
 }
 
-fn build_init_script(app: &tauri::AppHandle, config: &Value, app_data_dir: &str) -> String {
+fn build_init_script(
+    app: &tauri::AppHandle,
+    config: &Value,
+    app_data_dir: &str,
+    api_port: u16,
+) -> String {
     let bootstrap = json!({
         "set": config.get("set").cloned().unwrap_or_else(|| json!({})),
         "shortcuts": config.get("shortcuts").cloned().unwrap_or_else(|| json!({})),
-        // M1 起换成真实探活后的端口。
-        "ports": { "api": 30488, "assets": 30490 },
+        "ports": { "api": api_port, "assets": 0 },
         "version": app.package_info().version.to_string(),
         "platform": std::env::consts::OS,
         "isDev": cfg!(debug_assertions),
@@ -199,13 +325,27 @@ fn main() {
             ipc_send, ipc_invoke, shim_ready, ui_probe, ui_error
         ])
         .setup(|app| {
-            let (config, config_path) = bootstrap::load(app.handle())?;
+            let (mut config, config_path) = bootstrap::load(app.handle())?;
             let app_data_dir = app
                 .path()
                 .app_data_dir()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let script = build_init_script(app.handle(), &config, &app_data_dir);
+
+            // 起本地 NCM API 服务；端口被占用时顺延并写回配置。
+            let api_port = api_server::start(&config)?;
+            let saved_port = config
+                .pointer("/set/musicApiPort")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u16;
+            if api_port != saved_port {
+                config["set"]["musicApiPort"] = json!(api_port);
+                if let Err(e) = bootstrap::write_atomic(&config_path, &config) {
+                    eprintln!("[config] 回写端口失败: {e}");
+                }
+            }
+
+            let script = build_init_script(app.handle(), &config, &app_data_dir, api_port);
 
             app.manage(AppState {
                 config: Mutex::new(config),
@@ -234,9 +374,10 @@ fn main() {
                     .build()?;
 
             println!(
-                "[amp] window={} config={}",
+                "[amp] window={} config={} api_port={}",
                 window.label(),
-                config_path.display()
+                config_path.display(),
+                api_port
             );
             Ok(())
         })

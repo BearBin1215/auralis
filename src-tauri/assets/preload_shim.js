@@ -175,6 +175,8 @@
 
   const apiImpl = {
     ...win,
+    // 上游 preload 里的通用 IPC 透传（带通道白名单），这里直接转给 Rust。
+    invoke: (channel, ...args) => invokeChannel(channel, ...args),
     onWindowMaximizedState: (cb) => onChannel('window-maximized-state', cb),
     onWindowFullScreenState: (cb) => onChannel('window-fullscreen-state', cb),
     openLyric: () => send('open-lyric'),

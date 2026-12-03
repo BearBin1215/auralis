@@ -19,7 +19,9 @@ const baseURL = window.electron
 const request = axios.create({
   baseURL,
   timeout: 15000,
-  withCredentials: true
+  // AMP-PATCH: Tauri 版本地 API 的 CORS 不带 credentials（登录态走 query 里的 cookie），
+  // 浏览器不允许 "Access-Control-Allow-Origin: *" 与 credentials 同时使用。
+  withCredentials: false
 });
 
 // 最大重试次数
@@ -89,8 +91,9 @@ request.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    // 处理 301 状态码
-    if (error.response?.status === 301 && config.params.noLogin !== true) {
+    // AMP-PATCH: Rust 版 API 把「未登录/登录失效」映射成 HTTP 401（响应体 code=301），
+    // 与 Node 版的 301 一并按登出处理。
+    if ([301, 401].includes(error.response?.status) && config.params.noLogin !== true) {
       // 使用 store mutation 清除用户信息
       const userStore = useUserStore();
       userStore.handleLogout();

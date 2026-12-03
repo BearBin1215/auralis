@@ -12,6 +12,7 @@
 | 3 | `src/renderer/store/modules/settings.ts` | `@/../main/set.json` → `@shared/set.json` | 主进程目录已移除，默认配置搬到共享层 |
 | 4 | `src/renderer/views/set/tabs/SystemTab.vue` | 同上 | 同上 |
 | 5 | `src/renderer/types/electron.d.ts` | 按注入脚本的实际形状重写：声明 `window.electron/ipcRenderer/api`、`__AMP_BOOTSTRAP__`、`$message` 等；未实现接口留索引签名 | 上游这份类型依赖被移除的 `src/preload`，且与桥接层不一致 |
+| 6 | `src/renderer/utils/request.ts` | `withCredentials: false`；301 或 401 都按登录失效处理 | 本地 API 的 CORS 不带凭据；Rust 版把未登录映射成 401 |
 
 ## 待办补丁（后续里程碑）
 
