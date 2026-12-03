@@ -15,14 +15,16 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
 use super::eq::{EqHandle, EqParams, EqSource};
-use super::http_stream::HttpReader;
+use super::source::SourceReader;
 
 /// 播放进度事件的推送间隔。
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// 命令线程空闲时的轮询切片，用来更新进度/判断播完。
 const IDLE_SLICE: Duration = Duration::from_millis(60);
 
-type Chain = rodio::source::Speed<EqSource<Decoder<HttpReader>>>;
+// 解码链类型：数据源可能是 HTTP 流，也可能是本地文件（SourceReader 内部区分），
+// 下游的 EQ / Speed / rodio 输出完全一样。
+type Chain = rodio::source::Speed<EqSource<Decoder<SourceReader>>>;
 
 /// 播放内核对外返回的曲目信息。
 #[derive(Debug, Clone, Serialize)]
@@ -327,8 +329,12 @@ impl Worker {
     /// 建解码链并挂到输出上；`start_secs` 是媒体时间（秒）。
     fn open_chain(&mut self, url: &str, start_secs: f64, paused: bool) -> Result<PlayInfo, String> {
         self.ensure_stream()?;
-        let reader = HttpReader::open(url).map_err(|e| e.to_string())?;
-        let mut decoder = Decoder::new(reader).map_err(|e| format!("解码器初始化失败: {e}"))?;
+        // 地址形态（在线流 / 本地 local://、file://、裸路径）由 source 模块识别，
+        // 解码链看到的只是一个 Read + Seek 数据源。
+        let reader = SourceReader::open(url)?;
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|e| format!("解码器初始化失败: {e}"))?;
 
         let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
         let sample_rate = decoder.sample_rate();
@@ -630,8 +636,12 @@ pub async fn audio_probe(url: String) -> Result<Value, String> {
 }
 
 fn probe_blocking(url: &str) -> Result<Value, String> {
-    let reader = HttpReader::open(url).map_err(|e| e.to_string())?;
-    let decoder = Decoder::new(reader).map_err(|e| format!("无法解码音频: {e}"))?;
+    // 本地文件与在线流用同一个数据源抽象，时长探测同样交给 symphonia，
+    // 这样本地歌曲的时长、采样率、声道数与在线歌曲完全一致。
+    let reader = SourceReader::open(url)?;
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("无法解码音频: {e}"))?;
     Ok(json!({
         "durationMs": decoder.total_duration().map(|d| d.as_millis() as u64).unwrap_or(0),
         "sampleRate": decoder.sample_rate(),
@@ -759,4 +769,46 @@ pub async fn audio_set_device(
 #[tauri::command]
 pub async fn audio_status(state: State<'_, Arc<AudioEngine>>) -> Result<Value, String> {
     Ok(state.inner().status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_blocking;
+    use crate::audio::source::write_test_wav;
+
+    /// `audio_probe` 是渲染层预加载必走的一步（preloadService 拿不到元数据就抛错，
+    /// 播放流程根本到不了 `audio_play`）。本地歌曲必须也能返回真实时长与格式。
+    #[test]
+    fn probe_reads_local_wav_metadata() {
+        let dir = std::env::temp_dir().join("amp-audio-engine-probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("amp-probe-tone.wav");
+        write_test_wav(&path);
+        let url = format!("local:///{}", path.display());
+
+        let info = probe_blocking(&url).expect("本地 WAV 应能探测");
+        let duration_ms = info
+            .get("durationMs")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        assert!(
+            (90..=110).contains(&duration_ms),
+            "时长异常: {duration_ms}ms"
+        );
+        assert_eq!(
+            info.get("sampleRate").and_then(|value| value.as_u64()),
+            Some(8_000)
+        );
+        assert_eq!(
+            info.get("channels").and_then(|value| value.as_u64()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn probe_reports_missing_local_file() {
+        let err = probe_blocking("local:///C:/definitely-not-here/amp-probe-missing.flac")
+            .expect_err("不存在的本地文件应报错");
+        assert!(err.contains("本地音频文件不存在"), "错误文本: {err}");
+    }
 }
