@@ -165,11 +165,13 @@ API 的已知域，可进一步把 `connect-src` 收成 `http://127.0.0.1:*` 加
 
 ## 8. 尚未完成的发布项
 
+发布流程（版本、tag、产物、校验和、分发与回滚）见 [release.md](release.md)，CI 工作流在
+`.github/workflows/build.yml`（尚未在真实 CI 上跑过）。
+
 - **未做代码签名**：没有购买代码签名证书，安装包首次运行会触发 SmartScreen「未知发布者」提示；
   正式分发前需要签名（SignPath/SignTool + 证书），并在 `bundle.windows` 里配置证书信息。
 - **未在干净机器上实际安装/卸载**：本机只做了构建与产物检查，没有运行安装器（避免改动本机环境）。
   安装/卸载行为按 Tauri 官方 NSIS 模板核对，实际安装仍需一次真机验证。
-- **未做自动更新**：没引入 `tauri-plugin-updater`，`createUpdaterArtifacts` 保持关闭。
-- **自身 LICENSE 文件待补**：仓库目前只有覆盖上游的 `LICENSE.upstream`，本项目新增代码还没有独立的
-  LICENSE 文件（README 已声明按 MIT 发布），详见 `NOTICE.md` 第 2 节。
+- **未做自动更新安装**：没引入 `tauri-plugin-updater`，`createUpdaterArtifacts` 保持关闭；
+  应用内只做到「检查 + 下载安装包」，安装要手动跑。
 - **未做增量/差量安装**：NSIS 安装包是全量包。
