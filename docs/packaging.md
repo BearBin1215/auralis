@@ -135,8 +135,8 @@ API 的已知域，可进一步把 `connect-src` 收成 `http://127.0.0.1:*` 加
 | 项 | 实测值 |
 | --- | --- |
 | 命令 | `$env:NSIS_PATH = "$env:TEMP\amp-nsis-tools\nsis-3.13"; pnpm tauri build` |
-| 耗时 | Vite 10.76 s + `cargo build --release` 3 min 00 s + NSIS 编译约 10 s（总计约 3.5 min，增量编译；首次全量约 8 min） |
-| 安装包 | `src-tauri\target\release\bundle\nsis\AMP Tauri_0.1.0_x64-setup.exe`，5,634,651 字节（5.37 MiB） |
+| 耗时 | Vite 10.76 s + `cargo build --release` 3 min 23 s + NSIS 编译约 10 s（总计约 3.5 min，增量编译；首次全量约 8 min） |
+| 安装包 | `src-tauri\target\release\bundle\nsis\AMP Tauri_0.1.0_x64-setup.exe`，5,667,883 字节（5.41 MiB） |
 | 主程序 | `src-tauri\target\release\amp-tauri.exe`，13,402,112 字节（12.78 MB，strip + lto 后） |
 | 安装包版本信息 | FileVersion/ProductVersion `0.1.0`、ProductName `AMP Tauri`、Copyright 见 `tauri.conf.json`；CompanyName 留空（Tauri 未把 `publisher` 写进 exe 资源，只写进 NSIS 展示信息） |
 | Rust 警告数 | 0（release 编译无 warning） |

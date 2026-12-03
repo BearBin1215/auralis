@@ -5,7 +5,7 @@
 //!   - `show-notification`：Tauri 没有内置系统通知（要额外插件），先降级成托盘提示；
 //!   - `update-gpu-acceleration`：只落配置并发 `gpu-acceleration-updated`，
 //!     真正生效要下次启动时给 WebView2 加 `--disable-gpu` 参数（需 lead 在 main.rs 早期接线）；
-//!   - `update-remote-control-config`：落配置（远程控制服务端还没实现，见交付说明）；
+//!   - `update-remote-control-config`：落配置并让远程控制服务按新配置重启/停止；
 //!   - `restart`：调 Tauri 的 restart（重开进程）。
 
 use std::time::Duration;
@@ -81,6 +81,9 @@ pub fn handle_send(app: &AppHandle, state: &AppState, channel: &str, args: &Valu
                 state.mutate_config(|current| {
                     current["remoteControl"] = config;
                 });
+                // 配置落盘后立刻按新配置重启/停止服务（端口冲突只写日志，不影响保存结果）。
+                let latest = state.config_copy();
+                crate::ext::remote::apply(app, &latest);
                 println!("[ext] 远程控制配置已保存");
             }
             true
@@ -106,8 +109,7 @@ pub fn restart(app: &AppHandle, state: &AppState) -> ! {
 
 /// 处理 `get-remote-control-config`。
 ///
-/// main.rs 目前对这个通道硬编码返回 null，走不到这里；
-/// 按上游语义实现为「配置不存在时返回默认值」，等 lead 删掉那个分支即可生效。
+/// 配置不存在时返回默认值，保证设置页首次打开也能拿到完整形状。
 pub fn remote_control_config(state: &AppState) -> Value {
     let config = state.config_copy();
     config

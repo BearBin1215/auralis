@@ -7,7 +7,7 @@
 //! - [`paths`]：下载目录 / 缓存目录解析、文件名清洗、打开目录、选目录；
 //! - [`download`]：下载队列、流式下载、进度事件、歌词与封面落盘、已下载列表；
 //! - [`local`]：本地曲库扫描与元数据解析（walkdir + lofty）；
-//! - [`cache`]：磁盘缓存统计 / 清理与歌词缓存。
+//! - [`cache`]：磁盘缓存（音频命中/写盘、统计、LRU/FIFO 清理）与歌词缓存。
 //!
 //! 这里另外放了几个读配置的小工具：`AppState` 的配置锁只做「取一份快照」，
 //! 各功能域拿到快照之后自己慢慢用，避免在下载线程里长时间持有锁。
@@ -71,7 +71,8 @@ pub fn handle_invoke(
         "save-lyric-file" => download::save_lyric_file(app, args),
         "cache-lyric" => cache::cache_lyric(app, args),
         "get-cached-lyric" => cache::get_cached_lyric(app, args),
-        "resolve-cached-music-url" => cache::resolve_cached_music_url(args),
+        // 音频缓存命中状态与 songId 登记都在这个通道里做；返回的地址仍是原在线地址。
+        "resolve-cached-music-url" => cache::resolve_cached_music_url(app, args),
         "get-disk-cache-stats" => cache::stats(app),
         "clear-disk-cache" => cache::clear_disk_cache(app, args),
         "clear-lyrics-cache" => cache::clear_lyrics_cache(app),

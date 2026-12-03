@@ -330,8 +330,9 @@ impl Worker {
     fn open_chain(&mut self, url: &str, start_secs: f64, paused: bool) -> Result<PlayInfo, String> {
         self.ensure_stream()?;
         // 地址形态（在线流 / 本地 local://、file://、裸路径）由 source 模块识别，
-        // 解码链看到的只是一个 Read + Seek 数据源。
-        let reader = SourceReader::open(url)?;
+        // 解码链看到的只是一个 Read + Seek 数据源。在线地址在这里先查磁盘缓存：
+        // 命中就开本地文件（毫秒级、可精确 seek），未命中才建 HTTP 连接并边读边写缓存。
+        let reader = SourceReader::open_cached(&self.app, url)?;
         let mut decoder = reader
             .into_decoder()
             .map_err(|e| format!("解码器初始化失败: {e}"))?;
@@ -629,16 +630,28 @@ fn device_label(device: &rodio::Device) -> String {
 // ============================================================================
 
 #[tauri::command]
-pub async fn audio_probe(url: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || probe_blocking(&url))
+pub async fn audio_probe(app: tauri::AppHandle, url: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || probe_blocking_cached(&app, &url))
         .await
         .map_err(|e| e.to_string())?
 }
 
+/// 播放前的探测：命中磁盘缓存时直接读本地文件（快、可用），未命中照旧拉流。
+/// 探测不写缓存——只为拿时长就把整首歌下到盘上不划算，真正播放时再边读边写。
+fn probe_blocking_cached(app: &tauri::AppHandle, url: &str) -> Result<Value, String> {
+    probe_reader(SourceReader::open_if_cached(app, url)?)
+}
+
+/// 不带缓存命中判断的探测（单测用；正式命令走 `probe_blocking_cached`）。
+#[cfg(test)]
 fn probe_blocking(url: &str) -> Result<Value, String> {
     // 本地文件与在线流用同一个数据源抽象，时长探测同样交给 symphonia，
     // 这样本地歌曲的时长、采样率、声道数与在线歌曲完全一致。
-    let reader = SourceReader::open(url)?;
+    probe_reader(SourceReader::open(url)?)
+}
+
+/// 真正读元数据的一步；两种探测入口（带缓存 / 不带）共用。
+fn probe_reader(reader: SourceReader) -> Result<Value, String> {
     let decoder = reader
         .into_decoder()
         .map_err(|e| format!("无法解码音频: {e}"))?;

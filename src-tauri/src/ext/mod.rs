@@ -8,6 +8,7 @@
 //!     `import-music-source-plugin` / `fetch-music-source-plugin`；
 //!   - `login_window`：`open-login` + `send-cookies`；
 //!   - `update`：`app-update:*` 与 `app-update:state` 事件；
+//!   - `remote`：局域网远程控制 HTTP 服务（手机浏览器控制播放，见模块头注释）；
 //!   - `system`：`change-language` / `show-notification` / `update-gpu-acceleration` /
 //!     `update-remote-control-config` / `restart` / `get-remote-control-config`。
 //!
@@ -16,6 +17,7 @@
 mod http_proxy;
 mod login_window;
 mod plugins;
+pub mod remote;
 mod system;
 mod update;
 
@@ -24,9 +26,11 @@ use tauri::AppHandle;
 
 use crate::AppState;
 
-/// 启动时初始化（更新检查状态、当前版本号等）。
+/// 启动时初始化（更新检查状态、当前版本号、按配置决定是否拉起远程控制服务等）。
 pub fn init(app: &AppHandle) {
     update::init(app);
+    // 远程控制服务：启用时在启动阶段就监听端口；用户改配置后由 system.rs 重新 apply。
+    remote::init(app);
 }
 
 /// 处理 `ipcRenderer.send` 类通道；返回 `true` 表示已处理。

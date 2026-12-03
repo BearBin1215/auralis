@@ -13,8 +13,10 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use rodio::Decoder;
+use tauri::AppHandle;
 
 use super::http_stream::HttpReader;
+use crate::media::cache;
 
 /// 本地文件的读缓冲大小。symphonia 按「包」读取，64 KiB 能把系统调用次数压得很低，
 /// 又不会像整文件读入那样占内存（无损曲目动辄几十上百 MiB）。
@@ -159,18 +161,74 @@ impl SourceReader {
                 .map_err(|e| e.to_string()),
             SourceSpec::Local { path, raw } => {
                 let chosen = pick_local_file(&path, &raw)?;
-                let file = File::open(&chosen)
-                    .map_err(|e| format!("打开本地音频文件失败: {}: {e}", chosen.display()))?;
-                let len = file
-                    .metadata()
-                    .map_err(|e| format!("读取本地音频文件信息失败: {}: {e}", chosen.display()))?
-                    .len();
-                Ok(SourceReader::File {
-                    reader: BufReader::with_capacity(FILE_BUFFER, file),
-                    len,
-                })
+                Self::open_local_file(&chosen)
             }
         }
+    }
+
+    /// 播放用的打开方式：先查磁盘缓存，命中直接开本地文件，未命中才走网络并边读边写缓存。
+    ///
+    /// 本地地址（`local://` / `file://` / 裸路径）本来就在盘上，不需要缓存，行为与
+    /// `open` 完全一致；只有 http(s) 才有缓存这层。
+    pub fn open_cached(app: &AppHandle, raw_address: &str) -> Result<Self, String> {
+        Self::open_with_disk_cache(app, raw_address, true)
+    }
+
+    /// 探测用的打开方式：命中缓存就直接读本地文件（探测更快，也不用建连接），
+    /// 未命中走普通 HTTP 流——探测不写缓存，避免只为拿时长就把整首歌下到盘上。
+    pub fn open_if_cached(app: &AppHandle, raw_address: &str) -> Result<Self, String> {
+        Self::open_with_disk_cache(app, raw_address, false)
+    }
+
+    fn open_with_disk_cache(
+        app: &AppHandle,
+        raw_address: &str,
+        allow_write: bool,
+    ) -> Result<Self, String> {
+        let SourceSpec::Http(url) = classify_source(raw_address)? else {
+            return Self::open(raw_address);
+        };
+        let key = cache::cache_key_for(&url);
+
+        // 命中：索引里有、文件在、大小一致（由 lookup 校验），直接开本地文件。
+        // 注意打不开时不能把播放卡死，回退到网络即可。
+        if let Some(path) = cache::lookup(app, &key) {
+            let local_address = path.to_string_lossy().to_string();
+            match Self::open(&local_address) {
+                Ok(reader) => {
+                    println!("[cache] 命中本地缓存 key={key} path={local_address}");
+                    return Ok(reader);
+                }
+                Err(err) => {
+                    eprintln!("[cache] 缓存文件打不开，回退网络 key={key}: {err}");
+                    cache::forget(app, &key);
+                }
+            }
+        }
+
+        if allow_write {
+            HttpReader::open_with_cache(&url, app, &key)
+                .map(SourceReader::Http)
+                .map_err(|e| e.to_string())
+        } else {
+            HttpReader::open(&url)
+                .map(SourceReader::Http)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// 打开一个确定的本地文件，顺带取出字节数（解码器 seek 要用）。
+    fn open_local_file(path: &Path) -> Result<Self, String> {
+        let file = File::open(path)
+            .map_err(|e| format!("打开本地音频文件失败: {}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("读取本地音频文件信息失败: {}: {e}", path.display()))?
+            .len();
+        Ok(SourceReader::File {
+            reader: BufReader::with_capacity(FILE_BUFFER, file),
+            len,
+        })
     }
 
     /// 构造解码器。

@@ -251,7 +251,17 @@ EQ/音量/速率/设备链路不变，HTTP 分支的 6 MiB 窗口与 Range 逻�
 | `ext/login_window.rs` | 网易云登录窗（label `login`），轮询 WebView cookie 取 `MUSIC_U`，发 `send-cookies` 给主窗口，5 分钟超时，cookie 不落日志 |
 | `ext/update.rs` | 检查 GitHub Release（`set.appUpdateRepo`，默认空 → 明确回报「未配置更新源」）、下载安装包并推进 `app-update:state`；安装端未接（见缺口） |
 | `ext/system.rs` | 远程控制配置持久化、语言切换、通知（托盘提示降级）、GPU 加速开关（写配置 + 重启生效）、重启 |
+| `ext/remote.rs` | 远程控制服务端：独立端口（默认 31888）的 axum 服务，`GET /` 内嵌手机控制页、`/api/state` 状态、`/api/control` 控制；`allowedIps` 白名单；开关/端口变化自动重启 |
 | `source/` | 外挂音源解析（`unblock-music`）：酷我 / 咪咕 / 酷狗三平台「搜索 + 取直链」，按渲染层传入的 `sources` 顺序兜底，单平台 8 秒预算，返回结构与上游 `@unblockneteasemusic/server` 一致 |
+
+**远程控制**：上游用 Electron 主进程里的 HTTP 服务 + 手机端页面；这里用 axum 重写成同一套语义：
+控制动作和托盘/媒体键走同一条 `dispatch_action`，所以远程按「下一首」与按媒体键等价；手机的
+状态刷新用 500 ms 轮询（没有引入 `futures`，因此没上 SSE）。
+
+**音频磁盘缓存**：内核取流层边读边写 `<缓存目录>/music/<key>.part`，读完整后改名并登记索引；
+key 是「归一化后的稳定路径」的 SHA-1（网易云直链剥掉主机/时间戳/随机段/签名），取不到稳定路径时
+退回渲染层通过 `resolve-cached-music-url` 登记的 `song:<id>`。命中要求文件存在且大小与索引一致，
+命中后直接走本地文件分支播放（不建 HTTP 连接）；半成品在切歌/拖动时丢弃，不续传。
 
 上游是 `@unblockneteasemusic/server`（Node 包）；Tauri 主进程没有 Node，所以用 Rust 直连各平台公开
 接口重写。三条直链实测都不需要 Referer/UA 就能 206 分片下载，因此内核取流层不需要加请求头支持。

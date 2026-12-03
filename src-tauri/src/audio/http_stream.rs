@@ -5,6 +5,11 @@
 //! 前台按字节游标顺序读；`seek` 只是移动游标并让后台重新定位。
 //!
 //! 窗口策略：最多缓存 6 MiB，读过的部分只保留最近 2 MiB（够解码器回退几个包）。
+//!
+//! 磁盘缓存：`open_with_cache` 打开时顺带开一份缓存写句柄，读端每顺序读出一段
+//! 就原样追加进 `<缓存目录>/music/<key>.part`；读到服务器给出的总长度后改名并登记索引。
+//! 写盘只认「从 0 开始严格顺序」的数据——一旦发生 seek（拖动进度条、从中间续播），
+//! 文件中间就会缺一段，缓存不可能完整，直接放弃（删 .part），下次再从头缓存。
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,6 +18,9 @@ use std::time::Duration;
 
 use reqwest::blocking::{Client, Response};
 use reqwest::header::RANGE;
+use tauri::AppHandle;
+
+use crate::media::cache::{self, CacheWriter};
 
 /// 单次 Range 请求拉取的字节数。
 const CHUNK: usize = 32 * 1024;
@@ -22,6 +30,9 @@ const WINDOW_MAX: usize = 6 * 1024 * 1024;
 const WINDOW_KEEP: usize = 2 * 1024 * 1024;
 /// 读线程等待数据的切片时长。
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+/// 服务器没给总长度时（典型的直播/分块响应），缓存文件最多写这么大就放弃：
+/// 无上限的流会让缓存目录无限膨胀，而这类地址本来也不该整段落盘。
+const MAX_UNKNOWN_LENGTH_CACHE: u64 = 256 * 1024 * 1024;
 
 struct Shared {
     inner: Mutex<Buffer>,
@@ -46,12 +57,35 @@ pub struct HttpReader {
     shared: Arc<Shared>,
     pos: u64,
     total: Option<u64>,
+    /// 磁盘缓存写句柄；命中缓存时不会走到这里（由 source 层直接开本地文件），
+    /// 未命中时在这里边读边写，读完/放弃时由 Drop 或收尾逻辑处理。
+    ///
+    /// 装箱是为了不让 `HttpReader` 变胖：它会被塞进解码链，`SourceReader` 里还和
+    /// 本地文件分支比大小（Clippy 的 large_enum_variant 就盯这个）。
+    cache: Option<Box<CacheWriter>>,
 }
 
 impl HttpReader {
     pub fn open(url: &str) -> io::Result<Self> {
+        Self::open_inner(url, None)
+    }
+
+    /// 带磁盘缓存的打开方式：拉流的同时把数据写到缓存目录。
+    ///
+    /// 是否真的写由 `cache::begin_write` 决定（缓存开关、目录可用性、同一首歌是否
+    /// 已经在写），这里拿不到写句柄就退回普通流式播放，不影响播放本身。
+    pub fn open_with_cache(url: &str, app: &AppHandle, key: &str) -> io::Result<Self> {
+        Self::open_inner(url, Some((app, key)))
+    }
+
+    fn open_inner(url: &str, cache_request: Option<(&AppHandle, &str)>) -> io::Result<Self> {
         let client = build_client()?;
         let total = probe_total(&client, url)?;
+        // 总长度可能拿不到（服务器没给 Content-Range / Content-Length），
+        // 那时只能等读到自然结尾再决定缓存是否完整。
+        let cache = cache_request
+            .and_then(|(app, key)| cache::begin_write(app, key, url, total))
+            .map(Box::new);
         let shared = Arc::new(Shared {
             inner: Mutex::new(Buffer {
                 start: 0,
@@ -69,12 +103,111 @@ impl HttpReader {
             shared,
             pos: 0,
             total,
+            cache,
         })
+    }
+
+    /// 把刚读出来的一段顺序数据追加进缓存文件。
+    ///
+    /// 缓存出任何问题都只放弃缓存、不打断播放：播放失败比少一份缓存严重得多。
+    fn write_cache(&mut self, read_start: u64, bytes: &[u8]) {
+        let Some(writer) = self.cache.as_ref() else {
+            return;
+        };
+        let key = writer.key().to_string();
+        let discontinuous = writer.written() != read_start;
+        // 读端游标和缓存已写位置对不上，说明中间发生过跳转或重定位，这份缓存不可能完整。
+        if discontinuous {
+            self.abort_cache("读取位置不连续");
+            return;
+        }
+
+        let mut failed = false;
+        let complete = match self.cache.as_mut() {
+            Some(writer) => match writer.write_chunk(bytes) {
+                Ok(()) => match writer.expected() {
+                    Some(expected) => writer.written() >= expected,
+                    None => false,
+                },
+                Err(err) => {
+                    eprintln!("[cache] 写缓存失败 key={key}: {err}");
+                    failed = true;
+                    false
+                }
+            },
+            None => return,
+        };
+
+        if failed {
+            self.abort_cache("写入失败");
+            return;
+        }
+        if complete {
+            self.finish_cache();
+            return;
+        }
+        // 长度未知的流（直播 / 分块响应）不设上限会把缓存目录写爆，超限就放弃。
+        let too_large = self
+            .cache
+            .as_ref()
+            .map(|writer| {
+                writer.expected().is_none() && writer.written() > MAX_UNKNOWN_LENGTH_CACHE
+            })
+            .unwrap_or(false);
+        if too_large {
+            self.abort_cache("未知长度的流超过上限");
+        }
+    }
+
+    /// 读到自然结尾（读端返回 0）：服务器没给总长度时，顺序读到结尾就算完整。
+    fn finish_cache_on_eof(&mut self) {
+        let Some(writer) = self.cache.as_ref() else {
+            return;
+        };
+        let complete = match writer.expected() {
+            Some(expected) => writer.written() >= expected,
+            None => writer.written() > 0,
+        };
+        if complete {
+            self.finish_cache();
+        } else {
+            self.abort_cache("数据未取全");
+        }
+    }
+
+    /// 把写句柄交给后台线程收尾（改名 + 登记索引），避免在解码线程里做磁盘操作。
+    fn finish_cache(&mut self) {
+        let Some(writer) = self.cache.take() else {
+            return;
+        };
+        let spawned = thread::Builder::new()
+            .name("amp-cache-finish".into())
+            .spawn(move || {
+                writer.finish();
+            });
+        if let Err(err) = spawned {
+            // 线程起不来时 writer 已被移进闭包并随闭包丢弃，Drop 会删掉 .part。
+            eprintln!("[cache] 缓存收尾线程启动失败: {err}");
+        }
+    }
+
+    fn abort_cache(&mut self, reason: &str) {
+        if let Some(writer) = self.cache.take() {
+            if writer.written() > 0 {
+                eprintln!(
+                    "[cache] 放弃未完成缓存 key={} bytes={} 原因={reason}",
+                    writer.key(),
+                    writer.written()
+                );
+            }
+        }
     }
 }
 
 impl Drop for HttpReader {
     fn drop(&mut self) {
+        // 没走完的缓存写盘在这里放弃（CacheWriter 的 Drop 负责删掉 .part 半成品）。
+        self.cache = None;
         if let Ok(mut g) = self.shared.inner.lock() {
             g.stop = true;
             self.shared.cv.notify_all();
@@ -87,6 +220,8 @@ impl Read for HttpReader {
         if out.is_empty() {
             return Ok(0);
         }
+        // 记下这次读的起点：缓存只接受从已写位置继续的严格顺序数据。
+        let read_start = self.pos;
         let mut g = self
             .shared
             .inner
@@ -110,12 +245,18 @@ impl Read for HttpReader {
                     g.data.drain(..drop_n);
                     g.start += drop_n as u64;
                 }
+                // 先松开缓冲锁再写盘：写文件可能比取下一块慢，不能卡住后台下载线程。
+                drop(g);
+                self.write_cache(read_start, &out[..n]);
                 return Ok(n);
             }
             if let Some(err) = &g.error {
                 return Err(io::Error::other(err.clone()));
             }
             if g.eof && self.pos >= end {
+                drop(g);
+                // 读端已经到末尾：缓存也写满了就收尾（返回 0 后解码器不会再读）。
+                self.finish_cache_on_eof();
                 return Ok(0);
             }
             if self.pos < g.start || self.pos > end {
@@ -152,6 +293,10 @@ impl Seek for HttpReader {
                 io::ErrorKind::InvalidInput,
                 "seek 目标位置为负数",
             ));
+        }
+        if target as u64 != self.pos {
+            // 跳转后中间会缺数据，这份缓存不可能完整，直接放弃（保留会污染下次命中判断）。
+            self.abort_cache("发生 seek");
         }
         self.pos = target as u64;
         if let Ok(mut g) = self.shared.inner.lock() {

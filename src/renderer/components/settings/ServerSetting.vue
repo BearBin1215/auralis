@@ -81,13 +81,37 @@
                 </template>
                 <p>{{ t('settings.remoteControl.accessInfo') }}</p>
                 <div class="access-url">
-                  <n-tag type="success"> http://localhost:{{ remoteControlConfig.port }}/ </n-tag>
+                  <n-tag>本机</n-tag>
+                  <a
+                    class="access-link"
+                    :href="`http://localhost:${remoteControlConfig.port}/`"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    http://localhost:{{ remoteControlConfig.port }}/
+                  </a>
                 </div>
-                <div v-if="localIpAddresses.length" class="local-ips">
-                  <div v-for="ip in localIpAddresses" :key="ip" class="ip-address">
-                    <n-tag type="info"> http://{{ ip }}:{{ remoteControlConfig.port }}/ </n-tag>
-                  </div>
+                <div
+                  v-for="ip in localIpAddresses"
+                  :key="ip"
+                  class="access-url"
+                >
+                  <n-tag type="success">手机</n-tag>
+                  <a
+                    class="access-link"
+                    :href="`http://${ip}:${remoteControlConfig.port}/`"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    http://{{ ip }}:{{ remoteControlConfig.port }}/
+                  </a>
                 </div>
+                <p class="wifi-hint">
+                  手机和电脑需连接同一个 WiFi，用手机浏览器打开标注「手机」的地址。
+                </p>
+                <p class="apply-hint">
+                  保存后立即生效；若端口被占用，服务不会启动（日志里有提示），换一个端口再保存即可。
+                </p>
               </n-alert>
             </div>
           </n-collapse-transition>
@@ -136,8 +160,8 @@ const getLocalIpAddresses = () => {
 };
 
 // 读取远程控制配置。
-// Tauri 侧 get-remote-control-config 目前返回 null（main.rs 里有硬编码分支），
-// 配置实际落在 config 的 remoteControl 键上，所以退回用 get-store-value 读。
+// 后端 `get-remote-control-config` 已经接了（ext::handle_invoke），正常会直接返回；
+// 老配置里可能还没有 remoteControl 键，返回空时再退回 get-store-value 读一遍。
 const loadRemoteControlConfig = async (): Promise<any> => {
   const config = await window.electron.ipcRenderer.invoke('get-remote-control-config');
   if (config) return config;
@@ -228,13 +252,34 @@ onMounted(async () => {
 
   .access-url {
     margin-top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
-  .local-ips {
-    margin-top: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
+  .access-link {
+    color: var(--primary-color, #4f8cff);
+    text-decoration: none;
+    word-break: break-all;
+
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+
+  .wifi-hint {
+    margin-top: 12px;
+    color: var(--text-color-3, #8b93a3);
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  .apply-hint {
+    margin-top: 4px;
+    color: var(--text-color-3, #8b93a3);
+    font-size: 12px;
+    line-height: 1.6;
   }
 }
 </style>

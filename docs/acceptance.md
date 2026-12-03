@@ -412,6 +412,36 @@ PASS  本地文件可以暂停  {"playing":false,"pos":9.22}
 - `clear-audio-cache` 实际只清理历史版本可能残留的缓存文件：内核直接 HTTP 流播放，没有上游那层音频缓存目录。
 - `get-downloads-path` 优先返回配置里的目录，未配置才是系统下载目录。
 
+### M6 补：音频磁盘缓存命中（2026-12-03）
+
+**范围**：内核取流层边读边落盘、缓存索引登记、命中时直接读本地文件；统计与清理纳入真实文件。
+缓存 key 用「归一化后的稳定路径」做 SHA-1（网易云直链剥掉主机、时间戳、随机段与签名 query），
+取不到稳定路径时退回渲染层登记的 `song:<id>`；命中要求文件存在且大小与索引一致。
+
+**实测（`docs/logs/m6m7-extra.mjs`）**
+
+```
+PASS  首次取址时 cached 为 false
+PASS  第一次播放后缓存里出现音频文件  {"before":{"files":0,"bytes":0},"after":{"files":1,"bytes":2792011}}
+PASS  缓存字节数真实增长
+PASS  两次取址的直链不同（签名每次变）
+PASS  第二次取址 cached 为 true（key 稳定）
+PASS  第二次播放能开始（命中本地文件）  {"startMs":21,"durationMs":69730}
+```
+
+第一次播放 69.7 秒的曲子，播完后缓存文件 2.79 MB；第二次渲染层拿到的是**另一个签名地址**，
+仍然命中同一缓存，起播 21 ms（不再建 HTTP 连接）。
+
+打包版复测（同一个缓存目录、另一份二进制）：`resolve-cached-music-url` 一开始就返回 `cached:true`
+（开发期写入的缓存被 release 包直接沿用，说明缓存跨进程/跨构建有效），起播 14 ms；远程控制
+7 项全通过。
+
+**未验证 / 已知取舍**
+
+- 半成品不续传：首播中途切歌或拖动进度会丢弃 `.part`，下次从头缓存（代码里刻意如此，避免脏数据）。
+- 首播期间 seek 会放弃本首缓存（第二次起是本地文件，seek 正常）。
+- `song:<id>` 兜底不区分音质；路径稳定优先，换音质正常分 key。
+
 ## M7 扩展能力与外挂音源（2026-12-03）
 
 **范围**：lx-music 脚本 HTTP 代理（异步事件回填 + 取消）、自定义音源插件/lx 脚本导入与落盘、
@@ -459,6 +489,34 @@ kuwo: 海阔天空 OK … | migu: 海阔天空 OK … | kugou: 海阔天空 OK �
 - lx 音源代理统一按 `Accept-Encoding: identity` 发请求（没有开 gzip 解压特性）。
 - 退出时 `restart` 通道未做端到端实测（会重启应用，属可见动作）。
 
+### M7 补：远程控制服务端（2026-12-03）
+
+**范围**：`ext/remote.rs` 用 axum 在独立端口（默认 31888，`config.remoteControl.port`）起局域网服务，
+绑 `0.0.0.0`：`GET /` 返回内嵌的手机控制页（`assets/remote-control.html`，深色移动端，封面/歌名/
+可拖动进度条/播放控制/音量，500 ms 轮询状态）、`GET /api/state` 返回状态快照、
+`POST /api/control` 接受 `playpause|next|prev|seek|volume`。播放/切歌走 `dispatch_action`（与托盘、
+媒体键、歌词窗同一条路径），进度/音量直接操作内核。`allowedIps` 空数组放行同局域网，非空按精确 IP
+匹配；开关或端口变化后自动重启/停止服务，端口占用只记日志不崩。
+
+**实测（`docs/logs/m6m7-extra.mjs`）**
+
+```
+PASS  远程控制服务已经监听并返回状态  ["album","artist","cover","durationSecs","ok","paused","playing","positionSecs","queueLength","title","volume"]
+PASS  远程控制页面能打开（HTML）  {"bytes":14946}
+PASS  状态里带当前歌曲与时长
+PASS  远程 seek 接口返回新状态  {"pos":20}
+PASS  远程 seek 真的改了内核进度  {"pos":20}
+PASS  远程播放/暂停真的切了内核状态  {"playing":true}
+PASS  关掉开关后端口不再响应
+```
+
+**未验证 / 已知缺口**
+
+- 手机真机：需要同一 WiFi（本机防火墙可能弹入站授权），未实测；也未测「主窗口已销毁（托盘驻留）」时远程控制是否照常。
+- 没有 SSE，页面靠 500 ms 轮询状态（`axum::Sse` 需要 `futures` 依赖，未引入）。
+- 音量回显：内核 `status()` 目前不带音量，远程页初始显示 100%，桌面端拖音量不会同步到手机页。
+- 无 token 鉴权，只靠 IP 白名单 + 局域网隔离。
+
 ## M8 安装包与发布准备（2026-12-03）
 
 **范围**：应用图标换成上游真图标（`pnpm tauri icon`）、NSIS 打包元数据、CSP 收紧、许可证与归属文件、
@@ -501,9 +559,9 @@ PASS  生产包没有 CSP 违规报错  []
 
 | 项 | 值 |
 | --- | --- |
-| NSIS 安装包 | `src-tauri\target\release\bundle\nsis\AMP Tauri_0.1.0_x64-setup.exe`，5,634,651 字节 |
+| NSIS 安装包 | `src-tauri\target\release\bundle\nsis\AMP Tauri_0.1.0_x64-setup.exe`，5,667,883 字节 |
 | 主程序 | `src-tauri\target\release\amp-tauri.exe`，13,402,112 字节 |
-| 构建耗时 | Vite 10.8 s + release 编译 3 min 00 s + NSIS ~10 s（增量；首次全量约 8 min） |
+| 构建耗时 | Vite 10.8 s + release 编译 3 min 23 s + NSIS ~10 s（增量；首次全量约 8 min） |
 | Rust 警告 | 0 |
 
 **已知缺口**

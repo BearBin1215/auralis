@@ -32,6 +32,7 @@
 | 23 | `src/renderer/services/LxMusicSourceRunner.ts` | lx 音源 HTTP 改成「立即回执 + `lx-music-http-response` 事件回填」，兼容旧的同步返回 | 同步等 30 秒会把界面卡住，取消也排不上队 |
 | 24 | `src/renderer/components/settings/MusicSourceSettings.vue` | 显示导入失败原因（后端把错误放在返回值里，shim 吞异常） | 导入失败时要能看见为什么 |
 | 25 | `src/renderer/components/settings/ServerSetting.vue` | 读远程控制配置时回退 `get-store-value('remoteControl')` | 配置由 Rust 侧持久化，通道未通时仍有兜底 |
+| 26 | `src/renderer/components/settings/ServerSetting.vue` | 远程控制地址改成可点的实际链接（本机 + 每个局域网 IP），补「同一 WiFi」「保存后立即生效」提示 | Rust 侧已有真实服务端，页面要给出能直接打开的地址 |
 
 ## 待办补丁（后续里程碑）
 

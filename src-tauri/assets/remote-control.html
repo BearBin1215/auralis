@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+    <meta name="theme-color" content="#0e1015" />
+    <title>AMP 远程控制</title>
+    <style>
+      :root {
+        --bg: #0e1015;
+        --panel: #171a21;
+        --panel-soft: #1f232c;
+        --text: #f2f4f8;
+        --muted: #8b93a3;
+        --accent: #4f8cff;
+        --accent-soft: rgba(79, 140, 255, 0.16);
+        --online: #3ddc84;
+        --offline: #ff6b6b;
+      }
+
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      body {
+        min-height: 100vh;
+        background: radial-gradient(120% 60% at 50% 0%, #1b2130 0%, var(--bg) 58%);
+        color: var(--text);
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+        display: flex;
+        justify-content: center;
+        padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
+        touch-action: manipulation;
+      }
+
+      main {
+        width: 100%;
+        max-width: 460px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .brand {
+        color: var(--text);
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+
+      .connection {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .connection::before {
+        content: '';
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--offline);
+        transition: background 0.2s ease;
+      }
+
+      body.online .connection::before {
+        background: var(--online);
+      }
+
+      .card {
+        background: var(--panel);
+        border: 1px solid rgba(255, 255, 255, 0.05);
+        border-radius: 20px;
+        padding: 20px;
+      }
+
+      .song {
+        display: flex;
+        gap: 16px;
+        align-items: center;
+      }
+
+      .cover-wrap {
+        width: 92px;
+        height: 92px;
+        flex: none;
+        border-radius: 14px;
+        overflow: hidden;
+        background: var(--panel-soft);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      }
+
+      .cover-wrap img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+
+      .meta {
+        min-width: 0;
+        flex: 1;
+      }
+
+      .meta h1 {
+        font-size: 19px;
+        line-height: 1.35;
+        font-weight: 650;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .meta .artist {
+        margin-top: 6px;
+        font-size: 14px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .meta .album {
+        margin-top: 3px;
+        font-size: 12px;
+        color: #626b7d;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .meta .queue {
+        margin-top: 10px;
+        display: inline-block;
+        font-size: 12px;
+        color: var(--muted);
+        background: var(--panel-soft);
+        border-radius: 999px;
+        padding: 3px 10px;
+      }
+
+      .progress-block {
+        margin-top: 18px;
+      }
+
+      input[type='range'] {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 100%;
+        height: 22px;
+        background: transparent;
+        cursor: pointer;
+      }
+
+      input[type='range']::-webkit-slider-runnable-track {
+        height: 5px;
+        border-radius: 999px;
+        background: linear-gradient(
+          to right,
+          var(--accent) 0%,
+          var(--accent) var(--fill, 0%),
+          #2a2f3a var(--fill, 0%),
+          #2a2f3a 100%
+        );
+      }
+
+      input[type='range']::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 16px;
+        height: 16px;
+        margin-top: -5.5px;
+        border-radius: 50%;
+        background: #fff;
+        border: 2px solid var(--accent);
+        box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+      }
+
+      input[type='range']::-moz-range-track {
+        height: 5px;
+        border-radius: 999px;
+        background: #2a2f3a;
+      }
+
+      input[type='range']::-moz-range-progress {
+        height: 5px;
+        border-radius: 999px;
+        background: var(--accent);
+      }
+
+      input[type='range']::-moz-range-thumb {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #fff;
+        border: 2px solid var(--accent);
+      }
+
+      .times {
+        display: flex;
+        justify-content: space-between;
+        font-size: 12px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .controls {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 26px;
+        margin-top: 6px;
+      }
+
+      button {
+        border: none;
+        background: none;
+        color: var(--text);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 50%;
+        transition:
+          transform 0.12s ease,
+          background 0.2s ease;
+      }
+
+      button:active {
+        transform: scale(0.92);
+      }
+
+      .icon-btn {
+        width: 56px;
+        height: 56px;
+        background: var(--panel-soft);
+      }
+
+      .icon-btn svg {
+        width: 26px;
+        height: 26px;
+        fill: var(--text);
+      }
+
+      .play-btn {
+        width: 76px;
+        height: 76px;
+        background: var(--accent);
+        box-shadow: 0 10px 26px rgba(79, 140, 255, 0.35);
+      }
+
+      .play-btn svg {
+        width: 32px;
+        height: 32px;
+        fill: #fff;
+      }
+
+      .volume-block {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 4px;
+        color: var(--muted);
+      }
+
+      .volume-block svg {
+        width: 20px;
+        height: 20px;
+        fill: var(--muted);
+        flex: none;
+      }
+
+      .volume-block input[type='range'] {
+        flex: 1;
+      }
+
+      .volume-value {
+        width: 42px;
+        text-align: right;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .hint {
+        text-align: center;
+        font-size: 12px;
+        color: #626b7d;
+        line-height: 1.6;
+        min-height: 38px;
+      }
+
+      .hint.error {
+        color: var(--offline);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="topbar">
+        <span class="brand">AMP 远程控制</span>
+        <span id="connection" class="connection">正在连接</span>
+      </div>
+
+      <section class="card">
+        <div class="song">
+          <div class="cover-wrap">
+            <img id="cover" alt="封面" referrerpolicy="no-referrer" />
+          </div>
+          <div class="meta">
+            <h1 id="title">未在播放</h1>
+            <p id="artist" class="artist">--</p>
+            <p id="album" class="album"></p>
+            <span id="queue" class="queue" hidden></span>
+          </div>
+        </div>
+
+        <div class="progress-block">
+          <input id="seek" type="range" min="0" max="1000" step="1" value="0" aria-label="播放进度" />
+          <div class="times">
+            <span id="position">0:00</span>
+            <span id="duration">0:00</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="controls">
+          <button id="prev" class="icon-btn" aria-label="上一首">
+            <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" /></svg>
+          </button>
+          <button id="play" class="play-btn" aria-label="播放">
+            <svg id="play-icon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" /></svg>
+          </button>
+          <button id="next" class="icon-btn" aria-label="下一首">
+            <svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" /></svg>
+          </button>
+        </div>
+
+        <div class="volume-block">
+          <svg viewBox="0 0 24 24">
+            <path d="M5 9v6h4l5 5V4L9 9H5z" />
+            <path
+              d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v8.06c1.48-.74 2.5-2.26 2.5-4.03z"
+            />
+          </svg>
+          <input id="volume" type="range" min="0" max="100" step="1" value="100" aria-label="音量" />
+          <span id="volume-value" class="volume-value">100%</span>
+        </div>
+      </section>
+
+      <p id="hint" class="hint">手机和电脑需连接同一个 WiFi，播放状态每 0.5 秒自动刷新。</p>
+    </main>
+
+    <script>
+      // 控制页不打包构建，直接用浏览器原生 API；所有请求都发给同源后端。
+      const $ = (id) => document.getElementById(id);
+
+      const PLACEHOLDER =
+        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%232a2f3a'%3E%3Crect width='24' height='24'/%3E%3Cpath d='M12 6a4 4 0 0 1 4 4v3H8v-3a4 4 0 0 1 4-4zm-5 7h10v1H7z' fill='%234a5162'/%3E%3C/svg%3E";
+
+      const cover = $('cover');
+      const title = $('title');
+      const artist = $('artist');
+      const album = $('album');
+      const queue = $('queue');
+      const seek = $('seek');
+      const positionLabel = $('position');
+      const durationLabel = $('duration');
+      const playIcon = $('play-icon');
+      const playButton = $('play');
+      const volume = $('volume');
+      const volumeValue = $('volume-value');
+      const hint = $('hint');
+      const connection = $('connection');
+
+      const PLAY_ICON = '<path d="M8 5v14l11-7z" />';
+      const PAUSE_ICON = '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />';
+
+      let durationSecs = 0;
+      let playing = false;
+      let draggingSeek = false;
+      let draggingVolume = false;
+      let seekPending = false;
+
+      function formatTime(seconds) {
+        const total = Math.max(0, Math.floor(Number(seconds) || 0));
+        const minutes = Math.floor(total / 60);
+        const rest = String(total % 60).padStart(2, '0');
+        return minutes + ':' + rest;
+      }
+
+      function setFill(input) {
+        const min = Number(input.min) || 0;
+        const max = Number(input.max) || 100;
+        const ratio = max > min ? (Number(input.value) - min) / (max - min) : 0;
+        input.style.setProperty('--fill', (ratio * 100).toFixed(1) + '%');
+      }
+
+      function setConnected(ok) {
+        document.body.classList.toggle('online', ok);
+        connection.textContent = ok ? '已连接' : '连接断开，重试中';
+      }
+
+      function setPlaying(next) {
+        playing = next;
+        playIcon.innerHTML = next ? PAUSE_ICON : PLAY_ICON;
+        playButton.setAttribute('aria-label', next ? '暂停' : '播放');
+      }
+
+      function showHint(text, isError) {
+        hint.textContent = text;
+        hint.classList.toggle('error', !!isError);
+      }
+
+      function applyState(state) {
+        if (!state || state.ok === false) return;
+
+        title.textContent = state.title || '未在播放';
+        artist.textContent = state.artist || '--';
+        album.textContent = state.album || '';
+        cover.src = state.cover || PLACEHOLDER;
+
+        const queueLength = Number(state.queueLength) || 0;
+        if (queueLength > 0) {
+          queue.hidden = false;
+          queue.textContent = '队列 ' + queueLength + ' 首';
+        } else {
+          queue.hidden = true;
+        }
+
+        durationSecs = Math.max(0, Number(state.durationSecs) || 0);
+        durationLabel.textContent = formatTime(durationSecs);
+        if (!draggingSeek) {
+          const position = Math.max(0, Number(state.positionSecs) || 0);
+          positionLabel.textContent = formatTime(position);
+          seek.value = durationSecs > 0 ? String(Math.round((position / durationSecs) * 1000)) : '0';
+          setFill(seek);
+        }
+
+        if (!draggingVolume) {
+          const current = Math.round(Math.max(0, Math.min(1, Number(state.volume) || 0)) * 100);
+          volume.value = String(current);
+          volumeValue.textContent = current + '%';
+          setFill(volume);
+        }
+
+        setPlaying(!!state.playing);
+        setConnected(true);
+      }
+
+      async function poll() {
+        try {
+          const response = await fetch('/api/state', { cache: 'no-store' });
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          applyState(await response.json());
+        } catch (error) {
+          setConnected(false);
+        }
+      }
+
+      async function send(action, value) {
+        const payload = { action: action };
+        if (value !== undefined) payload.value = value;
+        try {
+          const response = await fetch('/api/control', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          const data = await response.json();
+          if (!response.ok || data.ok === false) {
+            throw new Error(data.error || 'HTTP ' + response.status);
+          }
+          applyState(data);
+        } catch (error) {
+          showHint('操作失败：' + error.message, true);
+          setTimeout(() => showHint('手机和电脑需连接同一个 WiFi，播放状态每 0.5 秒自动刷新。', false), 2500);
+        }
+      }
+
+      playButton.addEventListener('click', () => {
+        // 先翻转图标，避免网络往返期间按钮看起来没反应；随后用服务端状态校正。
+        setPlaying(!playing);
+        send('playpause');
+      });
+      $('prev').addEventListener('click', () => send('prev'));
+      $('next').addEventListener('click', () => send('next'));
+
+      // 进度条：拖动时只本地预览，松手才提交，避免每移一格都发请求。
+      seek.addEventListener('pointerdown', () => {
+        draggingSeek = true;
+        seekPending = true;
+      });
+      seek.addEventListener('input', () => {
+        setFill(seek);
+        positionLabel.textContent = formatTime(durationSecs * (Number(seek.value) / 1000));
+      });
+      function commitSeek() {
+        if (!seekPending) {
+          draggingSeek = false;
+          return;
+        }
+        seekPending = false;
+        draggingSeek = false;
+        if (durationSecs <= 0) return;
+        send('seek', durationSecs * (Number(seek.value) / 1000));
+      }
+      seek.addEventListener('change', commitSeek);
+      seek.addEventListener('pointerup', commitSeek);
+
+      // 音量：拖动时本地显示，松手提交。
+      volume.addEventListener('pointerdown', () => {
+        draggingVolume = true;
+      });
+      volume.addEventListener('input', () => {
+        volumeValue.textContent = volume.value + '%';
+        setFill(volume);
+      });
+      volume.addEventListener('change', () => {
+        draggingVolume = false;
+        send('volume', Number(volume.value) / 100);
+      });
+
+      setFill(seek);
+      setFill(volume);
+      cover.src = PLACEHOLDER;
+      poll();
+      setInterval(poll, 500);
+    </script>
+  </body>
+</html>
