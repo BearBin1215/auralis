@@ -96,6 +96,31 @@ fn parse_payload(payload: &Value) -> QueueSnapshot {
     }
 }
 
+/// 内核自然播完一首时调用（由 `audio::engine::set_end_hook` 注册）。
+///
+/// 界面进程还在时什么都不做：渲染层收到 `audio:event` 的 `end` 自己会推进，这里再推就会跳两首。
+/// 界面被后台策略销毁（默认 `destroy`）时，WebView 连同 Vue 一起没了，没人接 `end`，
+/// 由这里按队列镜像往下播一首，保证托盘状态下能连续播放。
+pub fn handle_track_end(app: &AppHandle) {
+    if app.get_webview_window(crate::MAIN_LABEL).is_some() {
+        return;
+    }
+    let len = queue_state()
+        .lock()
+        .map(|slot| slot.songs.len())
+        .unwrap_or(0);
+    if len == 0 {
+        println!("[queue] 界面不在且队列为空，播完即停");
+        return;
+    }
+    if len == 1 {
+        println!("[queue] 界面不在，队列只有 1 首，播完即停");
+        return;
+    }
+    println!("[queue] 界面不在，播完自动切下一首");
+    play_relative(app, 1);
+}
+
 /// 相对当前索引移动 `delta` 首（循环，越界绕回列表头/尾）。
 fn advance(index: usize, len: usize, delta: i32) -> usize {
     if len == 0 {

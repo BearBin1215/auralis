@@ -623,6 +623,12 @@ fn main() {
             let audio_engine = std::sync::Arc::new(AudioEngine::start(handle.clone()));
             app.manage(audio_engine.clone());
 
+            // 一首歌自然播完时，如果界面进程已被销毁，由后台队列自己往下播（托盘状态连续播放）。
+            let end_hook_handle = handle.clone();
+            audio::engine::set_end_hook(move || {
+                desktop::queue::handle_track_end(&end_hook_handle);
+            });
+
             // 系统媒体控制（SMTC）线程，窗口创建后由 window 模块绑定 HWND。
             desktop::smtc::init(&handle, audio_engine.clone());
 

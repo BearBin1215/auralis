@@ -5,7 +5,7 @@
 //! 渲染层只跟 `AudioEngine` 交互，因此窗口隐藏、WebView 挂起都不会打断播放。
 
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,17 @@ use super::source::SourceReader;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// 命令线程空闲时的轮询切片，用来更新进度/判断播完。
 const IDLE_SLICE: Duration = Duration::from_millis(60);
+
+/// 「一首歌自然播完」的回调：主窗口被销毁时由 Rust 接管队列推进，界面在时渲染层自己处理。
+///
+/// 用进程级静态量而不是塞进 `AudioEngine`：内核线程在启动时就跑起来了，注册发生在
+/// `setup` 里稍晚一点，回调只需要「有就调用」，不必改内核构造参数。
+static END_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// 注册播完回调（只允许注册一次，重复注册会被忽略）。
+pub fn set_end_hook(hook: impl Fn() + Send + Sync + 'static) {
+    let _ = END_HOOK.set(Box::new(hook));
+}
 
 // 解码链类型：数据源可能是 HTTP 流，也可能是本地文件（SourceReader 内部区分），
 // 下游的 EQ / Speed / rodio 输出完全一样。
@@ -544,6 +555,10 @@ impl Worker {
                     snap.duration_secs = duration;
                 }
                 self.emit(&json!({ "type": "end" }));
+                // 界面被销毁时没人接这个 end 事件：交给注册的回调（后台队列自己往下播）。
+                if let Some(hook) = END_HOOK.get() {
+                    hook();
+                }
                 self.sink = None;
                 self.url = None;
                 return;
