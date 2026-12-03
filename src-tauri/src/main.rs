@@ -2,6 +2,7 @@
 
 mod api_server;
 mod bootstrap;
+mod webview_ext;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -373,6 +374,28 @@ fn main() {
                 config_path.display(),
                 api_port
             );
+
+            // 性能实验用：AMP_PERF_HIDE_SECS=5 启动 5 秒后隐藏窗口；
+            // 再加 AMP_PERF_SUSPEND=1 会在隐藏后调用 WebView2 的 TrySuspend。
+            if let Ok(secs) = std::env::var("AMP_PERF_HIDE_SECS") {
+                if let Ok(secs) = secs.parse::<u64>() {
+                    let win = window.clone();
+                    let suspend = std::env::var("AMP_PERF_SUSPEND")
+                        .map(|v| v == "1")
+                        .unwrap_or(false);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(secs));
+                        let _ = win.hide();
+                        println!("[perf] 已隐藏窗口（{secs}s 后）");
+                        if suspend {
+                            std::thread::sleep(std::time::Duration::from_millis(1200));
+                            let ok = webview_ext::try_suspend(&win);
+                            println!("[perf] try_suspend 已发起={ok}");
+                        }
+                    });
+                }
+            }
+
             Ok(())
         })
         .run(tauri::generate_context!())

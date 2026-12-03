@@ -28,3 +28,7 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+[target."cfg(windows)".dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", default-features = false }
