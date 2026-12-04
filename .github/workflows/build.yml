@@ -20,7 +20,8 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 11
+          # pnpm 11 需要 Node 22+（本地开发用的 pnpm 10），与下面的 Node 20 搭配会崩溃
+          version: 10
 
       - uses: actions/setup-node@v4
         with:
