@@ -4,9 +4,11 @@
 //! 销毁后歌词窗仍可独立存活，因此歌词数据与播放进度都以 Rust 内核为准。
 //!
 //! 通道处理入口固定在 [`handle_send`] / [`handle_invoke`]，由 `main.rs` 的兜底分支调用。
-//! 通道名与上游 `.upstream/src/main/lyric.ts` 完全一致，渲染层调用点不改。
+//! 通道名多数沿用上游 `.upstream/src/main/lyric.ts`；锁定相关的通道为本应用新增。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -69,6 +71,23 @@ fn drag_state() -> &'static Mutex<DragState> {
     DRAG.get_or_init(|| Mutex::new(DragState::default()))
 }
 
+/// 歌词锁定状态与解锁按钮热区（相对窗口客户区的 CSS 像素）。
+///
+/// 锁定时窗口整体鼠标穿透（WS_EX_TRANSPARENT），渲染层从此收不到任何鼠标事件，
+/// 无法再靠悬停感知解锁按钮（Electron 上游靠 `setIgnoreMouseEvents(forward: true)`
+/// 才有这件事）。这里记住解锁按钮的位置，由轮询线程在光标进入热区时临时关闭穿透，
+/// 让「悬停锁图标再点击解锁」在 Tauri 里也能用。
+static LOCKED: AtomicBool = AtomicBool::new(false);
+static LOCK_ZONE: Mutex<Option<LockZone>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct LockZone {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+}
+
 /// 启动时初始化。
 ///
 /// 歌词窗是懒创建的（用户点「桌面歌词」才建），启动时没有窗口事件可绑，
@@ -119,6 +138,11 @@ pub fn close(app: &AppHandle) {
 
     // 销毁前把最终位置落盘（拖动过程中可能还没到节流点）。
     save_bounds(app, &window, true);
+    // 锁定状态随窗口销毁作废；轮询线程检测到窗口不存在后自行退出。
+    LOCKED.store(false, Ordering::SeqCst);
+    if let Ok(mut zone) = LOCK_ZONE.lock() {
+        *zone = None;
+    }
     if let Err(err) = window.destroy() {
         eprintln!("[lyric] 销毁歌词窗失败: {err}");
     }
@@ -147,10 +171,9 @@ pub fn handle_send(app: &AppHandle, _state: &AppState, channel: &str, args: &Val
             }
         }
         "close-lyric" => close(app),
-        // 上游这两个通道的语义就是「鼠标进入歌词区 → 让窗口穿透」，照抄即可。
-        "mouseenter-lyric" => set_ignore_mouse(app, true),
-        "mouseleave-lyric" => set_ignore_mouse(app, false),
-        "set-ignore-mouse" => set_ignore_mouse(app, ipc_util::bool_at(args, 0).unwrap_or(false)),
+        // 锁定状态与解锁按钮热区：锁定时由轮询线程接管鼠标穿透（见 spawn_lock_poller）。
+        "lyric-lock-state" => set_locked(app, ipc_util::bool_at(args, 0).unwrap_or(false)),
+        "lyric-lock-zone" => update_lock_zone(ipc_util::at(args, 0)),
         "lyric-drag-start" => drag_start(app),
         "lyric-drag-move" => drag_move(app, args),
         "lyric-drag-end" => drag_end(app),
@@ -197,12 +220,106 @@ fn send_lyric(app: &AppHandle, args: &Value) {
     emit_if_present(app, LYRIC_LABEL, "receive-lyric", payload);
 }
 
-/// 鼠标穿透：Tauri 对应 `set_ignore_cursor_events`。
-fn set_ignore_mouse(app: &AppHandle, ignore: bool) {
-    if let Some(window) = app.get_webview_window(LYRIC_LABEL) {
-        if let Err(err) = window.set_ignore_cursor_events(ignore) {
-            eprintln!("[lyric] 设置鼠标穿透失败 ignore={ignore}: {err}");
-        }
+/// 渲染层同步锁定状态：锁定后立即进入穿透（热区内由轮询放行），解锁立刻恢复交互。
+fn set_locked(app: &AppHandle, locked: bool) {
+    LOCKED.store(locked, Ordering::SeqCst);
+    let Some(window) = app.get_webview_window(LYRIC_LABEL) else {
+        return;
+    };
+    let desired_ignore = locked && !lock_zone_hit(&window);
+    if let Err(err) = window.set_ignore_cursor_events(desired_ignore) {
+        eprintln!("[lyric] 设置鼠标穿透失败 ignore={desired_ignore}: {err}");
+    }
+}
+
+/// 渲染层上报解锁按钮的窗口内位置（CSS 像素）。
+fn update_lock_zone(payload: Option<&Value>) {
+    let Some(payload) = payload else {
+        return;
+    };
+    let read = |key: &str| payload.get(key).and_then(Value::as_f64);
+    let (Some(left), Some(top), Some(width), Some(height)) =
+        (read("left"), read("top"), read("width"), read("height"))
+    else {
+        return;
+    };
+    if let Ok(mut zone) = LOCK_ZONE.lock() {
+        *zone = Some(LockZone {
+            left,
+            top,
+            width,
+            height,
+        });
+    }
+}
+
+/// 光标是否在解锁按钮热区内（两边都换算成物理像素再比较）。
+fn lock_zone_hit(window: &WebviewWindow) -> bool {
+    let Some(zone) = LOCK_ZONE.lock().ok().and_then(|zone| *zone) else {
+        return false;
+    };
+    let (Ok(position), Some((cursor_x, cursor_y))) = (window.inner_position(), cursor_position())
+    else {
+        return false;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    // 热区向外放宽 10 个逻辑像素，光标贴在按钮边缘时也能点中。
+    const MARGIN: f64 = 10.0;
+    let left = position.x as f64 + (zone.left - MARGIN) * scale;
+    let top = position.y as f64 + (zone.top - MARGIN) * scale;
+    let right = left + (zone.width + MARGIN * 2.0) * scale;
+    let bottom = top + (zone.height + MARGIN * 2.0) * scale;
+    cursor_x >= left && cursor_x < right && cursor_y >= top && cursor_y < bottom
+}
+
+#[cfg(windows)]
+fn cursor_position() -> Option<(f64, f64)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point).ok()? };
+    Some((point.x as f64, point.y as f64))
+}
+
+#[cfg(not(windows))]
+fn cursor_position() -> Option<(f64, f64)> {
+    None
+}
+
+/// 锁定期间的解锁轮询：光标进入解锁按钮热区时临时关闭穿透，离开后恢复。
+///
+/// 线程随歌词窗创建、随窗口销毁退出；未锁定时每轮只做一次原子读取，开销可忽略。
+fn spawn_lock_poller(app: &AppHandle) {
+    let poller_app = app.clone();
+    let spawned = thread::Builder::new()
+        .name("amp-lyric-lock".into())
+        .spawn(move || {
+            let mut ignore = false;
+            loop {
+                thread::sleep(Duration::from_millis(50));
+                let Some(window) = poller_app.get_webview_window(LYRIC_LABEL) else {
+                    LOCKED.store(false, Ordering::SeqCst);
+                    if let Ok(mut zone) = LOCK_ZONE.lock() {
+                        *zone = None;
+                    }
+                    return;
+                };
+                let desired = LOCKED.load(Ordering::SeqCst) && !lock_zone_hit(&window);
+                if desired == ignore {
+                    continue;
+                }
+                if let Err(err) = window.set_ignore_cursor_events(desired) {
+                    eprintln!("[lyric] 设置鼠标穿透失败 ignore={desired}: {err}");
+                }
+                // 切回穿透后窗口收不到 mouseleave，补一个事件让悬停出来的控制栏收回去。
+                if desired {
+                    ipc_util::emit_to(&poller_app, LYRIC_LABEL, "lyric-pointer-exit", Value::Null);
+                }
+                ignore = desired;
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("[lyric] 锁定轮询线程启动失败: {err}");
     }
 }
 
@@ -305,6 +422,9 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .inner_size(width, height)
     .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
     .decorations(false)
+    // Tauri 文档说明：无边框窗口开 shadow 会带一条 1px 白边（Win11 还有圆角），
+    // Win10 上还会被 DWM 画一圈投影边框——桌面歌词必须关掉，才能真透明。
+    .shadow(false)
     .transparent(true)
     .always_on_top(true)
     .skip_taskbar(true)
@@ -338,6 +458,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     }
 
     attach_handlers(app, &window);
+    spawn_lock_poller(app);
     println!("[lyric] 歌词窗已创建 {width}x{height}");
     Ok(window)
 }

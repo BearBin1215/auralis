@@ -17,6 +17,7 @@ export default {
     total: '總進度: {progress}%'
   },
   status: {
+    queued: '排隊中',
     downloading: '下載中',
     completed: '已完成',
     failed: '失敗',

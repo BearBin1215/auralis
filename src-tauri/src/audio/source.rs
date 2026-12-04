@@ -117,8 +117,10 @@ fn url_tail_to_local(tail: &str) -> Result<(PathBuf, PathBuf), String> {
     let mut rest = tail;
     // 标准写法 `file:///C:/x.mp3` 里的主机段为空、路径以 `/` 开头；这个 `/` 表示
     // 「根」，不是 Windows 路径的一部分。只有紧跟盘符时才剥掉，Posix 绝对路径保留。
+    // 盘符被百分号编码（`D%3A...`，encodeURIComponent 会把冒号也编码）时同样要剥，
+    // 否则前导 `/` 会留在路径里，文件必然打不开。
     let without_slashes = rest.trim_start_matches('/');
-    if is_windows_drive_path(without_slashes) {
+    if is_windows_drive_path(without_slashes) || is_encoded_drive_path(without_slashes) {
         rest = without_slashes;
     }
 
@@ -134,6 +136,16 @@ fn url_tail_to_local(tail: &str) -> Result<(PathBuf, PathBuf), String> {
         Err(_) => raw.clone(),
     };
     Ok((path, raw))
+}
+
+/// 盘符被百分号编码的 Windows 路径（`D%3A...`）。
+fn is_encoded_drive_path(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b'%'
+        && bytes[2] == b'3'
+        && (bytes[3] == b'A' || bytes[3] == b'a')
 }
 
 /// 打开后的数据源：HTTP 流或本地文件。
@@ -408,6 +420,36 @@ mod tests {
         let (path, raw) = local(classify_source("local:///C:/M/100%.mp3").unwrap());
         assert_eq!(path, "C:/M/100%.mp3");
         assert_eq!(raw, "C:/M/100%.mp3");
+    }
+
+    #[test]
+    fn decodes_percent_encoded_drive_colon() {
+        // 下载页早期用 `encodeURIComponent(完整路径)` 拼地址，盘符冒号也会被编码成
+        // `%3A`。这种形态必须识别成盘符路径并剥掉前导 `/`，否则解出 `/D:\...`
+        // 在 Windows 上打不开（前导斜杠被当成「当前盘根目录」）。
+        let (path, _) = local(classify_source("local:///D%3A%5CMusic%5Ca.mp3").unwrap());
+        assert_eq!(path, "D:/Music/a.mp3");
+        let (path, _) = local(classify_source("local:///d%3a%5Cmusic%5Ca.mp3").unwrap());
+        assert_eq!(path, "d:/music/a.mp3");
+    }
+
+    #[test]
+    fn opens_fully_percent_encoded_local_path() {
+        let dir = std::env::temp_dir().join("amp-audio-source-encoded");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("amp source 编码.wav");
+        write_test_wav(&path);
+
+        // 模拟 `local:///` + encodeURIComponent(完整路径)：冒号、反斜杠、空格、中文全编码。
+        let path_text = path.to_string_lossy().to_string();
+        let encoded = urlencoding::encode(&path_text);
+        let url = format!("local:///{encoded}");
+        let reader = SourceReader::open(&url).expect("编码盘符的本地地址应能打开");
+        let decoder = reader.into_decoder().expect("编码盘符的本地地址应能解码");
+        assert!(decoder.total_duration().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

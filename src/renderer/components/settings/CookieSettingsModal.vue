@@ -70,8 +70,8 @@ const handleSave = async () => {
 
   try {
     isLoading.value = true;
+    // 成功/失败提示由父组件在校验 token 之后统一弹出（这里提前报成功会与失败提示同时出现）
     emit('save', trimmedToken);
-    message.success(t('settings.cookie.message.saveSuccess'));
     handleClose();
   } catch (error) {
     console.error('保存Cookie失败:', error);

@@ -12,130 +12,37 @@ const ipcRenderer = isElectron ? window.electron.ipcRenderer : null;
 
 // 全局下载管理（闭包模式）
 const createDownloadManager = () => {
-  // 正在下载的文件集合
+  // 本会话已发起的下载：挡住重复入队，完成或失败后释放
   const activeDownloads = new Set<string>();
-
-  // 已经发送了通知的文件集合（避免重复通知）
-  const notifiedDownloads = new Set<string>();
-
-  // 事件监听器是否已初始化
   let isInitialized = false;
 
-  // 监听器引用（用于清理）
-  let completeListener: ((event: any, data: any) => void) | null = null;
-  let errorListener: ((event: any, data: any) => void) | null = null;
-
   return {
-    // 添加下载
     addDownload: (filename: string) => {
       activeDownloads.add(filename);
     },
 
-    // 移除下载
-    removeDownload: (filename: string) => {
-      activeDownloads.delete(filename);
-      // 延迟清理通知记录
-      setTimeout(() => {
-        notifiedDownloads.delete(filename);
-      }, 5000);
-    },
+    hasDownload: (filename: string) => activeDownloads.has(filename),
 
-    // 标记文件已通知
-    markNotified: (filename: string) => {
-      notifiedDownloads.add(filename);
-    },
-
-    // 检查文件是否已通知
-    isNotified: (filename: string) => {
-      return notifiedDownloads.has(filename);
-    },
-
-    // 清理所有下载
-    clearDownloads: () => {
-      activeDownloads.clear();
-      notifiedDownloads.clear();
-    },
-
-    // 初始化事件监听器
     initEventListeners: (message: any, t: any) => {
       if (isInitialized) return;
 
-      // 移除可能存在的旧监听器
-      if (completeListener) {
-        ipcRenderer?.removeListener('music-download-complete', completeListener);
-      }
-
-      if (errorListener) {
-        ipcRenderer?.removeListener('music-download-error', errorListener);
-      }
-
-      // 创建新的监听器
-      completeListener = (_event, data) => {
+      ipcRenderer?.on('music-download-complete', (_event: any, data: any) => {
         if (!data.filename || !activeDownloads.has(data.filename)) return;
-
-        // 如果该文件已经通知过，则跳过
-        if (notifiedDownloads.has(data.filename)) return;
-
-        // 标记为已通知
-        notifiedDownloads.add(data.filename);
-
-        // 从活动下载移除
         activeDownloads.delete(data.filename);
-      };
+      });
 
-      errorListener = (_event, data) => {
+      ipcRenderer?.on('music-download-error', (_event: any, data: any) => {
         if (!data.filename || !activeDownloads.has(data.filename)) return;
-
-        // 如果该文件已经通知过，则跳过
-        if (notifiedDownloads.has(data.filename)) return;
-
-        // 标记为已通知
-        notifiedDownloads.add(data.filename);
-
-        // 显示失败通知
+        activeDownloads.delete(data.filename);
         message.error(
           t('songItem.message.downloadFailed', {
             filename: data.filename,
             error: data.error || '未知错误'
           })
         );
-
-        // 从活动下载移除
-        activeDownloads.delete(data.filename);
-      };
-
-      // 添加监听器
-      ipcRenderer?.on('music-download-complete', completeListener);
-      ipcRenderer?.on('music-download-error', errorListener);
+      });
 
       isInitialized = true;
-    },
-
-    // 清理事件监听器
-    cleanupEventListeners: () => {
-      if (!isInitialized) return;
-
-      if (completeListener) {
-        ipcRenderer?.removeListener('music-download-complete', completeListener);
-        completeListener = null;
-      }
-
-      if (errorListener) {
-        ipcRenderer?.removeListener('music-download-error', errorListener);
-        errorListener = null;
-      }
-
-      isInitialized = false;
-    },
-
-    // 获取活跃下载数量
-    getActiveDownloadCount: () => {
-      return activeDownloads.size;
-    },
-
-    // 检查是否有特定文件正在下载
-    hasDownload: (filename: string) => {
-      return activeDownloads.has(filename);
     }
   };
 };
@@ -211,9 +118,9 @@ export const useDownload = () => {
   };
 
   /**
-   * 批量下载音乐
-   * @param songs 歌曲列表
-   * @returns Promise<void>
+   * 批量下载音乐。
+   *
+   * 先核对下载记录跳过已下载，再并行取直链入队，最后按实际结果提示。
    */
   const batchDownloadMusic = async (songs: SongResult[]) => {
     if (isDownloading.value) {
@@ -228,78 +135,94 @@ export const useDownload = () => {
 
     try {
       isDownloading.value = true;
-      message.success(t('favorite.downloading'));
 
-      let successCount = 0;
-      let failCount = 0;
-      const totalCount = songs.length;
-
-      // 下载进度追踪
-      const trackProgress = () => {
-        if (successCount + failCount === totalCount) {
-          isDownloading.value = false;
-          message.success(t('favorite.downloadSuccess'));
+      // 先查已下载（文件仍存在才算）：重试下载时不重复入队，也不再收到「该歌曲已下载」的拒绝
+      let downloadedIds = new Set<number>();
+      try {
+        const ids = await ipcRenderer?.invoke('get-downloaded-ids');
+        if (Array.isArray(ids)) {
+          downloadedIds = new Set(ids.map((id) => Number(id)));
         }
-      };
+      } catch (error) {
+        console.warn('查询已下载歌曲失败，按未下载处理:', error);
+      }
 
-      // 并行获取所有歌曲的下载链接
-      const downloadUrls = await Promise.all(
-        songs.map(async (song) => {
+      const pendingSongs = songs.filter((song) => !downloadedIds.has(Number(song.id)));
+      if (pendingSongs.length === 0) {
+        message.info(t('favorite.allDownloaded'));
+        return;
+      }
+
+      // 并行获取下载链接；`getSongUrl` 在下载模式下可能返回字符串，也可能返回 { url, type }
+      const resolved = await Promise.all(
+        pendingSongs.map(async (song) => {
           try {
             const data = (await getSongUrl(song.id, song, true)) as any;
-            return { song, ...data };
+            const url = typeof data === 'string' ? data : data?.url;
+            const type = typeof data === 'string' ? undefined : data?.type;
+            return { song, url: url || null, type };
           } catch (error) {
             console.error(`获取歌曲 ${song.name} 下载链接失败:`, error);
-            failCount++;
-            return { song, url: null };
+            return { song, url: null as string | null, type: undefined };
           }
         })
       );
 
-      // 开始下载有效的链接
-      downloadUrls.forEach(({ song, url, type }) => {
+      const failedNames: string[] = [];
+      let queuedCount = 0;
+
+      resolved.forEach(({ song, url, type }) => {
         if (!url) {
-          failCount++;
-          trackProgress();
+          failedNames.push(song.name);
+          return;
+        }
+        // 本地地址说明文件本来就在盘上，不需要再走下载队列
+        if (/^(local|file):\/\//i.test(url)) {
           return;
         }
 
         const songData = cloneDeep(song);
         const filename = `${song.name} - ${(song.ar || song.song?.artists)?.map((a) => a.name).join(',')}`;
 
-        // 检查是否已在下载
+        // 已在本次队列中（比如连点两次）就不重复入队
         if (downloadManager.hasDownload(filename)) {
-          failCount++;
-          trackProgress();
           return;
         }
 
-        // 添加到活动下载集合
         downloadManager.addDownload(filename);
-
-        const songInfo = {
-          ...songData,
-          ar: songData.ar || songData.song?.artists,
-          downloadTime: Date.now()
-        };
-
         ipcRenderer?.send('download-music', {
           url,
           filename,
-          songInfo,
+          songInfo: {
+            ...songData,
+            ar: songData.ar || songData.song?.artists,
+            downloadTime: Date.now()
+          },
           type
         });
-
-        successCount++;
+        queuedCount++;
       });
 
-      // 所有下载开始后，检查进度
-      trackProgress();
+      if (queuedCount > 0) {
+        message.success(t('favorite.downloadQueued', { count: queuedCount }));
+      }
+      if (failedNames.length > 0) {
+        // 列出前几首失败歌名，帮用户定位是哪些歌取不到下载地址
+        const shown = failedNames.slice(0, 3).join('、');
+        const names = failedNames.length > 3 ? `${shown}…` : shown;
+        message.warning(
+          t('favorite.getUrlFailed', { count: failedNames.length, names })
+        );
+      }
+      if (queuedCount === 0 && failedNames.length === 0) {
+        // 全部都在下载队列里了
+        message.warning(t('favorite.downloading'));
+      }
     } catch (error) {
-      console.error('下载失败:', error);
-      isDownloading.value = false;
-      message.destroyAll();
+      console.error('批量下载失败:', error);
       message.error(t('favorite.downloadFailed'));
+    } finally {
+      isDownloading.value = false;
     }
   };
 

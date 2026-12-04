@@ -118,7 +118,7 @@
             <div v-else class="grid grid-cols-1 xl:grid-cols-2 gap-4">
               <div
                 v-for="item in downloadList"
-                :key="item.path"
+                :key="item.filename"
                 class="downloading-item group p-4 rounded-2xl bg-neutral-50 dark:bg-neutral-900/50 border border-neutral-100 dark:border-neutral-800/50 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all"
               >
                 <div class="flex items-center gap-4">
@@ -128,8 +128,8 @@
                     preview-disabled
                   />
                   <div class="flex-1 min-w-0">
-                    <div class="flex items-center justify-between mb-2">
-                      <div class="truncate pr-4">
+                    <div class="flex items-center justify-between gap-2 mb-2">
+                      <div class="min-w-0 flex-1 truncate pr-4">
                         <span class="text-sm font-bold text-neutral-900 dark:text-white">{{
                           item.filename
                         }}</span>
@@ -138,7 +138,7 @@
                         }}</span>
                       </div>
                       <span
-                        class="text-xs font-medium"
+                        class="text-xs font-medium flex-shrink-0 whitespace-nowrap"
                         :class="item.status === 'error' ? 'text-red-500' : 'text-primary'"
                       >
                         {{ getStatusText(item) }}
@@ -473,10 +473,11 @@
 
 <script setup lang="ts">
 import { useMessage } from 'naive-ui';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { getMusicDetail } from '@/api/music';
+import { useDownloadStatus } from '@/hooks/useDownloadStatus';
 import { usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
@@ -491,7 +492,7 @@ interface DownloadItem {
   loaded: number;
   total: number;
   path: string;
-  status: 'downloading' | 'completed' | 'error';
+  status: 'queued' | 'downloading' | 'completed' | 'error';
   error?: string;
   songInfo?: any;
 }
@@ -507,7 +508,9 @@ interface DownloadedItem {
 }
 const tabName = ref('downloading');
 
-const downloadList = ref<DownloadItem[]>([]);
+// 任务列表用全局共享状态：本页挂载前入队的任务（queued 事件已错过）靠它补回
+const { downloadList, syncDownloadTasks } = useDownloadStatus();
+
 const downloadedList = ref<DownloadedItem[]>(
   JSON.parse(localStorage.getItem('downloadedList') || '[]')
 );
@@ -572,6 +575,8 @@ watch(totalProgress, (newVal) => {
 // 获取状态文本
 const getStatusText = (item: DownloadItem) => {
   switch (item.status) {
+    case 'queued':
+      return t('download.status.queued');
     case 'downloading':
       return t('download.status.downloading');
     case 'completed':
@@ -628,8 +633,9 @@ const shortenPath = (path: string) => {
 // 获取本地文件URL
 const getLocalFilePath = (path: string) => {
   if (!path) return '';
-  // 确保URL格式正确
-  return `local:///${encodeURIComponent(path)}`;
+  // 传原始路径：`local://` 是本应用自定义协议，Rust 侧直接按路径打开。
+  // 不能再做 URL 编码——盘符冒号会被编码成 %3A，驱动路径识别失效导致文件打不开。
+  return `local:///${path}`;
 };
 
 // 打开目录
@@ -849,102 +855,42 @@ watch(
   }
 );
 
-// 初始化
+// 监听下载完成：任务列表由 useDownloadStatus 统一维护，这里只刷新「已下载」并提示。
+// 注册必须放在 setup 顶层：在 onMounted 回调里调用 onUnmounted 不会关联到组件实例，
+// 监听器会随每次进入页面叠加，表现为一首歌下载完成弹出多条重复提示。
+const onDownloadComplete = (_: any, data: any) => {
+  if (data.success) {
+    // 延迟刷新已下载列表，避免文件系统未完全写入
+    setTimeout(() => refreshDownloadedList(), 500);
+
+    // 只在下载页面显示一次下载成功通知
+    message.success(t('download.message.downloadComplete', { filename: data.filename }));
+  } else {
+    message.error(
+      t('download.message.downloadFailed', { filename: data.filename, error: data.error })
+    );
+  }
+};
+
+// 挂起期间错过的完成事件不会重放，回到前台时补一次「已下载」刷新（任务队列由 useDownloadStatus 自行核对）
+const onVisibilityChange = () => {
+  if (!document.hidden) {
+    refreshDownloadedList();
+  }
+};
+
+window.electron.ipcRenderer.on('music-download-complete', onDownloadComplete);
+document.addEventListener('visibilitychange', onVisibilityChange);
+
 onMounted(() => {
   refreshDownloadedList();
+  // 下载可能在页面挂载前就已入队，先把 Rust 队列的任务快照补进列表
+  void syncDownloadTasks();
+});
 
-  // 记录已处理的下载项，避免重复触发事件
-  const processedDownloads = new Set<string>();
-
-  // 监听下载进度
-  window.electron.ipcRenderer.on('music-download-progress', (_, data) => {
-    const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-
-    // 如果进度为100%，将状态设置为已完成
-    if (data.progress === 100) {
-      data.status = 'completed';
-    }
-
-    if (existingItem) {
-      Object.assign(existingItem, {
-        ...data,
-        songInfo: data.songInfo || existingItem.songInfo
-      });
-
-      // 如果下载完成，从列表中移除，但不触发完成通知
-      // 通知由 music-download-complete 事件处理
-      if (data.status === 'completed') {
-        downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-      }
-    } else {
-      downloadList.value.push({
-        ...data,
-        songInfo: data.songInfo
-      });
-    }
-  });
-
-  // 监听下载完成
-  window.electron.ipcRenderer.on('music-download-complete', async (_, data) => {
-    // 如果已经处理过此文件的完成事件，则跳过
-    if (processedDownloads.has(data.filename)) {
-      return;
-    }
-
-    // 标记为已处理
-    processedDownloads.add(data.filename);
-
-    // 下载成功处理
-    if (data.success) {
-      // 从下载列表中移除
-      downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-
-      // 延迟刷新已下载列表，避免文件系统未完全写入
-      setTimeout(() => refreshDownloadedList(), 500);
-
-      // 只在下载页面显示一次下载成功通知
-      message.success(t('download.message.downloadComplete', { filename: data.filename }));
-
-      // 避免通知过多占用内存，设置一个超时来清理已处理的标记
-      setTimeout(() => {
-        processedDownloads.delete(data.filename);
-      }, 10000); // 10秒后清除
-    } else {
-      // 下载失败处理
-      const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-      if (existingItem) {
-        Object.assign(existingItem, {
-          status: 'error',
-          error: data.error,
-          progress: 0
-        });
-        setTimeout(() => {
-          downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-          processedDownloads.delete(data.filename);
-        }, 3000);
-      }
-
-      message.error(
-        t('download.message.downloadFailed', { filename: data.filename, error: data.error })
-      );
-    }
-  });
-
-  // 监听下载队列
-  window.electron.ipcRenderer.on('music-download-queued', (_, data) => {
-    const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-    if (!existingItem) {
-      downloadList.value.push({
-        filename: data.filename,
-        progress: 0,
-        loaded: 0,
-        total: 0,
-        path: '',
-        status: 'downloading',
-        songInfo: data.songInfo
-      });
-    }
-  });
+onUnmounted(() => {
+  window.electron.ipcRenderer.removeListener('music-download-complete', onDownloadComplete);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 
 // 下载设置

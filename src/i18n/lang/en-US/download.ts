@@ -17,6 +17,7 @@ export default {
     total: 'Total Progress: {progress}%'
   },
   status: {
+    queued: 'Queued',
     downloading: 'Downloading',
     completed: 'Completed',
     failed: 'Failed',

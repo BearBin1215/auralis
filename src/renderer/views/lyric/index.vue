@@ -222,7 +222,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 
 import ThemeColorPanel from '@/components/lyric/ThemeColorPanel.vue';
 import { SongResult } from '@/types/music';
@@ -364,13 +364,10 @@ const clearHideTimer = () => {
   }
 };
 
-// 处理鼠标进入窗口
+// 处理鼠标进入窗口（锁定后只有解锁按钮热区会临时放行鼠标，见 reportLockZone）
 const handleMouseEnter = () => {
   if (lyricSetting.value.isLock) {
     isHovering.value = true;
-    windowData.electron.ipcRenderer.send('set-ignore-mouse', true);
-  } else {
-    windowData.electron.ipcRenderer.send('set-ignore-mouse', false);
   }
 };
 
@@ -378,7 +375,6 @@ const handleMouseEnter = () => {
 const handleMouseLeave = () => {
   if (!lyricSetting.value.isLock) return;
   isHovering.value = false;
-  windowData.electron.ipcRenderer.send('set-ignore-mouse', false);
 
   // 强制重置背景色
   const lyricWindow = document.querySelector('.lyric-window') as HTMLElement;
@@ -391,6 +387,35 @@ const handleMouseLeave = () => {
   }
 };
 
+// 上报解锁按钮的窗口内位置：锁定时窗口整体鼠标穿透、渲染层收不到任何鼠标事件，
+// 由 Rust 轮询光标是否进入热区，进入时临时关闭穿透，点锁图标才能解锁。
+const reportLockZone = () => {
+  const lockButton = document.getElementById('lyric-lock');
+  if (!lockButton) return;
+  const rect = lockButton.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  windowData.electron.ipcRenderer.send('lyric-lock-zone', {
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height
+  });
+};
+
+// 锁定后窗口宽度变化会让右上角的解锁按钮移位，重新上报热区
+const handleWindowResize = () => {
+  if (lyricSetting.value.isLock) {
+    reportLockZone();
+  }
+};
+
+// Rust 切回穿透时窗口收不到 mouseleave，用它补发的事件收起控制栏
+const handlePointerExit = () => {
+  if (lyricSetting.value.isLock) {
+    isHovering.value = false;
+  }
+};
+
 // 监听锁定状态变化
 watch(
   () => lyricSetting.value.isLock,
@@ -400,6 +425,12 @@ watch(
       // 锁定时自动关闭主题色面板
       showThemeColorPanel.value = false;
     }
+    // 穿透状态交给 Rust 轮询：锁定后渲染层收不到鼠标事件，不能再由页面自己切换
+    windowData.electron.ipcRenderer.send('lyric-lock-state', newLock);
+    if (newLock) {
+      // 等控制栏切换成锁定布局（解锁按钮绝对定位）后再上报按钮位置
+      void nextTick(reportLockZone);
+    }
   }
 );
 
@@ -407,6 +438,9 @@ onMounted(() => {
   // 初始化时，如果是锁定状态，确保控制栏隐藏
   if (lyricSetting.value.isLock) {
     isHovering.value = false;
+    // 锁定状态是持久化的：重启后要让 Rust 恢复穿透，并重新上报解锁按钮位置
+    reportLockZone();
+    windowData.electron.ipcRenderer.send('lyric-lock-state', true);
   }
 });
 
@@ -539,18 +573,19 @@ const saveFontSize = () => {
 };
 
 // 监听容器大小变化
-onMounted(() => {
-  const resizeObserver = new ResizeObserver(() => {
-    updateContainerHeight();
-  });
+// 清理必须注册在 setup 顶层：在 onMounted 回调里注册 onUnmounted 不会生效，ResizeObserver 无法断开
+const resizeObserver = new ResizeObserver(() => {
+  updateContainerHeight();
+});
 
+onMounted(() => {
   if (containerRef.value) {
     resizeObserver.observe(containerRef.value);
   }
+});
 
-  onUnmounted(() => {
-    resizeObserver.disconnect();
-  });
+onUnmounted(() => {
+  resizeObserver.disconnect();
 });
 // 实际播放时间
 const actualTime = ref(0);
@@ -1035,8 +1070,8 @@ const initializeThemeColor = () => {
 // };
 
 const handleLock = () => {
+  // 只切换状态：穿透由 watch 通知 Rust（锁定后页面收不到鼠标事件，必须由 Rust 轮询接管）
   lyricSetting.value.isLock = !lyricSetting.value.isLock;
-  windowData.electron.ipcRenderer.send('set-ignore-mouse', lyricSetting.value.isLock);
 };
 
 const handleClose = () => {
@@ -1167,25 +1202,19 @@ onUnmounted(() => {
 });
 
 onMounted(() => {
-  const lyricLock = document.getElementById('lyric-lock');
-  if (lyricLock) {
-    lyricLock.onmouseenter = () => {
-      if (lyricSetting.value.isLock) {
-        windowData.electron.ipcRenderer.send('set-ignore-mouse', false);
-      }
-    };
-    lyricLock.onmouseleave = () => {
-      if (lyricSetting.value.isLock) {
-        windowData.electron.ipcRenderer.send('set-ignore-mouse', true);
-      }
-    };
-  }
+  window.addEventListener('resize', handleWindowResize);
+  windowData.electron.ipcRenderer.on('lyric-pointer-exit', handlePointerExit);
 
   // 初始化主题色
   initializeThemeColor();
 
   // 验证和修复颜色设置
   validateAndFixColorSettings();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('resize', handleWindowResize);
+  windowData.electron.ipcRenderer.removeListener('lyric-pointer-exit', handlePointerExit);
 });
 
 // 添加播放控制相关的函数

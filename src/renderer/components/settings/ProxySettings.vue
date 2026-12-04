@@ -139,9 +139,9 @@ watch(
 const handleProxyConfirm = async () => {
   try {
     await formRef.value?.validate();
+    // 成功提示由父组件（真正保存配置的一侧）统一弹出，避免一次操作弹两条
     emit('confirm', { ...proxyForm.value });
     visible.value = false;
-    message.success(t('settings.network.messages.proxySuccess'));
   } catch (err) {
     console.error('代理设置验证失败:', err);
     message.error(t('settings.network.messages.proxyError'));

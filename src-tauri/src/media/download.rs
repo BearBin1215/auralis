@@ -56,8 +56,22 @@ struct Job {
 }
 
 static QUEUE: OnceLock<Sender<Job>> = OnceLock::new();
-/// 在队列里或正在下载的文件名，用来挡重复点击。
-static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 在队列里或正在下载的任务（含歌曲信息与最新进度）。
+///
+/// 渲染层的下载页是事件驱动的：页面没挂载（或 WebView 被挂起）期间发出的
+/// `music-download-queued` / `music-download-progress` 事件收不到。这里保留一份
+/// 任务快照，由 `get-downloading-tasks` 给渲染层补状态，同时用于阻止重复入队。
+static TASKS: Mutex<Vec<TaskState>> = Mutex::new(Vec::new());
+
+#[derive(Clone)]
+struct TaskState {
+    filename: String,
+    song_info: Value,
+    progress: u64,
+    loaded: u64,
+    total: u64,
+    status: &'static str,
+}
 /// 抢最终文件名 + 改名必须串行。
 static FINALIZE_LOCK: Mutex<()> = Mutex::new(());
 /// 下载记录的读改写必须串行（多个下载线程会同时收尾）。
@@ -196,7 +210,7 @@ pub fn handle_download_music(app: &AppHandle, _state: &AppState, args: &Value) -
             .to_string(),
     };
 
-    mark_pending(&filename);
+    mark_pending(&filename, &song_info);
     let Some(sender) = QUEUE.get() else {
         release_pending(&filename);
         emit_error(app, &filename, "下载队列未初始化");
@@ -254,7 +268,14 @@ fn run_job(app: &AppHandle, job: &Job) -> Result<(), String> {
         download_with_retry(app, job, &direct_url, &part_path, song_id, &quality)?;
 
     // 扩展名以真实内容为准：直链给的是 mp3 还是 flac 只能看字节。
-    let extension = detect_extension(&part_path, content_type.as_deref(), &job.kind);
+    // 内容不像音频（HTML 错误页 / 空文件 / 文本）时判失败，避免把错误页改名成音频记进「已下载」。
+    let extension = match detect_extension(&part_path, content_type.as_deref(), &job.kind) {
+        Ok(extension) => extension,
+        Err(error) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(error);
+        }
+    };
     let final_path = finalize_file(&dir, &base_name, &extension, &part_path)?;
     let size = fs::metadata(&final_path)
         .map(|meta| meta.len())
@@ -415,6 +436,11 @@ fn emit_progress(
     path: &Path,
     status: &str,
 ) {
+    // 快照随进度事件更新；任务完成后很快会被释放，不必再更新。
+    if status == "downloading" {
+        update_pending_progress(&job.filename, progress, loaded, total);
+    }
+
     let song_info = if job.song_info.is_null() {
         json!({
             "name": job.filename,
@@ -460,6 +486,12 @@ fn finalize_file(
     let _guard = finalize_lock();
 
     let mut target = dir.join(format!("{base_name}{extension}"));
+    // 同名目标若是老版本留下的错误网页/空文件，直接清掉用回原名，
+    // 不生成 "(1)" 副本把坏文件继续留在目录里。
+    if target.is_file() && record_file_is_garbage(&target) {
+        eprintln!("[download] 替换损坏的同名文件: {}", target.display());
+        let _ = fs::remove_file(&target);
+    }
     let mut counter = 1;
     while target.exists() && counter <= 999 {
         target = dir.join(format!("{base_name} ({counter}){extension}"));
@@ -659,25 +691,116 @@ fn write_tags(path: &Path, song: &Value, lyric: &str, cover: Option<(String, Vec
 // ------------------------------------------------------------------ 扩展名
 
 /// 以真实内容判断扩展名：文件头优先，其次 Content-Type，最后才用渲染层给的 type。
-fn detect_extension(path: &Path, content_type: Option<&str>, kind: &str) -> String {
-    let mut head = [0u8; 16];
+///
+/// 判断扩展名之前还要拦截假音频：CDN 出错时经常返回 HTTP 200 + HTML 错误页，
+/// 只看状态码和字节数会让错误页通过，改名成 `.flac` 再记进「已下载」。
+/// 因此这里先校验内容——网页、空文件、明确非音频的 Content-Type 直接判失败。
+fn detect_extension(
+    path: &Path,
+    content_type: Option<&str>,
+    kind: &str,
+) -> Result<String, String> {
+    let mut head = [0u8; 64];
     let read = File::open(path)
         .and_then(|mut file| file.read(&mut head))
         .unwrap_or(0);
-    if let Some(extension) = sniff_extension(&head[..read]) {
-        return extension.to_string();
+    if read == 0 {
+        return Err("下载内容为空".to_string());
+    }
+
+    let head = &head[..read];
+    if looks_like_markup(head) {
+        return Err("下载地址返回了网页而不是音频文件".to_string());
+    }
+    if let Some(extension) = sniff_extension(head) {
+        return Ok(extension.to_string());
     }
     if let Some(extension) = extension_from_content_type(content_type) {
-        return extension.to_string();
+        return Ok(extension.to_string());
+    }
+    // Content-Type 明说是网页/文本/JSON 之类时不允许回退成音频扩展名。
+    if let Some(content_type) = content_type {
+        if content_type_is_non_audio(content_type) {
+            return Err(format!(
+                "下载内容不是音频文件 (Content-Type: {})",
+                content_type.split(';').next().unwrap_or(content_type).trim()
+            ));
+        }
     }
 
     // 渲染层给的 `type` 只当提示：只有音频白名单里的扩展名才拼进文件名，
     // 其余一律回退 `.mp3`。不选「拒绝下载」是因为真实容器已经由文件头 /
-    // Content-Type 判断过，这个字段只是最后的猜测；为一个可选字段让整次下载
-    // 失败不划算。白名单之外的字符串（含 `../evil` 这类路径片段）不会进文件名。
-    paths::audio_extension(kind)
+    // Content-Type 判断过（或至少没露出非音频迹象），这个字段只是最后的猜测；
+    // 为一个可选字段让整次下载失败不划算。白名单之外的字符串（含 `../evil`
+    // 这类路径片段）不会进文件名。
+    Ok(paths::audio_extension(kind)
         .unwrap_or(paths::DEFAULT_AUDIO_EXTENSION)
-        .to_string()
+        .to_string())
+}
+
+/// 文件头是否像网页/标记语言（CDN 错误页常见 `<!DOCTYPE html>` 开头）。
+///
+/// 只检查开头的空白与几个固定标记：音频容器没有任何一种以 `<` 开头，不会误伤。
+fn looks_like_markup(head: &[u8]) -> bool {
+    let start = head
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(head.len());
+    let prefix: Vec<u8> = head[start..]
+        .iter()
+        .take(16)
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect();
+    prefix.starts_with(b"<!doctype")
+        || prefix.starts_with(b"<html")
+        || prefix.starts_with(b"<?xml")
+}
+
+/// Content-Type 是否明确属于「非音频」类别（网页、纯文本、JSON、XML）。
+fn content_type_is_non_audio(content_type: &str) -> bool {
+    let normalized = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    normalized.starts_with("text/")
+        || normalized == "application/json"
+        || normalized == "application/xml"
+}
+
+/// 判断「已有文件是不是明显损坏」时的嗅探上限：CDN 的 HTML 错误页都很小，
+/// 超过这个体积的文件不再打开嗅探，避免下载页打开时逐个大文件读盘。
+const MARKUP_SCAN_LIMIT: u64 = 1024 * 1024;
+
+/// 文件是否明显损坏（空文件，或内容是以 `<` 开头的网页/标记语言）。
+///
+/// 老版本下载只校验 HTTP 状态与字节数，CDN 返回的 HTML 错误页会被改名成 `.flac`
+/// 记进「已下载」。这里用于让这类历史记录失效并能重新下载。
+fn record_file_is_garbage(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if meta.len() == 0 {
+        return true;
+    }
+    if meta.len() > MARKUP_SCAN_LIMIT {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 64];
+    let read = file.read(&mut head).unwrap_or(0);
+    read > 0 && looks_like_markup(&head[..read])
+}
+
+/// 记录指向的文件是否还能用：存在且不是明显的错误网页/空文件。
+fn record_file_usable(path: &Path) -> bool {
+    path.exists() && !record_file_is_garbage(path)
 }
 
 /// 从文件头几个字节认容器格式。
@@ -964,24 +1087,63 @@ fn year_from_epoch_ms(epoch_ms: i64) -> Option<u32> {
 }
 
 fn is_pending(filename: &str) -> bool {
-    PENDING
+    TASKS
         .lock()
-        .map(|list| list.iter().any(|item| item == filename))
+        .map(|list| list.iter().any(|task| task.filename == filename))
         .unwrap_or(false)
 }
 
-fn mark_pending(filename: &str) {
-    if let Ok(mut list) = PENDING.lock() {
-        if !list.iter().any(|item| item == filename) {
-            list.push(filename.to_string());
+fn mark_pending(filename: &str, song_info: &Value) {
+    if let Ok(mut list) = TASKS.lock() {
+        if list.iter().any(|task| task.filename == filename) {
+            return;
+        }
+        list.push(TaskState {
+            filename: filename.to_string(),
+            song_info: song_info.clone(),
+            progress: 0,
+            loaded: 0,
+            total: 0,
+            status: "queued",
+        });
+    }
+}
+
+fn update_pending_progress(filename: &str, progress: u64, loaded: u64, total: u64) {
+    if let Ok(mut list) = TASKS.lock() {
+        if let Some(task) = list.iter_mut().find(|task| task.filename == filename) {
+            task.progress = progress;
+            task.loaded = loaded;
+            task.total = total;
+            task.status = "downloading";
         }
     }
 }
 
 fn release_pending(filename: &str) {
-    if let Ok(mut list) = PENDING.lock() {
-        list.retain(|item| item != filename);
+    if let Ok(mut list) = TASKS.lock() {
+        list.retain(|task| task.filename != filename);
     }
+}
+
+/// `get-downloading-tasks`：当前排队与下载中任务的快照（按入队顺序）。
+pub fn tasks_snapshot() -> Value {
+    let tasks = TASKS.lock().map(|list| list.clone()).unwrap_or_default();
+    Value::Array(
+        tasks
+            .into_iter()
+            .map(|task| {
+                json!({
+                    "filename": task.filename,
+                    "progress": task.progress,
+                    "loaded": task.loaded,
+                    "total": task.total,
+                    "status": task.status,
+                    "songInfo": task.song_info,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn finalize_lock() -> MutexGuard<'static, ()> {
@@ -1079,6 +1241,84 @@ fn save_store(app: &AppHandle, store: &DownloadStore) {
     store.save(&store_path(app));
 }
 
+/// 读下载记录并迁移失效条目：记录里的文件不在原路径时，按文件名到当前下载目录找同名且可用的
+/// 文件，命中就把记录迁移到新路径；再从下载历史里找回「记录已清理、文件还在」的条目。
+///
+/// 典型场景：在设置里换了下载目录、并把旧文件搬过去——记录存的是旧绝对路径，直接失效；
+/// 如果不先迁移，打开下载页时这些记录会被当成失效记录清掉。这里只改内存，`changed`
+/// 表示需要写回文件。
+fn load_store_aligned(app: &AppHandle) -> (DownloadStore, PathBuf, bool) {
+    let mut store = load_store(app);
+    let config = config_snapshot(app);
+    let dir = paths::download_dir(app, &config);
+    let mut changed = align_missing_paths(&mut store, &dir);
+    changed |= restore_from_history(&mut store, &dir);
+    (store, dir, changed)
+}
+
+/// 在下载目录里找与 `old_path` 同名的可用文件，找到时返回新路径和更新过 `path` 的记录。
+fn relocate_record(dir: &Path, old_path: &str, record: &Value) -> Option<(String, Value)> {
+    let file_name = Path::new(old_path).file_name()?;
+    let candidate = dir.join(file_name);
+    if !record_file_usable(&candidate) {
+        return None;
+    }
+    let new_path = candidate.to_string_lossy().to_string();
+    let mut record = record.clone();
+    if let Some(object) = record.as_object_mut() {
+        object.insert("path".to_string(), Value::String(new_path.clone()));
+    }
+    Some((new_path, record))
+}
+
+/// 按文件名把失效记录迁移到当前下载目录。返回是否有改动。
+fn align_missing_paths(store: &mut DownloadStore, dir: &Path) -> bool {
+    let mut changed = false;
+    let entries: Vec<(String, Value)> = store
+        .songs
+        .iter()
+        .map(|(path, info)| (path.clone(), info.clone()))
+        .collect();
+    for (old_path, info) in entries {
+        if record_file_usable(Path::new(&old_path)) {
+            continue;
+        }
+        let Some((new_path, record)) = relocate_record(dir, &old_path, &info) else {
+            continue;
+        };
+        if store.songs.contains_key(&new_path) {
+            continue;
+        }
+        store.songs.remove(&old_path);
+        store.songs.insert(new_path.clone(), record);
+        eprintln!("[download] 下载记录已迁移到当前下载目录: {old_path} -> {new_path}");
+        changed = true;
+    }
+    changed
+}
+
+/// 从下载历史里找回「记录已清理、文件仍在当前下载目录」的条目。
+///
+/// 历史保留每次下载的完整记录（按时间倒序），同名文件只认最新的一条；
+/// 文件不存在或内容损坏（错误网页/空文件）的不找回。
+fn restore_from_history(store: &mut DownloadStore, dir: &Path) -> bool {
+    let mut changed = false;
+    for record in &store.history {
+        let Some(old_path) = record.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((new_path, updated)) = relocate_record(dir, old_path, record) else {
+            continue;
+        };
+        if store.songs.contains_key(&new_path) {
+            continue;
+        }
+        store.songs.insert(new_path, updated);
+        changed = true;
+    }
+    changed
+}
+
 fn store_record(app: &AppHandle, path: &Path, record: &Value) {
     let _guard = store_lock();
     let mut store = load_store(app);
@@ -1094,14 +1334,91 @@ fn store_record(app: &AppHandle, path: &Path, record: &Value) {
 
 fn already_downloaded(app: &AppHandle, song_info: &Value) -> bool {
     let song_id = song_info.get("id").and_then(Value::as_i64).unwrap_or(0);
-    if song_id == 0 {
+    if song_id <= 0 {
         return false;
     }
-    let store = load_store(app);
-    store
-        .songs
-        .values()
-        .any(|info| info.get("id").and_then(Value::as_i64) == Some(song_id))
+    // 走迁移后的记录：换过下载目录/搬过文件的歌也能被认出来，避免重复下载。
+    // 记录还在但文件已被手动删除 / 是错误网页时允许重新下载（否则这首歌永远被判「已下载」）。
+    let (store, _, _) = load_store_aligned(app);
+    existing_downloaded_ids(&store).contains(&song_id)
+}
+
+/// 已下载且文件仍可用的歌曲 id（批量下载前置过滤用，判定与 `already_downloaded` 一致）。
+fn existing_downloaded_ids(store: &DownloadStore) -> Vec<i64> {
+    let mut ids: Vec<i64> = Vec::new();
+    for (path, info) in &store.songs {
+        if !record_file_usable(Path::new(path)) {
+            continue;
+        }
+        let Some(id) = info.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        if id > 0 && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// `get-downloaded-ids`：已下载（文件仍在）的歌曲 id 列表。
+///
+/// 批量下载在取地址前先查这里：已下载的歌不再重复入队，避免重试时收到大量
+/// 「该歌曲已下载」的后端拒绝。
+pub fn downloaded_ids(app: &AppHandle) -> Value {
+    let _guard = store_lock();
+    let (store, _, _) = load_store_aligned(app);
+    Value::Array(
+        existing_downloaded_ids(&store)
+            .into_iter()
+            .map(Value::from)
+            .collect(),
+    )
+}
+
+/// 在下载记录里按歌曲 id 找最新一条仍存在的文件路径。
+///
+/// 同一首歌可能下载过多次（重复下载、换音质），取 `downloadTime` 最大的一条；
+/// 记录文件被人手动删掉的不返回，让调用方回退到在线地址。
+fn latest_downloaded_path(store: &DownloadStore, song_id: i64) -> Option<String> {
+    let mut best: Option<(f64, &String)> = None;
+    for (path, info) in &store.songs {
+        if info.get("id").and_then(Value::as_i64) != Some(song_id) {
+            continue;
+        }
+        if !record_file_usable(Path::new(path)) {
+            continue;
+        }
+        let time = info
+            .get("downloadTime")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if best.as_ref().map(|(best_time, _)| time > *best_time).unwrap_or(true) {
+            best = Some((time, path));
+        }
+    }
+    best.map(|(_, path)| path.clone())
+}
+
+/// `get-downloaded-path`：按歌曲 id 返回已下载文件路径（文件不存在返回 null）。
+///
+/// 渲染层播放前先查这里：已下载的歌直接播本地文件，不再取在线直链——
+/// 离线也能播，且不会被下载队列或网络波动拖成一顿一顿的。
+pub fn downloaded_path(app: &AppHandle, args: &Value) -> Value {
+    let song_id = match ipc_util::at(args, 0) {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    if song_id == 0 {
+        return Value::Null;
+    }
+
+    let _guard = store_lock();
+    let (store, _, _) = load_store_aligned(app);
+    match latest_downloaded_path(&store, song_id) {
+        Some(path) => Value::String(path),
+        None => Value::Null,
+    }
 }
 
 /// `get-downloads-path`：优先返回配置里的下载目录，没配置就是系统下载目录。
@@ -1114,20 +1431,31 @@ pub fn downloads_path(app: &AppHandle, state: &AppState) -> Value {
     )
 }
 
-/// `get-downloaded-music`：过滤掉文件已经不在的条目，按下载时间倒序返回。
+/// `get-downloaded-music`：迁移记录（换目录 / 搬文件）、过滤失效条目，按下载时间倒序返回。
 pub fn downloaded_list(app: &AppHandle) -> Value {
     let _guard = store_lock();
-    let mut store = load_store(app);
+    let (mut store, _dir, mut changed) = load_store_aligned(app);
 
     let mut valid: Vec<Value> = Vec::new();
+    let before = store.songs.len();
     store.songs.retain(|path, info| {
-        if Path::new(path).exists() {
-            valid.push(info.clone());
-            true
-        } else {
-            false
+        let file_path = Path::new(path);
+        if !file_path.exists() {
+            return false;
         }
+        if record_file_is_garbage(file_path) {
+            // 老版本可能把 CDN 的 HTML 错误页改名成了音频，文件与记录一起清掉，
+            // 让这首歌退化为「未下载」、可以重新下载。
+            eprintln!("[download] 清理损坏的下载文件（内容不是音频）: {path}");
+            let _ = fs::remove_file(file_path);
+            return false;
+        }
+        valid.push(info.clone());
+        true
     });
+    if store.songs.len() != before {
+        changed = true;
+    }
 
     valid.sort_by(|left, right| {
         let left_time = left
@@ -1143,8 +1471,10 @@ pub fn downloaded_list(app: &AppHandle) -> Value {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // 顺手把失效记录清掉，省得每次打开下载页都重算一遍。
-    save_store(app, &store);
+    // 有迁移/清理改动才写回，避免每次打开下载页都写一次记录文件。
+    if changed {
+        save_store(app, &store);
+    }
     Value::Array(valid)
 }
 
@@ -1198,7 +1528,35 @@ pub fn delete_downloaded(app: &AppHandle, args: &Value) -> Value {
 
     // 记录无论文件在不在都要清：留着只会得到一条点不开的条目。
     // 键按渲染层传回的同一个字符串删，和 `store_record` 写入时一致。
-    if store.songs.remove(path).is_some() {
+    let removed_record = store.songs.remove(path);
+    let mut changed = removed_record.is_some();
+    if let Some(record) = &removed_record {
+        // 历史里指向同一文件的记录一并清掉：路径相同，或「歌曲 id 与文件名都相同」
+        // （换过目录的同一条记录）。否则「删除后再打开下载页」时，历史记录会把它重新找回来。
+        let song_id = record.get("id").and_then(Value::as_i64);
+        let file_name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
+        let before = store.history.len();
+        store.history.retain(|entry| {
+            let entry_path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+            if entry_path == path {
+                return false;
+            }
+            let same_file = file_name.as_deref().is_some_and(|name| {
+                Path::new(entry_path)
+                    .file_name()
+                    .and_then(|other| other.to_str())
+                    == Some(name)
+            });
+            let same_song =
+                song_id.is_some() && entry.get("id").and_then(Value::as_i64) == song_id;
+            !(same_file && same_song)
+        });
+        changed = changed || store.history.len() != before;
+    }
+    if changed {
         save_store(app, &store);
     }
 
@@ -1231,6 +1589,8 @@ pub fn clear_downloaded(app: &AppHandle) -> Value {
     let _guard = store_lock();
     let mut store = load_store(app);
     store.songs.clear();
+    // 下载历史一并清掉：否则下次加载会被「历史找回」重新关联出来，清空操作等于没做。
+    store.history.clear();
     save_store(app, &store);
     Value::Bool(true)
 }
@@ -1312,15 +1672,18 @@ mod tests {
 
         std::fs::write(&path, b"fLaC\x00\x00\x00\x22payload").unwrap();
         // 文件头说了算：即使渲染层说这是 mp3，也要按 flac 落盘。
-        assert_eq!(detect_extension(&path, None, "mp3"), ".flac");
+        assert_eq!(detect_extension(&path, None, "mp3").unwrap(), ".flac");
 
         std::fs::write(&path, b"not-an-audio-header").unwrap();
         // 文件头认不出时用 Content-Type。
-        assert_eq!(detect_extension(&path, Some("audio/mp4"), ""), ".m4a");
+        assert_eq!(
+            detect_extension(&path, Some("audio/mp4"), "").unwrap(),
+            ".m4a"
+        );
         // 都没有时用渲染层给的 type。
-        assert_eq!(detect_extension(&path, None, "flac"), ".flac");
+        assert_eq!(detect_extension(&path, None, "flac").unwrap(), ".flac");
         // 完全没法判断时退回 mp3，与上游一致。
-        assert_eq!(detect_extension(&path, None, ""), ".mp3");
+        assert_eq!(detect_extension(&path, None, "").unwrap(), ".mp3");
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1349,12 +1712,44 @@ mod tests {
         std::fs::write(&path, b"not-an-audio-header").unwrap();
 
         // 白名单内的扩展名（大小写不敏感）照用。
-        assert_eq!(detect_extension(&path, None, "FLAC"), ".flac");
-        assert_eq!(detect_extension(&path, None, ".ape"), ".ape");
+        assert_eq!(detect_extension(&path, None, "FLAC").unwrap(), ".flac");
+        assert_eq!(detect_extension(&path, None, ".ape").unwrap(), ".ape");
         // 白名单之外的一律回退 mp3，渲染层塞不进任意字符串。
-        assert_eq!(detect_extension(&path, None, "exe"), ".mp3");
-        assert_eq!(detect_extension(&path, None, "../../evil"), ".mp3");
-        assert_eq!(detect_extension(&path, None, "mp3/../mp3"), ".mp3");
+        assert_eq!(detect_extension(&path, None, "exe").unwrap(), ".mp3");
+        assert_eq!(detect_extension(&path, None, "../../evil").unwrap(), ".mp3");
+        assert_eq!(detect_extension(&path, None, "mp3/../mp3").unwrap(), ".mp3");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn detect_extension_rejects_error_pages_and_empty_files() {
+        let path = std::env::temp_dir().join("amp-media-test-ext-html.bin");
+
+        // CDN 错误页：HTTP 200 + HTML 正文，按旧逻辑会被改名成 .flac 记进「已下载」。
+        std::fs::write(&path, b"<!DOCTYPE html><html><body>error</body></html>").unwrap();
+        let err = detect_extension(&path, Some("text/html"), "flac").unwrap_err();
+        assert!(err.contains("网页"), "错误文本: {err}");
+        // 没有 Content-Type 时也要按文件头拦。
+        let err = detect_extension(&path, None, "flac").unwrap_err();
+        assert!(err.contains("网页"), "错误文本: {err}");
+
+        // 空文件。
+        std::fs::write(&path, b"").unwrap();
+        let err = detect_extension(&path, Some("audio/mpeg"), "mp3").unwrap_err();
+        assert!(err.contains("为空"), "错误文本: {err}");
+
+        // 认不出的内容 + 明确非音频的 Content-Type。
+        std::fs::write(&path, b"{\"code\":404}").unwrap();
+        let err = detect_extension(&path, Some("application/json"), "mp3").unwrap_err();
+        assert!(err.contains("不是音频"), "错误文本: {err}");
+
+        // application/octet-stream 这类模糊类型仍按渲染层提示回退。
+        std::fs::write(&path, b"unknown-binary").unwrap();
+        assert_eq!(
+            detect_extension(&path, Some("application/octet-stream"), "flac").unwrap(),
+            ".flac"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1462,6 +1857,266 @@ mod tests {
         let song = json!({ "ar": [{ "name": "周杰伦" }, { "name": "费玉清" }] });
         assert_eq!(artist_text(&song), "周杰伦、费玉清");
         assert_eq!(artist_text(&json!({})), "未知艺术家");
+    }
+
+    #[test]
+    fn task_registry_tracks_queue_progress_and_release() {
+        let filename = "amp-test-task - 测试";
+        mark_pending(filename, &json!({ "id": 7, "name": "amp-test-task" }));
+        assert!(is_pending(filename));
+
+        let snapshot = tasks_snapshot();
+        let task = snapshot
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["filename"] == filename)
+            .cloned()
+            .unwrap();
+        assert_eq!(task["status"], "queued");
+        assert_eq!(task["progress"], 0);
+
+        update_pending_progress(filename, 42, 420, 1000);
+        let snapshot = tasks_snapshot();
+        let task = snapshot
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["filename"] == filename)
+            .cloned()
+            .unwrap();
+        assert_eq!(task["status"], "downloading");
+        assert_eq!(task["progress"], 42);
+        assert_eq!(task["loaded"], 420);
+        assert_eq!(task["total"], 1000);
+        assert_eq!(task["songInfo"]["id"], 7);
+
+        release_pending(filename);
+        assert!(!is_pending(filename));
+        assert!(tasks_snapshot()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["filename"] != filename));
+    }
+
+    #[test]
+    fn latest_downloaded_path_prefers_newest_existing_file() {
+        let dir = std::env::temp_dir().join("amp-media-test-lookup");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let older = dir.join("old.mp3");
+        let newer = dir.join("new.mp3");
+        fs::write(&older, b"x").unwrap();
+        fs::write(&newer, b"x").unwrap();
+        let missing = dir.join("missing.mp3");
+
+        let mut store = DownloadStore::default();
+        store.songs.insert(
+            older.to_string_lossy().to_string(),
+            json!({ "id": 7, "downloadTime": 1000 }),
+        );
+        store.songs.insert(
+            newer.to_string_lossy().to_string(),
+            json!({ "id": 7, "downloadTime": 2000 }),
+        );
+        store.songs.insert(
+            missing.to_string_lossy().to_string(),
+            json!({ "id": 8, "downloadTime": 3000 }),
+        );
+
+        // 同一首歌多条记录时取最新的那条。
+        assert_eq!(
+            latest_downloaded_path(&store, 7),
+            Some(newer.to_string_lossy().to_string())
+        );
+        // 文件被手动删掉：不能返回失效路径，由调用方回退在线播放。
+        assert_eq!(latest_downloaded_path(&store, 8), None);
+        // 没下载过的歌。
+        assert_eq!(latest_downloaded_path(&store, 9), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloaded_ids_skip_missing_files_and_dedupe() {
+        let dir = std::env::temp_dir().join("amp-media-test-ids");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("a.mp3");
+        let second = dir.join("b.mp3");
+        fs::write(&first, b"x").unwrap();
+        fs::write(&second, b"x").unwrap();
+        let missing = dir.join("gone.mp3");
+
+        let mut store = DownloadStore::default();
+        // 同一首歌下载过两次（不同音质）：id 只出现一次。
+        store.songs.insert(
+            first.to_string_lossy().to_string(),
+            json!({ "id": 5, "downloadTime": 1000 }),
+        );
+        store.songs.insert(
+            second.to_string_lossy().to_string(),
+            json!({ "id": 5, "downloadTime": 2000 }),
+        );
+        // 文件已不在：不计入已下载，允许重新下载。
+        store.songs.insert(
+            missing.to_string_lossy().to_string(),
+            json!({ "id": 6, "downloadTime": 3000 }),
+        );
+
+        let ids = existing_downloaded_ids(&store);
+        assert_eq!(ids, vec![5]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbage_record_files_are_detected() {
+        let dir = std::env::temp_dir().join("amp-media-test-garbage");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 老版本下载把 CDN 的 HTML 错误页改名成了 .flac。
+        let html = dir.join("bad.flac");
+        fs::write(&html, b"  <!DOCTYPE html><html>error</html>").unwrap();
+        assert!(record_file_is_garbage(&html));
+        assert!(!record_file_usable(&html));
+
+        // 正常音频（ID3 头）不能被误伤。
+        let audio = dir.join("good.mp3");
+        fs::write(&audio, b"ID3\x04\x00\x00\x00\x00\x00\x00").unwrap();
+        assert!(!record_file_is_garbage(&audio));
+        assert!(record_file_usable(&audio));
+
+        // 空文件同样是坏下载。
+        let empty = dir.join("empty.flac");
+        fs::write(&empty, b"").unwrap();
+        assert!(record_file_is_garbage(&empty));
+        assert!(!record_file_usable(&empty));
+
+        // 文件不存在不算「损坏」，由 exists 判断。
+        let missing = dir.join("missing.flac");
+        assert!(!record_file_is_garbage(&missing));
+        assert!(!record_file_usable(&missing));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_replaces_garbage_target_but_keeps_valid_files() {
+        let dir = std::env::temp_dir().join("amp-media-test-finalize");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 同名文件是旧版本存下的 HTML 错误页：清掉并用回原名，不生成 "(1)"。
+        let bad_target = dir.join("歌.flac");
+        fs::write(&bad_target, b"<!DOCTYPE html><html>error</html>").unwrap();
+        let part = dir.join("歌.flac.1.part");
+        fs::write(&part, b"fLaC\x00\x00\x00\x22payload").unwrap();
+        let final_path = finalize_file(&dir, "歌", ".flac", &part).unwrap();
+        assert_eq!(final_path, bad_target);
+        assert!(!record_file_is_garbage(&final_path));
+
+        // 同名文件是正常音频：保留原文件，新文件加序号。
+        let good_target = dir.join("曲.mp3");
+        fs::write(&good_target, b"ID3\x04\x00\x00\x00\x00\x00\x00").unwrap();
+        let part2 = dir.join("曲.mp3.2.part");
+        fs::write(&part2, b"ID3\x04other").unwrap();
+        let final_path = finalize_file(&dir, "曲", ".mp3", &part2).unwrap();
+        assert_ne!(final_path, good_target);
+        assert_eq!(
+            final_path.file_name().unwrap().to_string_lossy(),
+            "曲 (1).mp3"
+        );
+        assert_eq!(
+            fs::read(&good_target).unwrap(),
+            b"ID3\x04\x00\x00\x00\x00\x00\x00"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn align_missing_paths_relinks_moved_files() {
+        let root = std::env::temp_dir().join("amp-media-test-align");
+        let _ = fs::remove_dir_all(&root);
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        // 用户把文件搬到了新目录（文件名不变）。
+        let moved_name = "歌 - 歌手.mp3";
+        let moved = new_dir.join(moved_name);
+        fs::write(&moved, b"ID3\x04\x00\x00").unwrap();
+        let moved_key = moved.to_string_lossy().to_string();
+
+        let mut store = DownloadStore::default();
+        let old_key = old_dir.join(moved_name).to_string_lossy().to_string();
+        store.songs.insert(
+            old_key.clone(),
+            json!({ "id": 11, "downloadTime": 1000, "path": old_key }),
+        );
+        // 没有搬过来的记录保持原样（由打开下载页时的清理负责）。
+        let gone = old_dir.join("missing.mp3").to_string_lossy().to_string();
+        store
+            .songs
+            .insert(gone.clone(), json!({ "id": 12, "path": gone }));
+
+        assert!(align_missing_paths(&mut store, &new_dir));
+        // 记录迁移到新路径，歌曲信息保留并同步 path 字段。
+        assert!(!store.songs.contains_key(&old_key));
+        let record = store.songs.get(&moved_key).expect("记录应迁移到新路径");
+        assert_eq!(record["id"], json!(11));
+        assert_eq!(record["path"], json!(moved_key));
+        // 找不到同名文件的记录不动。
+        assert!(store.songs.contains_key(&gone));
+        // 第二次执行没有变化。
+        assert!(!align_missing_paths(&mut store, &new_dir));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_from_history_recovers_moved_files_only() {
+        let root = std::env::temp_dir().join("amp-media-test-restore");
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("music");
+        fs::create_dir_all(&dir).unwrap();
+
+        let song_file = dir.join("a.mp3");
+        fs::write(&song_file, b"ID3\x04\x00\x00").unwrap();
+        let song_key = song_file.to_string_lossy().to_string();
+        // 内容为网页的错误文件不能被找回。
+        let bad_file = dir.join("c.mp3");
+        fs::write(&bad_file, b"<!DOCTYPE html><html>error</html>").unwrap();
+
+        let mut store = DownloadStore::default();
+        // 最新的一条在前（与 store_record 一致）：同一文件旧的记录不会覆盖。
+        store.history.push(json!({
+            "id": 21, "path": "D:/old/a.mp3", "downloadTime": 300, "size": 8
+        }));
+        store.history.push(json!({
+            "id": 21, "path": "D:/old/a.mp3", "downloadTime": 100, "size": 8
+        }));
+        store.history.push(json!({
+            "id": 22, "path": "D:/old/b.mp3"
+        }));
+        store.history.push(json!({
+            "id": 23, "path": "D:/old/c.mp3"
+        }));
+
+        assert!(restore_from_history(&mut store, &dir));
+        assert_eq!(store.songs.len(), 1);
+        let record = store.songs.get(&song_key).expect("文件存在时应找回记录");
+        assert_eq!(record["id"], json!(21));
+        assert_eq!(record["downloadTime"], json!(300));
+        assert_eq!(record["path"], json!(song_key));
+        // 已有记录时不会重复插入。
+        assert!(!restore_from_history(&mut store, &dir));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

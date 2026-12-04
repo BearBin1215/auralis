@@ -21,11 +21,11 @@ pnpm tauri build    # 安装包
 
 | 产物 | 路径 |
 | --- | --- |
-| 安装包 | `src-tauri/target/release/bundle/nsis/Auralis_0.1.0_x64-setup.exe`（约 5.2 MiB） |
+| 安装包 | `src-tauri/target/release/bundle/nsis/Auralis_0.1.1_x64-setup.exe`（约 5.2 MiB） |
 | 主程序 | `src-tauri/target/release/amp-tauri.exe`（约 12.8 MB） |
 | 前端 | `dist/`（约 7 MB，构建时被打进二进制） |
 
-安装后占用约 13 MB（`%LOCALAPPDATA%\Auralis`）。安装目录里的 exe 内部名仍是 `amp-tauri.exe`，
+安装后占用约 13 MB。安装目录里的 exe 内部名仍是 `amp-tauri.exe`，
 快捷方式、窗口标题与卸载项显示的是 Auralis。
 
 ## NSIS 离线打包
@@ -40,8 +40,10 @@ pnpm tauri build    # 安装包
 
 ## 安装包行为
 
-- 当前用户安装（无 UAC），装到 `%LOCALAPPDATA%\Auralis`；
-- 开始菜单快捷方式 `Auralis.lnk`，卸载项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Auralis`；
+- 安装模式可选（`installMode: both`）：当前用户安装无需 UAC，装到 `%LOCALAPPDATA%\Auralis`；
+  所有用户安装需要 UAC，装到 `%PROGRAMFILES%\Auralis`；
+- 开始菜单快捷方式 `Auralis.lnk`，卸载项随安装模式写入 `HKCU` 或 `HKLM` 下的
+  `Software\Microsoft\Windows\CurrentVersion\Uninstall\Auralis`；
 - 安装目录带 `LICENSE`、`LICENSE.upstream`、`NOTICE.md` 三份许可文件；
 - 未签名，首次运行会触发 SmartScreen「未知发布者」提示。
 

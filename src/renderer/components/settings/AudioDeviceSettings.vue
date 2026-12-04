@@ -22,18 +22,13 @@ const handleDeviceChange = async (deviceId: string) => {
   isLoading.value = false;
 };
 
-const handleTest = async () => {
+const handleTest = () => {
   isTesting.value = true;
 
   try {
-    // 使用与播放器相同的 AudioContext 测试
+    // 内核设备 id 是设备名，不是浏览器的 sinkId，Web Audio 无法按它定向输出；
+    // 这里只验证系统默认输出链路是否正常。
     const audioContext = new AudioContext();
-
-    // 应用当前选择的设备
-    const deviceId = playerStore.audioOutputDeviceId;
-    if (deviceId && deviceId !== 'default' && (audioContext as any).setSinkId) {
-      await (audioContext as any).setSinkId(deviceId);
-    }
 
     const oscillator = audioContext.createOscillator();
     const gainNode = audioContext.createGain();

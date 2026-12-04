@@ -11,86 +11,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { useRouter } from 'vue-router';
+import { useDownloadStatus } from '@/hooks/useDownloadStatus';
 
-const router = useRouter();
-const downloadList = ref<any[]>([]);
-
-// 计算下载中的任务数量
-const downloadingCount = computed(() => {
-  return downloadList.value.filter((item) => item.status === 'downloading').length;
-});
-
-// 导航到下载页面
-const navigateToDownloads = () => {
-  router.push('/downloads');
-};
-
-// 监听下载进度
-onMounted(() => {
-  // 监听下载进度
-  window.electron.ipcRenderer.on('music-download-progress', (_, data) => {
-    const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-
-    // 如果进度为100%，将状态设置为已完成
-    if (data.progress === 100) {
-      data.status = 'completed';
-    }
-
-    if (existingItem) {
-      Object.assign(existingItem, {
-        ...data,
-        songInfo: data.songInfo || existingItem.songInfo
-      });
-
-      // 如果下载完成，从列表中移除
-      if (data.status === 'completed') {
-        downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-      }
-    } else {
-      downloadList.value.push({
-        ...data,
-        songInfo: data.songInfo
-      });
-    }
-  });
-
-  // 监听下载完成
-  window.electron.ipcRenderer.on('music-download-complete', async (_, data) => {
-    if (data.success) {
-      downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-    } else {
-      const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-      if (existingItem) {
-        Object.assign(existingItem, {
-          status: 'error',
-          error: data.error,
-          progress: 0
-        });
-        setTimeout(() => {
-          downloadList.value = downloadList.value.filter((item) => item.filename !== data.filename);
-        }, 3000);
-      }
-    }
-  });
-
-  // 监听下载队列
-  window.electron.ipcRenderer.on('music-download-queued', (_, data) => {
-    const existingItem = downloadList.value.find((item) => item.filename === data.filename);
-    if (!existingItem) {
-      downloadList.value.push({
-        filename: data.filename,
-        progress: 0,
-        loaded: 0,
-        total: 0,
-        path: '',
-        status: 'downloading',
-        songInfo: data.songInfo
-      });
-    }
-  });
-});
+// 任务列表与角标统一走全局下载状态（含排队任务），不在此重复监听事件
+const { downloadingCount, navigateToDownloads } = useDownloadStatus();
 </script>
 
 <style lang="scss" scoped>

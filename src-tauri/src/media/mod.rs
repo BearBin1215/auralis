@@ -102,6 +102,9 @@ pub fn handle_invoke(
 ) -> Option<Value> {
     let value = match channel {
         "get-downloads-path" => download::downloads_path(app, state),
+        "get-downloading-tasks" => download::tasks_snapshot(),
+        "get-downloaded-path" => download::downloaded_path(app, args),
+        "get-downloaded-ids" => download::downloaded_ids(app),
         "get-downloaded-music" => download::downloaded_list(app),
         "delete-downloaded-music" => download::delete_downloaded(app, args),
         "clear-downloaded-music" => download::clear_downloaded(app),

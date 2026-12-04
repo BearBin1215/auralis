@@ -79,6 +79,35 @@ export const getSongUrl = async (
       throw new Error('Request cancelled');
     }
 
+    // 本地曲库与下载页播放传入的本地地址不需要取址与缓存解析
+    if (songData.playMusicUrl && /^(local|file):\/\//i.test(songData.playMusicUrl)) {
+      return songData.playMusicUrl;
+    }
+
+    // 已下载且文件仍在：直接读本地文件。优先于在线直链与备用音源——
+    // 在线取流会和下载队列抢带宽（边下边播、下载没结束时会一顿一顿），离线时也播不了。
+    if (!isDownloaded && isElectron) {
+      try {
+        const downloadedPath = await window.electron.ipcRenderer.invoke(
+          'get-downloaded-path',
+          numericId
+        );
+        if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
+          throw new Error('Request cancelled');
+        }
+        if (typeof downloadedPath === 'string' && downloadedPath) {
+          // 原始路径直传：`local://` 是自定义协议，Rust 侧直接按路径打开；
+          // URL 编码会把盘符冒号变成 %3A，反而打不开文件
+          return `local:///${downloadedPath}`;
+        }
+      } catch (error) {
+        if ((error as Error).message === 'Request cancelled') {
+          throw error;
+        }
+        console.warn('查询已下载文件失败，按在线播放处理:', error);
+      }
+    }
+
     if (songData.playMusicUrl) {
       if (isDownloaded) return songData.playMusicUrl;
       return await resolveCachedPlaybackUrl(songData.playMusicUrl, songData);

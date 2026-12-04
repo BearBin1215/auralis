@@ -129,6 +129,7 @@ impl AudioEngine {
             paused: false,
             ended: true,
             device_id: String::new(),
+            device_name: None,
             last_progress: Instant::now(),
             status_file: std::env::var("AMP_AUDIO_STATUS_FILE").ok(),
         };
@@ -275,6 +276,9 @@ struct Worker {
     paused: bool,
     ended: bool,
     device_id: String,
+    /// 当前输出流实际打开的设备名：切换设备前用它判断「目标其实是同一台」，
+    /// 避免蓝牙端点因为枚举序号变化被无谓地重建（重建会让声音停几秒）。
+    device_name: Option<String>,
     last_progress: Instant,
     /// 排障用：设置 AMP_AUDIO_STATUS_FILE 时，把播放状态按 250ms 写进该文件。
     status_file: Option<String>,
@@ -430,29 +434,40 @@ impl Worker {
         if self.stream.is_some() {
             return Ok(());
         }
-        let stream = if self.device_id.is_empty() {
-            OutputStreamBuilder::open_default_stream()
-                .map_err(|e| format!("打开默认音频输出失败: {e}"))?
+        let (stream, device_name) = if self.device_id.is_empty() {
+            let stream = OutputStreamBuilder::open_default_stream()
+                .map_err(|e| format!("打开默认音频输出失败: {e}"))?;
+            (stream, default_output_label())
         } else {
-            let index: usize = self
-                .device_id
-                .parse()
-                .map_err(|_| format!("无效的输出设备: {}", self.device_id))?;
-            let device = output_devices()?
-                .into_iter()
-                .nth(index)
-                .ok_or_else(|| format!("输出设备不存在: {index}"))?;
-            let builder = OutputStreamBuilder::from_device(device)
-                .map_err(|e| format!("读取输出设备失败: {e}"))?;
-            builder
-                .open_stream_or_fallback()
-                .map_err(|e| format!("打开输出设备失败: {e}"))?
+            // 指定设备：优先按名称解析（旧配置里的序号也兼容）。
+            // 设备已经不在时回退到系统默认，避免拔掉设备后播放彻底失败。
+            match resolve_output_device(&self.device_id) {
+                Ok(device) => {
+                    let name = device_label(&device);
+                    let builder = OutputStreamBuilder::from_device(device)
+                        .map_err(|e| format!("读取输出设备失败: {e}"))?;
+                    let stream = builder
+                        .open_stream_or_fallback()
+                        .map_err(|e| format!("打开输出设备失败: {e}"))?;
+                    (stream, Some(name))
+                }
+                Err(err) => {
+                    eprintln!("[audio] 指定的输出设备不可用（{err}），回退到默认设备");
+                    // 记住回退结果：后续重建解码链直接走默认设备，不用每次枚举试探。
+                    self.device_id.clear();
+                    let stream = OutputStreamBuilder::open_default_stream()
+                        .map_err(|e| format!("打开默认音频输出失败: {e}"))?;
+                    (stream, default_output_label())
+                }
+            }
         };
         println!(
-            "[audio] 输出流已打开 sr={} ch={}",
+            "[audio] 输出流已打开 sr={} ch={} device={}",
             stream.config().sample_rate(),
-            stream.config().channel_count()
+            stream.config().channel_count(),
+            device_name.as_deref().unwrap_or("默认")
         );
+        self.device_name = device_name;
         self.stream = Some(stream);
         Ok(())
     }
@@ -531,12 +546,30 @@ impl Worker {
         if next == self.device_id {
             return Ok(());
         }
+        // 目标与当前实际打开的是同一台设备（例如旧序号恰好指向同一台）：
+        // 只更新记录，不重建输出流——重建会让蓝牙端点重新协商，声音一停就是几秒。
+        if self.stream.is_some() {
+            let target_name = if next.is_empty() {
+                default_output_label()
+            } else {
+                resolve_output_device(&next)
+                    .ok()
+                    .map(|device| device_label(&device))
+            };
+            if let (Some(current), Some(target)) = (self.device_name.as_ref(), target_name.as_ref()) {
+                if current == target {
+                    self.device_id = next;
+                    return Ok(());
+                }
+            }
+        }
         let resume = self.url.clone();
         let position = self.position_secs();
         let was_paused = self.paused;
         let was_playing = self.sink.is_some();
         self.sink = None;
         self.stream = None;
+        self.device_name = None;
         self.device_id = next;
         if !was_playing {
             return Ok(());
@@ -706,7 +739,8 @@ impl Drop for Worker {
     }
 }
 
-/// 枚举输出设备；id 用序号，渲染层原样保存。
+/// 枚举输出设备；渲染层用设备名当 id（枚举序号会随蓝牙重连、端点增减漂移，
+/// 存下来再切会切错设备或误判「设备消失」）。
 fn output_devices() -> Result<Vec<rodio::Device>, String> {
     let host = rodio::cpal::default_host();
     use rodio::cpal::traits::HostTrait;
@@ -720,6 +754,34 @@ fn output_devices() -> Result<Vec<rodio::Device>, String> {
 fn device_label(device: &rodio::Device) -> String {
     use rodio::cpal::traits::DeviceTrait;
     device.name().unwrap_or_else(|_| "未知设备".into())
+}
+
+/// 系统默认输出设备的名称（拿不到就返回 None，按名字比较时自然跳过）。
+fn default_output_label() -> Option<String> {
+    use rodio::cpal::traits::HostTrait;
+    rodio::cpal::default_host()
+        .default_output_device()
+        .map(|device| device_label(&device))
+}
+
+/// 把渲染层存的设备 id 解析成实际设备。
+///
+/// 现行 id 是设备名，先按名称精确匹配；旧配置里存的枚举序号（纯数字）按序号兜底，
+/// 保证升级前的选择仍然可用。
+fn resolve_output_device(id: &str) -> Result<rodio::Device, String> {
+    let devices = output_devices()?;
+    if let Some(device) = devices
+        .iter()
+        .find(|device| device_label(device) == id)
+    {
+        return Ok(device.clone());
+    }
+    if let Ok(index) = id.parse::<usize>() {
+        if let Some(device) = devices.get(index) {
+            return Ok(device.clone());
+        }
+    }
+    Err(format!("输出设备不存在: {id}"))
 }
 
 // ============================================================================
@@ -849,11 +911,10 @@ pub async fn audio_devices(state: State<'_, Arc<AudioEngine>>) -> Result<Value, 
         };
         let list: Vec<Value> = devices
             .iter()
-            .enumerate()
-            .map(|(index, device)| {
+            .map(|device| {
                 let label = device_label(device);
                 json!({
-                    "id": index.to_string(),
+                    "id": label,
                     "label": label,
                     "isDefault": default_name.as_deref() == Some(label.as_str()),
                 })

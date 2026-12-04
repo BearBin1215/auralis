@@ -765,17 +765,25 @@ export const usePlayerCoreStore = defineStore(
      * 初始化设备变化监听
      */
     const initAudioDeviceListener = () => {
-      if (navigator.mediaDevices) {
-        navigator.mediaDevices.addEventListener('devicechange', async () => {
+      if (!navigator.mediaDevices) return;
+      // 设备事件常常成串出现（蓝牙握手、端点增减、WebView 重建），合并成一次检查；
+      // 使用系统默认设备时没有需要校验的选择，直接跳过，避免无谓地枚举内核输出设备
+      // （枚举会激活每个音频端点，播放过程中应尽量避免）。
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      navigator.mediaDevices.addEventListener('devicechange', () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(async () => {
+          debounceTimer = null;
+          if (audioOutputDeviceId.value === 'default') return;
           await refreshAudioDevices();
           const exists = availableAudioDevices.value.some(
             (d) => d.deviceId === audioOutputDeviceId.value
           );
-          if (!exists && audioOutputDeviceId.value !== 'default') {
+          if (!exists) {
             await setAudioOutputDevice('default');
           }
-        });
-      }
+        }, 800);
+      });
     };
 
     return {
