@@ -73,6 +73,19 @@ export const formatNumber = (num: string | number) => {
   return num.toString();
 };
 
+// 格式化字节数为易读大小
+export const formatBytes = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex++;
+  }
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
+};
+
 export const getImgUrl = (url: string | undefined, size: string = '') => {
   if (!url) return '';
 

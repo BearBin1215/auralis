@@ -125,8 +125,9 @@ import { useI18n } from 'vue-i18n';
 // AMP-PATCH: 默认配置从主进程目录搬到 @shared
 import localData from '@shared/set.json';
 import ClearCacheSettings from '@/components/settings/ClearCacheSettings.vue';
+import { useFavoriteStore } from '@/store/modules/favorite';
 import { useUserStore } from '@/store/modules/user';
-import { isElectron } from '@/utils';
+import { formatBytes, isElectron } from '@/utils';
 import { openDirectory, selectDirectory } from '@/utils/fileOperation';
 
 import { SETTINGS_DATA_KEY, SETTINGS_DIALOG_KEY, SETTINGS_MESSAGE_KEY } from '../keys';
@@ -166,6 +167,7 @@ type SwitchCacheDirectoryResult = {
 
 const { t } = useI18n();
 const userStore = useUserStore();
+const favoriteStore = useFavoriteStore();
 const setData = inject(SETTINGS_DATA_KEY)!;
 const message = inject(SETTINGS_MESSAGE_KEY)!;
 const dialog = inject(SETTINGS_DIALOG_KEY)!;
@@ -195,18 +197,6 @@ const cleanupPolicyOptions = computed(() => [
 const diskCacheUsagePercent = computed(() =>
   Math.min(100, Math.max(0, Math.round((diskCacheStats.value.usage || 0) * 100)))
 );
-
-const formatBytes = (bytes: number) => {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = bytes;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex++;
-  }
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
-};
 
 const readDiskCacheConfigFromUI = (): DiskCacheConfig => {
   const cleanupPolicy: DiskCacheCleanupPolicy =
@@ -439,7 +429,8 @@ const clearCache = async (selectedCacheTypes: string[]) => {
         localStorage.removeItem('musicHistory');
         break;
       case 'favorite':
-        localStorage.removeItem('favoriteList');
+        // 清空状态即可，持久化由 pinia-plugin-persistedstate 接管
+        favoriteStore.favoriteList = [];
         break;
       case 'user':
         userStore.handleLogout();

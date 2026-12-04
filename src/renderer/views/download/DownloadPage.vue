@@ -155,7 +155,7 @@
                     </div>
                     <div class="flex items-center justify-between mt-2">
                       <span class="text-[10px] text-neutral-400"
-                        >{{ formatSize(item.loaded) }} / {{ formatSize(item.total) }}</span
+                        >{{ formatBytes(item.loaded) }} / {{ formatBytes(item.total) }}</span
                       >
                       <span class="text-[10px] text-neutral-400"
                         >{{ item.progress.toFixed(1) }}%</span
@@ -208,7 +208,7 @@
                         item.displayName || item.filename
                       }}</span>
                       <span class="text-xs text-neutral-400 flex-shrink-0">{{
-                        formatSize(item.size)
+                        formatBytes(item.size)
                       }}</span>
                     </div>
                     <div class="flex items-center gap-4 mt-1">
@@ -480,7 +480,7 @@ import { getMusicDetail } from '@/api/music';
 import { useDownloadStatus } from '@/hooks/useDownloadStatus';
 import { usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
-import { getImgUrl } from '@/utils';
+import { formatBytes, getImgUrl } from '@/utils';
 
 const { t } = useI18n();
 const playerStore = usePlayerStore();
@@ -586,15 +586,6 @@ const getStatusText = (item: DownloadItem) => {
     default:
       return t('download.status.unknown');
   }
-};
-
-// 格式化文件大小
-const formatSize = (bytes: number) => {
-  if (!bytes) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${(bytes / k ** i).toFixed(1)} ${sizes[i]}`;
 };
 
 // 复制文件路径

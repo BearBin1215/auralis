@@ -5,7 +5,7 @@ import { ref } from 'vue';
 import i18n from '@/../i18n/renderer';
 import { getLikedList } from '@/api/music';
 import type { Platform } from '@/types/music';
-import { getLocalStorageItem, setLocalStorageItem } from '@/utils/playerUtils';
+import { getLocalStorageItem } from '@/utils/playerUtils';
 
 const { message } = createDiscreteApi(['message']);
 
@@ -96,9 +96,6 @@ export const useIntelligenceModeStore = defineStore('intelligenceMode', () => {
         };
         playlistStore.playMode = 3; // 设置播放模式为心动模式
 
-        setLocalStorageItem('isIntelligenceMode', true);
-        setLocalStorageItem('intelligenceModeInfo', intelligenceModeInfo.value);
-
         // 替换播放列表并开始播放
         playlistStore.setPlayList(intelligenceSongs, false, true);
         await playerCore.handlePlayMusic(intelligenceSongs[0], true);
@@ -123,8 +120,6 @@ export const useIntelligenceModeStore = defineStore('intelligenceMode', () => {
 
     isIntelligenceMode.value = false;
     intelligenceModeInfo.value = null;
-    setLocalStorageItem('isIntelligenceMode', false);
-    localStorage.removeItem('intelligenceModeInfo');
 
     console.log(
       '[IntelligenceMode] 心动模式状态已清除，isIntelligenceMode:',
@@ -154,4 +149,10 @@ export const useIntelligenceModeStore = defineStore('intelligenceMode', () => {
     playIntelligenceMode,
     clearIntelligenceMode
   };
+}, {
+  persist: {
+    key: 'intelligence-mode-store',
+    storage: localStorage,
+    pick: ['isIntelligenceMode', 'intelligenceModeInfo']
+  }
 });

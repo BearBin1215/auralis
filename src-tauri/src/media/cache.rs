@@ -366,16 +366,7 @@ fn registered_song_id(identity: &str) -> Option<i64> {
 }
 
 fn sha1_hex(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hasher = Sha1::new();
-    hasher.update(input.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    format!("{:x}", Sha1::digest(input.as_bytes()))
 }
 
 /// 缓存文件名用的扩展名：路径里有认识的音频后缀就沿用，认不出就 `.bin`

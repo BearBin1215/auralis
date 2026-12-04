@@ -78,6 +78,7 @@
 </template>
 
 <script setup lang="ts">
+import tinycolor from 'tinycolor2';
 import { computed, onMounted, ref, watch } from 'vue';
 
 import { allTime, nowTime, playMusic } from '@/hooks/MusicHook';
@@ -251,68 +252,52 @@ const applyThemeColor = (colorValue: string) => {
 
   console.log('应用主题色:', colorValue);
   const playBarElement = playBarRef.value;
+  const color = tinycolor(colorValue);
+  if (!color.isValid()) return;
 
-  // 解析RGB值
-  const rgbMatch = colorValue.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
+  const { r, g, b } = color.toRgb();
+  // 计算颜色亮度 (0-255)，tinycolor 的加权亮度公式与原来一致: 0.299R + 0.587G + 0.114B
+  const brightness = Math.round(color.getBrightness());
 
-  if (rgbMatch) {
-    const [_, r, g, b] = rgbMatch.map(Number);
+  console.log(`主题色亮度: ${brightness}/255`);
 
-    // 计算颜色亮度 (0-255)
-    // 使用加权平均值公式: 0.299*R + 0.587*G + 0.114*B
-    const brightness = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+  // 设置主色
+  playBarElement.style.setProperty('--fill-color', colorValue);
 
-    console.log(`主题色亮度: ${brightness}/255`);
-
-    // 设置主色
-    playBarElement.style.setProperty('--fill-color', colorValue);
-
-    // 亮度自适应处理
-    if (brightness > 200) {
-      // 非常亮的颜色
-      // 深化主色以增加对比度
-      const darkenedColor = `rgb(${Math.max(0, r - 60)}, ${Math.max(0, g - 60)}, ${Math.max(0, b - 60)})`;
-      playBarElement.style.setProperty('--fill-color-alt', darkenedColor);
-      playBarElement.style.setProperty('--fill-color-transparent', `rgba(${r}, ${g}, ${b}, 0.5)`); // 提高透明度
-      playBarElement.style.setProperty('--text-on-fill', '#000000'); // 亮色背景上用黑色文字
-      playBarElement.style.setProperty('--high-contrast-color', '#000000'); // 高对比度颜色
-      playBarElement.classList.add('light-theme-color');
-      playBarElement.classList.remove('dark-theme-color');
-    } else if (brightness < 50) {
-      // 非常暗的颜色
-      // 提亮主色以增加可见性
-      const lightenedColor = `rgb(${Math.min(255, r + 60)}, ${Math.min(255, g + 60)}, ${Math.min(255, b + 60)})`;
-      playBarElement.style.setProperty('--fill-color-alt', lightenedColor);
-      playBarElement.style.setProperty('--fill-color-transparent', `rgba(${r}, ${g}, ${b}, 0.7)`); // 提高透明度
-      playBarElement.style.setProperty('--text-on-fill', '#ffffff'); // 暗色背景上用白色文字
-      playBarElement.style.setProperty('--high-contrast-color', '#ffffff'); // 高对比度颜色
-      playBarElement.classList.add('dark-theme-color');
-      playBarElement.classList.remove('light-theme-color');
-    } else {
-      // 计算辅助色和高亮色
-      // 普通亮度颜色，正常处理
-      playBarElement.style.setProperty('--fill-color-alt', colorValue); // 保持一致
-      playBarElement.style.setProperty('--fill-color-transparent', `rgba(${r}, ${g}, ${b}, 0.25)`);
-      // 根据亮度决定文本颜色
-      const textColor = brightness > 125 ? '#000000' : '#ffffff';
-      playBarElement.style.setProperty('--text-on-fill', textColor);
-      playBarElement.style.setProperty('--high-contrast-color', textColor);
-      playBarElement.classList.remove('light-theme-color');
-      playBarElement.classList.remove('dark-theme-color');
-    }
-
-    // 设置亮色（用于高亮效果）
-    const lightenedColor = `rgb(${Math.min(255, r + 40)}, ${Math.min(255, g + 40)}, ${Math.min(255, b + 40)})`;
-    playBarElement.style.setProperty('--fill-color-light', lightenedColor);
+  // 亮度自适应处理
+  if (brightness > 200) {
+    // 非常亮的颜色：深化主色以增加对比度
+    const darkenedColor = `rgb(${Math.max(0, r - 60)}, ${Math.max(0, g - 60)}, ${Math.max(0, b - 60)})`;
+    playBarElement.style.setProperty('--fill-color-alt', darkenedColor);
+    playBarElement.style.setProperty('--fill-color-transparent', `rgba(${r}, ${g}, ${b}, 0.5)`); // 提高透明度
+    playBarElement.style.setProperty('--text-on-fill', '#000000'); // 亮色背景上用黑色文字
+    playBarElement.style.setProperty('--high-contrast-color', '#000000'); // 高对比度颜色
+    playBarElement.classList.add('light-theme-color');
+    playBarElement.classList.remove('dark-theme-color');
+  } else if (brightness < 50) {
+    // 非常暗的颜色：提亮主色以增加可见性
+    const lightenedColor = `rgb(${Math.min(255, r + 60)}, ${Math.min(255, g + 60)}, ${Math.min(255, b + 60)})`;
+    playBarElement.style.setProperty('--fill-color-alt', lightenedColor);
+    playBarElement.style.setProperty('--fill-color-transparent', `rgba(${r}, ${g}, ${b}, 0.7)`); // 提高透明度
+    playBarElement.style.setProperty('--text-on-fill', '#ffffff'); // 暗色背景上用白色文字
+    playBarElement.style.setProperty('--high-contrast-color', '#ffffff'); // 高对比度颜色
+    playBarElement.classList.add('dark-theme-color');
+    playBarElement.classList.remove('light-theme-color');
   } else {
-    // 无法解析RGB值时的默认设置
-    playBarElement.style.setProperty('--fill-color', colorValue);
-    playBarElement.style.setProperty('--fill-color-transparent', `${colorValue}40`);
-    playBarElement.style.setProperty('--fill-color-light', `${colorValue}80`);
-    playBarElement.style.setProperty('--fill-color-alt', colorValue);
-    playBarElement.style.setProperty('--text-on-fill', '#ffffff');
-    playBarElement.style.setProperty('--high-contrast-color', '#ffffff');
+    // 普通亮度颜色，正常处理
+    playBarElement.style.setProperty('--fill-color-alt', colorValue); // 保持一致
+    playBarElement.style.setProperty('--fill-color-transparent', `rgba(${r}, ${g}, ${b}, 0.25)`);
+    // 根据亮度决定文本颜色
+    const textColor = brightness > 125 ? '#000000' : '#ffffff';
+    playBarElement.style.setProperty('--text-on-fill', textColor);
+    playBarElement.style.setProperty('--high-contrast-color', textColor);
+    playBarElement.classList.remove('light-theme-color');
+    playBarElement.classList.remove('dark-theme-color');
   }
+
+  // 设置亮色（用于高亮效果）
+  const lightenedColor = `rgb(${Math.min(255, r + 40)}, ${Math.min(255, g + 40)}, ${Math.min(255, b + 40)})`;
+  playBarElement.style.setProperty('--fill-color-light', lightenedColor);
 };
 
 // 监听主题色变化

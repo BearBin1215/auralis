@@ -2,7 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
 import i18n from '@/../i18n/renderer';
-import { getLocalStorageItem, setLocalStorageItem } from '@/utils/playerUtils';
+import { getLocalStorageItem } from '@/utils/playerUtils';
 
 // 定时关闭类型
 export enum SleepTimerType {
@@ -75,8 +75,6 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       endTime
     };
 
-    setLocalStorageItem('sleepTimer', sleepTimer.value);
-
     timerInterval.value = window.setInterval(() => {
       checkSleepTimer();
     }, 1000) as unknown as number;
@@ -105,8 +103,6 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       remainingSongs: songs
     };
 
-    setLocalStorageItem('sleepTimer', sleepTimer.value);
-
     console.log(`设置定时关闭: 再播放${songs}首歌后`);
     return true;
   };
@@ -121,8 +117,6 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       type: SleepTimerType.PLAYLIST_END,
       value: 0
     };
-
-    setLocalStorageItem('sleepTimer', sleepTimer.value);
 
     console.log('设置定时关闭: 播放列表结束时');
     return true;
@@ -141,8 +135,6 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       type: SleepTimerType.NONE,
       value: 0
     };
-
-    setLocalStorageItem('sleepTimer', sleepTimer.value);
 
     console.log('取消定时关闭');
     return true;
@@ -203,8 +195,6 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       sleepTimer.value.remainingSongs--;
       console.log(`剩余歌曲数: ${sleepTimer.value.remainingSongs}`);
 
-      setLocalStorageItem('sleepTimer', sleepTimer.value);
-
       if (sleepTimer.value.remainingSongs <= 0) {
         console.log('已播放完设定的歌曲数，停止播放');
         stopPlayback();
@@ -228,7 +218,6 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
           value: 1,
           remainingSongs: 1
         };
-        setLocalStorageItem('sleepTimer', sleepTimer.value);
       }
     }
   };
@@ -261,4 +250,10 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
     handleSongChange,
     setShowSleepTimer
   };
+}, {
+  persist: {
+    key: 'sleep-timer-store',
+    storage: localStorage,
+    pick: ['sleepTimer']
+  }
 });

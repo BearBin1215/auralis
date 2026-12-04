@@ -6,19 +6,11 @@ import { getLikedList } from '@/api/music';
 import { getUserAlbumSublist, getUserPlaylist } from '@/api/user';
 import type { IUserDetail } from '@/types/user';
 import { clearLoginStatus } from '@/utils/auth';
+import { getLocalStorageItem } from '@/utils/playerUtils';
 
 interface UserData {
   userId: number;
   [key: string]: any;
-}
-
-function getLocalStorageItem<T>(key: string, defaultValue: T): T {
-  try {
-    const item = localStorage.getItem(key);
-    return item ? JSON.parse(item) : defaultValue;
-  } catch {
-    return defaultValue;
-  }
 }
 
 export const useUserStore = defineStore('user', () => {

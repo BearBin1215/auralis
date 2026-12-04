@@ -12,6 +12,7 @@
  *
  * 挂在渲染层 store 的现有状态上（不新建 store），只在队列/当前曲目/音质变化时发。
  */
+import { throttle } from 'lodash';
 import { watch } from 'vue';
 
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
@@ -33,7 +34,6 @@ const HEAVY_FIELDS = [
 const SYNC_DELAY_MS = 400;
 
 let started = false;
-let timer: ReturnType<typeof setTimeout> | null = null;
 let lastSerialized = '';
 
 /**
@@ -54,8 +54,6 @@ const flush = (
   playerCore: ReturnType<typeof usePlayerCoreStore>,
   settings: ReturnType<typeof useSettingsStore>
 ) => {
-  timer = null;
-
   const songs = (playlist.playList || []).map(exportSong);
 
   // 当前播放歌曲可能来自播放列表之外的入口（日推点播等），按 id 反查一次，
@@ -106,10 +104,10 @@ export const initQueueMirror = () => {
   const playerCore = usePlayerCoreStore();
   const settings = useSettingsStore();
 
-  const schedule = () => {
-    if (timer) return;
-    timer = setTimeout(() => flush(playlist, playerCore, settings), SYNC_DELAY_MS);
-  };
+  // trailing 节流而非 debounce：连续切歌时至少每 400ms 同步一次，不会被无限推迟。
+  const schedule = throttle(() => flush(playlist, playerCore, settings), SYNC_DELAY_MS, {
+    leading: false
+  });
 
   watch(
     [
@@ -129,10 +127,7 @@ export const initQueueMirror = () => {
 
   // 窗口卸载前把最后状态发出去（界面销毁是异步的，尽力同步一次）。
   window.addEventListener('pagehide', () => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
+    schedule.cancel();
     flush(playlist, playerCore, settings);
   });
 };

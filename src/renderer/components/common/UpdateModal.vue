@@ -106,6 +106,7 @@ import { computed, onMounted, onUnmounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { useSettingsStore } from '@/store/modules/settings';
+import { formatBytes } from '@/utils';
 
 import {
   APP_UPDATE_STATUS,
@@ -194,17 +195,6 @@ const primaryButtonText = computed(() => {
 });
 
 const primaryButtonDisabled = computed(() => isChecking.value);
-
-const formatBytes = (bytes: number): string => {
-  if (!bytes) {
-    return '0 B';
-  }
-
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const base = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const value = bytes / 1024 ** base;
-  return `${value.toFixed(base === 0 ? 0 : 2)} ${units[base]}`;
-};
 
 const syncUpdateState = (state: AppUpdateState) => {
   const previousStatus = settingsStore.appUpdateState.status;

@@ -346,20 +346,17 @@ fn decode_body(bytes: &[u8], headers: &Value) -> (Value, bool) {
 
 /// `application/x-www-form-urlencoded` 编码，与 URLSearchParams 的输出一致。
 fn encode_form(form: &Map<String, Value>) -> String {
-    form.iter()
+    let pairs: Vec<(&str, String)> = form
+        .iter()
         .map(|(key, value)| {
             let text = match value {
                 Value::String(text) => text.clone(),
                 other => other.to_string(),
             };
-            format!(
-                "{}={}",
-                urlencoding::encode(key),
-                urlencoding::encode(&text)
-            )
+            (key.as_str(), text)
         })
-        .collect::<Vec<_>>()
-        .join("&")
+        .collect();
+    serde_urlencoded::to_string(pairs).unwrap_or_default()
 }
 
 /// `multipart/form-data` 编码。值都是字符串（脚本只会传文本字段）。
@@ -434,6 +431,29 @@ mod tests {
         let encoded = encode_form(&form);
         assert!(encoded.starts_with("keyword="));
         assert!(!encoded.contains(' '));
+    }
+
+    #[test]
+    fn form_encodes_spaces_and_reserved_chars() {
+        let mut form = Map::new();
+        form.insert("keyword".into(), json!("周杰伦 晴天"));
+        // Map 是 BTreeMap：key 按字典序输出。
+        assert_eq!(
+            encode_form(&form),
+            "keyword=%E5%91%A8%E6%9D%B0%E4%BC%A6+%E6%99%B4%E5%A4%A9"
+        );
+
+        let mut form = Map::new();
+        form.insert("raw".into(), json!("a+b&c=d e%"));
+        assert_eq!(encode_form(&form), "raw=a%2Bb%26c%3Dd+e%25");
+    }
+
+    #[test]
+    fn form_stringifies_non_string_values() {
+        let mut form = Map::new();
+        form.insert("flag".into(), json!(true));
+        form.insert("count".into(), json!(3));
+        assert_eq!(encode_form(&form), "count=3&flag=true");
     }
 
     #[test]

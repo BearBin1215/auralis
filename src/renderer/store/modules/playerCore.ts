@@ -1,4 +1,4 @@
-import { cloneDeep } from 'lodash';
+import { cloneDeep, debounce } from 'lodash';
 import { createDiscreteApi } from 'naive-ui';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
@@ -769,21 +769,17 @@ export const usePlayerCoreStore = defineStore(
       // 设备事件常常成串出现（蓝牙握手、端点增减、WebView 重建），合并成一次检查；
       // 使用系统默认设备时没有需要校验的选择，直接跳过，避免无谓地枚举内核输出设备
       // （枚举会激活每个音频端点，播放过程中应尽量避免）。
-      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-      navigator.mediaDevices.addEventListener('devicechange', () => {
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(async () => {
-          debounceTimer = null;
-          if (audioOutputDeviceId.value === 'default') return;
-          await refreshAudioDevices();
-          const exists = availableAudioDevices.value.some(
-            (d) => d.deviceId === audioOutputDeviceId.value
-          );
-          if (!exists) {
-            await setAudioOutputDevice('default');
-          }
-        }, 800);
-      });
+      const handleDeviceChange = debounce(async () => {
+        if (audioOutputDeviceId.value === 'default') return;
+        await refreshAudioDevices();
+        const exists = availableAudioDevices.value.some(
+          (d) => d.deviceId === audioOutputDeviceId.value
+        );
+        if (!exists) {
+          await setAudioOutputDevice('default');
+        }
+      }, 800);
+      navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
     };
 
     return {

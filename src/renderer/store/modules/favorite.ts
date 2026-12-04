@@ -3,7 +3,7 @@ import { ref } from 'vue';
 
 import { getLikedList, likeSong } from '@/api/music';
 import { hasPermission } from '@/utils/auth';
-import { getLocalStorageItem, isBilibiliIdMatch, setLocalStorageItem } from '@/utils/playerUtils';
+import { getLocalStorageItem, isBilibiliIdMatch } from '@/utils/playerUtils';
 
 /**
  * 收藏管理 Store
@@ -29,7 +29,6 @@ export const useFavoriteStore = defineStore('favorite', () => {
 
     if (!isAlreadyInList) {
       favoriteList.value.push(id);
-      setLocalStorageItem('favoriteList', favoriteList.value);
 
       // 只有在有真实登录权限时才调用API
       if (typeof id === 'number') {
@@ -73,7 +72,6 @@ export const useFavoriteStore = defineStore('favorite', () => {
         }
       }
     }
-    setLocalStorageItem('favoriteList', favoriteList.value);
   };
 
   /**
@@ -82,7 +80,6 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const addToDislikeList = (id: number | string) => {
     if (!dislikeList.value.includes(id)) {
       dislikeList.value.push(id);
-      setLocalStorageItem('dislikeList', dislikeList.value);
     }
   };
 
@@ -91,7 +88,6 @@ export const useFavoriteStore = defineStore('favorite', () => {
    */
   const removeFromDislikeList = (id: number | string) => {
     dislikeList.value = dislikeList.value.filter((existingId) => existingId !== id);
-    setLocalStorageItem('dislikeList', dislikeList.value);
   };
 
   /**
@@ -100,8 +96,7 @@ export const useFavoriteStore = defineStore('favorite', () => {
   const initializeFavoriteList = async () => {
     const { useUserStore } = await import('./user');
     const userStore = useUserStore();
-    const localFavoriteList = localStorage.getItem('favoriteList');
-    const localList: number[] = localFavoriteList ? JSON.parse(localFavoriteList) : [];
+    const localList = [...favoriteList.value];
 
     if (userStore.user && userStore.user.userId) {
       try {
@@ -120,8 +115,6 @@ export const useFavoriteStore = defineStore('favorite', () => {
     } else {
       favoriteList.value = localList;
     }
-
-    setLocalStorageItem('favoriteList', favoriteList.value);
   };
 
   /**
@@ -156,4 +149,10 @@ export const useFavoriteStore = defineStore('favorite', () => {
     isFavorite,
     isDisliked
   };
+}, {
+  persist: {
+    key: 'favorite-store',
+    storage: localStorage,
+    pick: ['favoriteList', 'dislikeList']
+  }
 });
