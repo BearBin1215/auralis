@@ -42,6 +42,8 @@ interface BootstrapAudio {
   positionSecs?: number;
   durationSecs?: number;
   url?: string | null;
+  /** 内核当前音量；null/缺省表示本次进程内还没设置过（冷启动）。 */
+  volume?: number | null;
 }
 
 interface BootstrapSnapshot {
@@ -232,6 +234,18 @@ class AudioService {
     this.volumeValue = Number.isFinite(parsedVolume)
       ? Math.max(0, Math.min(1, parsedVolume))
       : 1;
+
+    // 界面重建（后台策略销毁过）时以内核音量为准：后台快捷键可能已经改过它。
+    // 冷启动内核还没有音量，把持久化值推过去，后台快捷键才能从保存值开始调。
+    const kernelVolume = readBootstrap().audio?.volume;
+    if (typeof kernelVolume === 'number') {
+      this.volumeValue = Math.max(0, Math.min(1, kernelVolume));
+      localStorage.setItem('volume', this.volumeValue.toString());
+    } else {
+      invoke('audio_set_volume', { volume: this.volumeValue }).catch((error) => {
+        console.warn('初始化内核音量失败:', error);
+      });
+    }
 
     // 只记录上次选择的输出设备，不主动切换（内核默认设备即可）
     this.currentSinkId = localStorage.getItem('audioOutputDeviceId') || 'default';

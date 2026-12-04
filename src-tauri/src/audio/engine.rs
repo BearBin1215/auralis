@@ -67,6 +67,8 @@ struct Snapshot {
     duration_secs: f64,
     rate: f32,
     url: Option<String>,
+    /// 渲染层/后台快捷键下发过的音量；`None` 表示本次进程内还没设置过。
+    volume: Option<f32>,
 }
 
 enum Cmd {
@@ -200,9 +202,19 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
         if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(Cmd::SetVolume(volume.clamp(0.0, 1.0)));
+            let _ = tx.send(Cmd::SetVolume(volume));
         }
+        // 快照在调用侧同步更新：遥控页/快捷键改完音量立刻读状态时不必等音频线程处理命令。
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.volume = Some(volume);
+        }
+    }
+
+    /// 当前内核音量；`None` 表示本次进程内还没设置过（界面可接管初始值）。
+    pub fn volume(&self) -> Option<f32> {
+        self.snap.lock().ok().and_then(|snap| snap.volume)
     }
 
     pub fn set_rate(&self, rate: f32) -> Result<(), String> {
@@ -252,6 +264,7 @@ impl AudioEngine {
             "durationSecs": snap.duration_secs,
             "rate": snap.rate,
             "url": snap.url,
+            "volume": snap.volume,
         })
     }
 }
@@ -500,8 +513,11 @@ impl Worker {
         self.paused = false;
         self.ended = true;
         if let Ok(mut snap) = self.snap.lock() {
+            // 停播重置其余字段，但音量是进程级设置，不清掉（否则后台快捷键的调整丢失）。
+            let volume = snap.volume;
             *snap = Snapshot {
                 rate: self.rate,
+                volume,
                 ..Snapshot::default()
             };
         }

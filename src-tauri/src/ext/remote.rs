@@ -44,13 +44,6 @@ const REBIND_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50
 /// 手机端控制页。编进二进制而不是运行时读安装包，避免资源路径在不同安装形态下不一致。
 const PAGE_HTML: &str = include_str!("../../assets/remote-control.html");
 
-/// 远程页最后设置过的音量。
-///
-/// 内核 `status()` 不带音量字段、渲染层音量只存在 localStorage，Rust 侧读不到桌面端当前值；
-/// 这里只能记住「远程页调过的音量」用于回显，初始 1.0。已知缺口：桌面端拖音量后手机页
-/// 不会立刻同步，等内核 `status()` 增加 volume 字段后可以删掉这个静态变量。
-static LAST_VOLUME: OnceLock<Mutex<f32>> = OnceLock::new();
-
 /// 当前运行中的服务。改配置时先 abort 旧任务再按新配置起，任务句柄由 Tauri 运行时持有。
 static SERVER: OnceLock<Mutex<Option<Running>>> = OnceLock::new();
 
@@ -62,20 +55,6 @@ struct Running {
 
 fn server_slot() -> &'static Mutex<Option<Running>> {
     SERVER.get_or_init(|| Mutex::new(None))
-}
-
-fn last_volume() -> f32 {
-    LAST_VOLUME
-        .get_or_init(|| Mutex::new(1.0))
-        .lock()
-        .map(|volume| *volume)
-        .unwrap_or(1.0)
-}
-
-fn remember_volume(volume: f32) {
-    if let Ok(mut slot) = LAST_VOLUME.get_or_init(|| Mutex::new(1.0)).lock() {
-        *slot = volume.clamp(0.0, 1.0);
-    }
 }
 
 /// 远程控制配置（只取本模块关心的三个字段）。
@@ -462,7 +441,14 @@ fn build_state(app: &AppHandle) -> Value {
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
 
-    state_from_parts(song.as_ref(), &kernel, queue_length, last_volume())
+    // 内核快照记录桌面端（滑块/后台快捷键）与远程页设置过的音量。
+    let volume = kernel
+        .get("volume")
+        .and_then(Value::as_f64)
+        .map(|volume| volume as f32)
+        .unwrap_or(1.0);
+
+    state_from_parts(song.as_ref(), &kernel, queue_length, volume)
 }
 
 /// 把各来源拼成手机端状态 JSON。纯函数，单测直接覆盖字段映射与缺省容错。
@@ -600,7 +586,6 @@ fn apply_action(app: &AppHandle, action: &ControlAction) -> Result<(), String> {
         ControlAction::Volume(volume) => {
             let engine = audio_engine(app)?;
             engine.set_volume(*volume);
-            remember_volume(*volume);
             Ok(())
         }
     }

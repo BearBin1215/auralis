@@ -628,6 +628,10 @@ export const usePlayerCoreStore = defineStore(
         : [];
       const hasKernelTrack = !!kernelAudio.url;
 
+      // 后台快捷键可能已在内核里调过音量（audioService 构造时已对齐内核并回写本地），
+      // 滑块以对齐后的值为准，避免下一次调音量把内核值顶掉。
+      volume.value = audioService.getVolumeValue();
+
       // Rust 侧队列比 localStorage 新（界面销毁期间后台可能已经切歌）：
       // 索引以 Rust 为准；列表内容对不上时同步覆盖，保证恢复后上一首/下一首和 Rust 一致。
       let targetSong: SongResult | null = null;

@@ -13,12 +13,12 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::audio::AudioEngine;
 use crate::AppState;
 
-/// 把桌面动作（托盘菜单 / 系统媒体键 / 歌词窗控制按钮）分发给渲染层。
+/// 把桌面动作（托盘菜单 / 系统媒体键 / 全局快捷键 / 歌词窗控制按钮）分发给渲染层。
 ///
 /// 渲染层不可用时没有接收者：`destroy` 策略下 WebView 已销毁，`suspend` 策略下
 /// 窗口还在但 JS 被冻结（emit 过去没人接，托盘就会「点了没反应」）。两种情况都走
 /// 内核直控：播放/暂停直接操作内核，上一首/下一首用 [`queue`] 里镜像的播放队列推进
-/// 并自己解析播放地址，其余动作丢弃。
+/// 并自己解析播放地址，音量直接改内核，其余动作丢弃。
 pub fn dispatch_action(app: &AppHandle, action: &str) {
     // 注意不能只判窗口是否存在：suspend 模式保留窗口但挂起渲染，必须一起看挂起标志。
     if crate::webview_ext::renderer_available(app) {
@@ -34,10 +34,28 @@ pub fn dispatch_action(app: &AppHandle, action: &str) {
         // 托盘与 SMTC 用 nextPlay/prevPlay，歌词窗控制按钮用 nexttrack/previoustrack，两者等价。
         "nextPlay" | "nexttrack" => queue::play_relative(app, 1),
         "prevPlay" | "previoustrack" => queue::play_relative(app, -1),
+        "volumeUp" => step_kernel_volume(app, VOLUME_STEP),
+        "volumeDown" => step_kernel_volume(app, -VOLUME_STEP),
         // 收藏依赖渲染层登录态与「是否已收藏」判断，界面不在时做不了，跳过并留一行日志。
         "toggleFavorite" => println!("[desktop] 界面不在，收藏动作需要渲染层状态，跳过"),
         other => println!("[desktop] 界面不在，忽略动作 {other}"),
     }
+}
+
+/// 与渲染层快捷键一致的音量步长。
+const VOLUME_STEP: f32 = 0.1;
+
+/// 界面不在时直接调内核音量；窗口重建后渲染层会以内核快照为准恢复滑块。
+fn step_kernel_volume(app: &AppHandle, step: f32) {
+    let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
+        return;
+    };
+    let next = (engine.volume().unwrap_or(1.0) + step).clamp(0.0, 1.0);
+    engine.set_volume(next);
+    println!(
+        "[desktop] 界面不在，内核音量调整为 {}%",
+        (next * 100.0).round() as i32
+    );
 }
 
 /// 界面不在时用内核直接播放/暂停，并同步托盘状态。
