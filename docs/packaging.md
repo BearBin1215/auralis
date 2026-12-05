@@ -5,7 +5,7 @@
 ## 环境
 
 - Windows 10 1809+，WebView2 运行时（Win11 自带）
-- Node 20+、pnpm 11
+- Node 22.12+、pnpm 11
 - Rust stable（MSVC 工具链，`rust-toolchain.toml` 已锁定）+ Visual Studio 生成工具（MSVC / Windows SDK）
 - NSIS 3.13（本机离线工具链，见下）
 

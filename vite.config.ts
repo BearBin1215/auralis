@@ -14,7 +14,6 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': RENDERER,
-      '@renderer': RENDERER,
       '@i18n': resolve(import.meta.dirname, 'src/i18n'),
       '@shared': resolve(import.meta.dirname, 'src/shared')
     }
@@ -46,9 +45,7 @@ export default defineConfig({
   },
   envPrefix: ['VITE_', 'TAURI_ENV_*'],
   build: {
-    target: 'chrome110',
     outDir: resolve(import.meta.dirname, 'dist'),
-    emptyOutDir: true,
-    sourcemap: false
+    emptyOutDir: true
   }
 });

@@ -1,6 +1,6 @@
 # 对上游渲染层的改动（补丁清单）
 
-> 状态：现行｜最后核验：2026-12-04｜取代：—
+> 状态：现行｜最后核验：2026-12-05｜取代：—
 >
 > `src/renderer`、`src/i18n`、`src/shared` 来自上游 v5.1.0（MIT）。下面是按功能分组的改动；
 > 每处在代码里都有 `AMP-PATCH` 注释，逐条细节用 `git log` 查本仓库历史。
@@ -50,6 +50,11 @@
 
 - `src-tauri/assets/preload_shim.js`：把 Electron 的 `ipcRenderer`（send/invoke/on/sendSync）映射到 Tauri 命令与事件；
   统一注入用户配置与 bootstrap 快照；失败时把错误抛出（脱敏后上报），不再静默返回 null。
+
+## 6. 依赖升级适配
+
+- vue-router 5：全局前置守卫从 `next()` 回调改为返回值写法（`next()` 已弃用，运行时会告警）。
+- vue-tsc 3：`v-for` 遍历 `any` 时索引推导为 `string | number`，`views/search/SearchResult.vue` 用 `Number(index)` 收敛，`layout/components/AppMenu.vue` 的 `isChecked` / `iconStyle` 参数放宽为 `number | string`。
 
 ## 同步上游的做法
 

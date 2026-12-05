@@ -77,11 +77,11 @@ watch(
 
 const { t } = useI18n();
 
-const isChecked = (index: number) => {
+const isChecked = (index: number | string) => {
   return path.value === props.menus[index].path;
 };
 
-const iconStyle = (index: number) => {
+const iconStyle = (index: number | string) => {
   const style = {
     fontSize: props.size,
     color: isChecked(index) ? props.selectColor : props.color

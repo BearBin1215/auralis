@@ -29,7 +29,7 @@
 
 ## 从源码构建
 
-需要 Node 20+、pnpm 11、Rust stable（MSVC 工具链）、WebView2。
+需要 Node 22.12+、pnpm 11、Rust stable（MSVC 工具链）、WebView2。
 
 ```bash
 pnpm install

@@ -57,24 +57,21 @@ const router = createRouter({
 });
 
 // 添加全局前置守卫
-router.beforeEach((to, _, next) => {
+router.beforeEach((to) => {
   const settingsStore = getSettingsStore();
 
   // 如果是迷你模式
   if (settingsStore.isMiniMode) {
     // 只允许访问 /mini 路由
-    if (to.path === '/mini') {
-      next();
-    } else {
-      next(false); // 阻止导航
-    }
-  } else if (to.path === '/mini') {
-    // 如果不是迷你模式但想访问 /mini 路由，重定向到首页
-    next('/');
-  } else {
-    // 其他情况正常导航
-    next();
+    return to.path === '/mini';
   }
+
+  // 如果不是迷你模式但想访问 /mini 路由，重定向到首页
+  if (to.path === '/mini') {
+    return '/';
+  }
+
+  return true;
 });
 
 // 添加全局后置钩子，记录页面访问

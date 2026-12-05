@@ -1,4 +1,9 @@
 allowBuilds:
   '@parcel/watcher': true
-  esbuild: true
-  vue-demi: true
+minimumReleaseAgeExclude:
+  - '@volar/language-core@2.4.32'
+  - '@volar/language-service@2.4.32'
+  - '@volar/source-map@2.4.32'
+  - '@volar/typescript@2.4.32'
+  - '@vue/language-core@3.4.0'
+  - vue-tsc@3.4.0

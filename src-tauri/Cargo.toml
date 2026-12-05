@@ -40,9 +40,6 @@ rfd = { version = "0.15", default-features = false }
 # 扫码登录二维码：NCM 的 Rust 版只返回登录 URL，不生成二维码图片，这里自己画
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
-[profile.dev]
-incremental = true
-
 [profile.release]
 codegen-units = 1
 lto = true
