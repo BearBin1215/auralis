@@ -17,7 +17,18 @@
 
 - `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断。
 - `hooks/MusicHook.ts`：切歌、歌词推送、媒体会话元数据接内核状态；缺字段按可选处理。
-- `views/lyric/index.vue`：歌词窗自己轮询内核进度（`lrcTimeArray` 按秒比较），主窗口销毁后仍继续滚动。
+- `views/lyric/index.vue`：歌词窗自己轮询内核进度（`lrcTimeArray` 按秒比较），主窗口销毁后仍继续滚动；
+  主界面不在时按 `lyric:state` 的当前曲目自己取歌词（后台打开歌词窗、后台切歌都能加载）。
+- `services/lyricLoader.ts`（新增）：歌词取用与解析（磁盘缓存 / 本地 API、逐字歌词、翻译行对齐），
+  主窗口 `loadLrc` 与桌面歌词窗共用，避免两套解析规则走样。
+- `services/queueMirror.ts`：镜像队列时保留未过期的在线播放地址（自定义 API / 外挂直链 / 缓存地址），
+  并同步 `sources`（已启用外挂音源），供 Rust 后台切歌兜底解析。
+- `store/modules/sleepTimer.ts`：设置/取消/曲数变化时把定时状态同步给 Rust（`sleep-timer:sync`），
+  界面不在时由 Rust 到点暂停。
+- `services/favoriteMirror.ts`（新增）：收藏集合与登录态同步给 Rust；界面重建时取回后台收藏变更。
+- `services/backgroundHistory.ts`（新增）：把后台切歌期间记下的歌曲合并进本地听歌历史。
+- `App.vue`：启动时合并后台收藏变更与后台播放记录、同步持久化的定时关闭；桌面歌词窗忽略
+  迷你模式事件（否则歌词页会被导航到迷你播放器）。
 - `services/queueMirror.ts`：把队列/索引/音质/cookie/播放模式/FM 标记同步给 Rust，供托盘与后台连播使用。
 - `store/modules/playerCore.ts`：`isFmPlaying` 加入持久化，界面重建后后台仍知道在放私人 FM。
 

@@ -4,12 +4,12 @@ import { createDiscreteApi } from 'naive-ui';
 import i18n from '@/../i18n/renderer';
 import { getMusicLrc, getMusicUrl, getParsingMusicUrl } from '@/api/music';
 import { playbackRequestManager } from '@/services/playbackRequestManager';
+import { parseLyricDocument, parseLyricSection } from '@/services/lyricLoader';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
-import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
+import type { ILyric, SongResult } from '@/types/music';
 import { getImgUrl, isElectron } from '@/utils';
 import { getImageLinearBackground } from '@/utils/linearColor';
 import { isLocalPlaybackUrl } from '@/utils/playerUtils';
-import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
 
 const { message } = createDiscreteApi(['message']);
 
@@ -248,48 +248,12 @@ export const useSongUrl = () => {
 };
 
 /**
- * 使用新的yrcParser解析歌词（独立函数）
+ * 使用新的 yrcParser 解析歌词（独立函数）
+ *
+ * 解析实现放在 `services/lyricLoader.ts`：桌面歌词窗在后台自取歌词时用的是同一份，
+ * 逐字歌词与翻译行对齐的规则不会两边走样。
  */
-const parseLyrics = (lyricsString: string): { lyrics: ILyricText[]; times: number[] } => {
-  if (!lyricsString || typeof lyricsString !== 'string') {
-    return { lyrics: [], times: [] };
-  }
-
-  try {
-    const parseResult = parseYrcLyrics(lyricsString);
-
-    if (!parseResult.success) {
-      console.error('歌词解析失败:', parseResult.error.message);
-      return { lyrics: [], times: [] };
-    }
-
-    const { lyrics: parsedLyrics } = parseResult.data;
-    const lyrics: ILyricText[] = [];
-    const times: number[] = [];
-
-    for (const line of parsedLyrics) {
-      // 检查是否有逐字歌词
-      const hasWords = line.words && line.words.length > 0;
-
-      lyrics.push({
-        text: line.fullText,
-        trText: '', // 翻译文本稍后处理
-        words: hasWords ? (line.words as IWordData[]) : undefined,
-        hasWordByWord: hasWords,
-        startTime: line.startTime,
-        duration: line.duration
-      });
-
-      // 时间数组使用秒为单位（与原有逻辑保持一致）
-      times.push(line.startTime / 1000);
-    }
-
-    return { lyrics, times };
-  } catch (error) {
-    console.error('解析歌词时发生错误:', error);
-    return { lyrics: [], times: [] };
-  }
-};
+const parseLyrics = parseLyricSection;
 
 /**
  * 加载歌词（独立函数）
@@ -318,72 +282,7 @@ export const loadLrc = async (id: string | number): Promise<ILyric> => {
       }
     }
 
-    const data = lyricData ?? {};
-    const { lyrics, times } = parseLyrics(data?.yrc?.lyric || data?.lrc?.lyric);
-
-    // 检查是否有逐字歌词
-    let hasWordByWord = false;
-    for (const lyric of lyrics) {
-      if (lyric.hasWordByWord) {
-        hasWordByWord = true;
-        break;
-      }
-    }
-
-    if (data.tlyric && data.tlyric.lyric) {
-      const { lyrics: tLyrics } = parseLyrics(data.tlyric.lyric);
-
-      // 按索引顺序一一对应翻译歌词
-      if (tLyrics.length === lyrics.length) {
-        // 数量相同，直接按索引对应
-        lyrics.forEach((item, index) => {
-          item.trText = item.text && tLyrics[index] ? tLyrics[index].text : '';
-        });
-      } else {
-        // 数量不同，构建时间戳映射并尝试匹配
-        const tLyricMap = new Map<number, string>();
-        tLyrics.forEach((lyric) => {
-          if (lyric.text && lyric.startTime !== undefined) {
-            const timeInSeconds = lyric.startTime / 1000;
-            tLyricMap.set(timeInSeconds, lyric.text);
-          }
-        });
-
-        // 为每句歌词查找最接近的翻译
-        lyrics.forEach((item, index) => {
-          if (!item.text) {
-            item.trText = '';
-            return;
-          }
-
-          const currentTime = times[index];
-          let closestTime = -1;
-          let minDiff = 2.0; // 最大允许差异2秒
-
-          // 查找最接近的时间戳
-          for (const [tTime] of tLyricMap.entries()) {
-            const diff = Math.abs(tTime - currentTime);
-            if (diff < minDiff) {
-              minDiff = diff;
-              closestTime = tTime;
-            }
-          }
-
-          item.trText = closestTime !== -1 ? tLyricMap.get(closestTime) || '' : '';
-        });
-      }
-    } else {
-      // 没有翻译歌词，清空 trText
-      lyrics.forEach((item) => {
-        item.trText = '';
-      });
-    }
-
-    return {
-      lrcTimeArray: times,
-      lrcArray: lyrics,
-      hasWordByWord
-    };
+    return parseLyricDocument(lyricData ?? {});
   } catch (err) {
     console.error('Error loading lyrics:', err);
     return {

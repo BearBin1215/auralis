@@ -37,6 +37,10 @@
 - **播放**：渲染层 `audio_play` → 内核线程建解码链 → 进度事件 `audio:event` 回流 → 渲染层/歌词窗更新。
 - **后台续播**：内核检出「播完/异常中止」→ `handle_track_end` 按播放模式与 FM 标记决定重播、顺序推进、停止或向本地 API 取下一首 FM → 更新托盘与 SMTC。
 - **窗口重建**：建窗时把内核状态、队列快照、配置注入初始化脚本（`__AMP_BOOTSTRAP__`），渲染层据此接管正在播放的内核，而不是从 0 重放。
+- **后台能力兜底**：界面销毁/挂起期间，定时关闭（`desktop/sleep_timer.rs`）、收藏（`desktop/favorite.rs`）、
+  听歌历史（`desktop/play_history.rs`）与输出设备监测（`desktop/device_watch.rs`）由 Rust 接管；
+  渲染层通过 `sleep-timer:sync` / `favorite:sync` / `queue:sync` 同步镜像，界面重建时用
+  `favorite:take-changes` / `background-history:take` 取回变更并合并。
 - **本地 API**：`ncm-api-rs` 以 axum 形式跑在 `127.0.0.1:<api_port>`，端口占用时顺延；全部占用时应用照常启动，只是在线功能不可用。
 
 ## 安全边界

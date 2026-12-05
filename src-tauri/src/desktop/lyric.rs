@@ -18,7 +18,7 @@ use tauri::{
     WebviewWindowBuilder, WindowEvent,
 };
 
-use super::queue;
+use super::{favorite, play_history, queue, sleep_timer};
 use crate::ipc_util;
 use crate::{AppState, MAIN_LABEL};
 
@@ -181,6 +181,12 @@ pub fn handle_send(app: &AppHandle, _state: &AppState, channel: &str, args: &Val
         // 队列镜像借道歌词域：main.rs 的兜底链只调 lyric/media/ext/source，
         // 不允许改 main.rs，所以 queue:sync 在这里转交给 queue 模块。
         "queue:sync" => queue::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null)),
+        // 后台定时关闭的镜像：界面不在时由 Rust 到点暂停内核。
+        "sleep-timer:sync" => {
+            sleep_timer::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null))
+        }
+        // 收藏镜像：界面不在时托盘/快捷键靠它判断当前是否已收藏，并同步回本地列表。
+        "favorite:sync" => favorite::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null)),
         _ => return false,
     }
     true
@@ -189,7 +195,7 @@ pub fn handle_send(app: &AppHandle, _state: &AppState, channel: &str, args: &Val
 /// 处理 `ipcRenderer.invoke` 类通道；返回 `Some` 表示已处理。
 pub fn handle_invoke(
     app: &AppHandle,
-    _state: &AppState,
+    state: &AppState,
     channel: &str,
     _args: &Value,
 ) -> Option<Value> {
@@ -198,8 +204,29 @@ pub fn handle_invoke(
         "lyric:is-open" => Some(json!(is_open(app))),
         // 队列真相：渲染层可主动查询（重建恢复主要靠初始化脚本里的同一份快照）。
         "queue:state" => Some(queue::snapshot(app)),
+        // 歌词窗在后台没有推送来源时，靠它拿「当前在放哪首、需不需要自己取歌词」。
+        "lyric:state" => Some(current_state(app, state)),
+        // 后台收藏变更 / 后台播放记录：界面重建或下次启动时取走并合并。
+        "favorite:take-changes" => Some(favorite::take_changes(app)),
+        "background-history:take" => Some(play_history::take(app)),
         _ => None,
     }
+}
+
+/// 当前歌曲与渲染层状态的轻量快照。
+///
+/// 为什么需要：歌词文本一直是主界面渲染层推给歌词窗的（`sendLyricToWin`）。后台
+/// `destroy` 策略下界面已被销毁、`suspend` 策略下界面被冻结，都没有发送方。歌词窗
+/// 拿这个通道自己判断：当前内核在放哪首、主界面还在不在，不在就自己按歌曲 id 取词。
+fn current_state(app: &AppHandle, state: &AppState) -> Value {
+    let song = state.now_playing.lock().ok().and_then(|slot| slot.clone());
+    let playing = state.playing.lock().map(|p| *p).unwrap_or(false);
+    json!({
+        "song": song,
+        "playing": playing,
+        // 主界面可用时歌词由它推送（带译文/修正），歌词窗不要重复取。
+        "rendererAvailable": crate::webview_ext::renderer_available(app),
+    })
 }
 
 /// 歌词页面加载完成：通知主窗口补发完整歌词，并确保窗口已显示。
@@ -378,12 +405,15 @@ fn drag_end(app: &AppHandle) {
     }
 }
 
-/// 歌词窗控制按钮的回报：主窗口在就原样转给主窗口；不在就直接驱动桌面动作。
+/// 歌词窗控制按钮的回报：主界面渲染层可用就原样转给主窗口；不可用就直接驱动桌面动作。
+///
+/// 注意不能只判主窗口是否存在：`suspend` 策略保留窗口但冻结 JS，事件发过去没人接，
+/// 表现就是歌词窗的上一首/下一首/播放暂停在后台点了没反应。
 fn control_back(app: &AppHandle, args: &Value) {
     let Some(command) = ipc_util::str_at(args, 0) else {
         return;
     };
-    if app.get_webview_window(MAIN_LABEL).is_some() {
+    if crate::webview_ext::renderer_available(app) {
         ipc_util::emit_to(app, MAIN_LABEL, "lyric-control-back", json!(command));
         return;
     }

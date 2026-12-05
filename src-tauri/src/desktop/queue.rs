@@ -43,6 +43,11 @@ struct QueueSnapshot {
     mode: u8,
     /// 是否正在播私人 FM（`playerCore.isFmPlaying`）：队列只有 1 首，播完要再取一首。
     is_fm: bool,
+    /// 渲染层启用的外挂音源名单（`set.enabledMusicSources`）。
+    ///
+    /// `None` 表示老快照没有这个字段，按默认平台兜底；`Some([])` 表示用户全关了，
+    /// 后台不再尝试外挂解析。
+    sources: Option<Vec<String>>,
 }
 
 /// 后台播完一首后要做什么。
@@ -153,6 +158,16 @@ fn parse_payload(payload: &Value) -> QueueSnapshot {
         .get("isFm")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // 外挂音源开关：没这个字段（旧快照）和空数组含义不同，必须区分。
+    let sources = payload
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        });
 
     QueueSnapshot {
         songs,
@@ -161,6 +176,7 @@ fn parse_payload(payload: &Value) -> QueueSnapshot {
         cookie,
         mode,
         is_fm,
+        sources,
     }
 }
 
@@ -182,6 +198,16 @@ pub fn handle_track_end(app: &AppHandle) {
             return;
         }
     };
+    // 「播放列表结束」定时：放到最后一首就停，不再回绕。
+    if super::sleep_timer::blocks_playlist_end(
+        app,
+        snapshot.index,
+        snapshot.songs.len(),
+        snapshot.mode,
+        snapshot.is_fm,
+    ) {
+        return;
+    }
     match next_action(
         snapshot.mode,
         snapshot.index,
@@ -236,27 +262,74 @@ fn netease_id(song: &Value) -> Option<u64> {
     }
 }
 
-/// 本地文件直接交给内核，在线曲目重新获取播放地址。
+/// 后台解析一首歌的播放地址。
+///
+/// 顺序与渲染层 `getSongUrl` 的兜底链路对齐：
+/// 1. 本地文件直接交给内核；
+/// 2. 网易云曲目走本地 API 重新取址（优先，签名链接有时效）；
+/// 3. 官方取不到时用快照里未过期的在线地址（自定义 API / 已解析的外挂直链、缓存地址）；
+/// 4. 还没有就按启用的外挂平台再找一遍（酷我 / 咪咕 / 酷狗）。
 fn resolve_queue_song_url(
     song: &Value,
     api_port: u16,
     level: &str,
     cookie: Option<&str>,
+    sources: Option<&[String]>,
 ) -> Result<String, String> {
-    if let Some(url) = song
-        .get("playMusicUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-    {
-        let is_local_url = url.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("local") || scheme.eq_ignore_ascii_case("file")
-        });
-        if is_local_url && matches!(classify_source(url), Ok(SourceSpec::Local { .. })) {
-            return Ok(url.to_owned());
-        }
+    if let Some(url) = local_play_url(song) {
+        return Ok(url);
     }
-    let id = netease_id(song).ok_or_else(|| "没有本地文件地址或网易云 ID".to_string())?;
-    resolve_song_url(api_port, id, level, cookie)
+
+    // 网易云曲目优先重新取址：签名链接有时效，镜像里的旧地址可能已经失效；
+    // 官方取不到（版权/下架）时再退回镜像地址与外挂解析（自定义 API 的地址在这里）。
+    let last_error = if let Some(id) = netease_id(song) {
+        match resolve_song_url(api_port, id, level, cookie) {
+            Ok(url) => return Ok(url),
+            Err(err) => {
+                eprintln!("[queue] 网易云取址失败 id={id}: {err}，尝试镜像地址/外挂音源");
+                err
+            }
+        }
+    } else {
+        "没有本地文件地址或网易云 ID".to_string()
+    };
+
+    if let Some(url) = reusable_play_url(song) {
+        return Ok(url);
+    }
+    if let Some(url) = crate::source::resolve_for_song(song, sources) {
+        return Ok(url);
+    }
+    Err(last_error)
+}
+
+/// 本地文件地址（`local://` / `file://`）。
+fn local_play_url(song: &Value) -> Option<String> {
+    let url = song.get("playMusicUrl")?.as_str()?.trim();
+    let is_local_url = url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("local") || scheme.eq_ignore_ascii_case("file")
+    });
+    if is_local_url && matches!(classify_source(url), Ok(SourceSpec::Local { .. })) {
+        return Some(url.to_owned());
+    }
+    None
+}
+
+/// 快照里还没过期的在线地址。
+///
+/// 渲染层只在 `expiredAt` 还没到时才把地址同步过来（自定义 API / 外挂直链 / 缓存地址
+/// 都可能出现在这里）；过期后必须重新解析，避免拿一条签名失效的链接去播放。
+fn reusable_play_url(song: &Value) -> Option<String> {
+    let url = song.get("playMusicUrl")?.as_str()?.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let expired_at = song.get("expiredAt").and_then(Value::as_i64)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0);
+    (expired_at > now).then(|| url.to_string())
 }
 
 /// 后台推进一首：`delta = 1` 下一首，`delta = -1` 上一首。
@@ -272,6 +345,18 @@ pub fn play_relative(app: &AppHandle, delta: i32) {
     };
     if snapshot.songs.is_empty() {
         println!("[queue] 队列为空，界面不在时跳过切歌");
+        return;
+    }
+    // 「播放列表结束」定时：在最后一首上点下一首也按结束处理，不再回绕。
+    if delta > 0
+        && super::sleep_timer::blocks_playlist_end(
+            app,
+            snapshot.index,
+            snapshot.songs.len(),
+            snapshot.mode,
+            snapshot.is_fm,
+        )
+    {
         return;
     }
 
@@ -323,12 +408,18 @@ fn run_replay(app: AppHandle, snapshot: QueueSnapshot) {
     let index = snapshot.index.min(snapshot.songs.len() - 1);
     let song = snapshot.songs[index].clone();
 
-    match resolve_queue_song_url(&song, api_port, &level, snapshot.cookie.as_deref())
-        .and_then(|url| engine.play(&url, 0.0))
+    match resolve_queue_song_url(
+        &song,
+        api_port,
+        &level,
+        snapshot.cookie.as_deref(),
+        snapshot.sources.as_deref(),
+    )
+    .and_then(|url| engine.play(&url, 0.0))
     {
         Ok(_) => {
             println!("[queue] 后台重播成功 index={index} id={}", song["id"]);
-            commit(app, index, song);
+            commit(app, index, song, false);
         }
         Err(err) => {
             eprintln!("[queue] 重播失败 index={index}: {err}，改走顺序下一首");
@@ -350,11 +441,17 @@ fn play_candidates(app: AppHandle, snapshot: &QueueSnapshot, candidates: Vec<usi
 
     for candidate in candidates {
         let song = &snapshot.songs[candidate];
-        match resolve_queue_song_url(song, api_port, &level, snapshot.cookie.as_deref())
-            .and_then(|url| engine.play(&url, 0.0))
+        match resolve_queue_song_url(
+            song,
+            api_port,
+            &level,
+            snapshot.cookie.as_deref(),
+            snapshot.sources.as_deref(),
+        )
+        .and_then(|url| engine.play(&url, 0.0))
         {
             Ok(_) => {
-                commit(app, candidate, song.clone());
+                commit(app, candidate, song.clone(), true);
                 println!(
                     "[queue] 后台切歌成功 index={candidate} id={} name={}",
                     song["id"],
@@ -421,7 +518,7 @@ fn run_fm(app: AppHandle, snapshot: QueueSnapshot) {
                 // 队列替换成这一首：界面重建时渲染层按 Rust 队列恢复，列表里就只有这首 FM 歌，
                 // 不会出现「FM 歌混进旧列表」的错位。
                 replace_queue_with_single(&song);
-                commit(app, 0, song);
+                commit(app, 0, song, true);
                 println!("[queue] 私人 FM 切歌成功 id={id}");
             }
             Err(err) => mark_stopped(&app, &format!("私人 FM 内核播放失败 id={id}: {err}")),
@@ -550,9 +647,17 @@ fn mark_stopped(app: &AppHandle, reason: &str) {
 }
 
 /// 切歌成功后更新队列索引与对外状态，并刷新托盘菜单。
-fn commit(app: AppHandle, index: usize, song: Value) {
+///
+/// `counts_as_track_change`：单曲循环的重播不算「换了一首」（渲染层的
+/// `handleSongChange` 也只在 `_nextPlay` 里调用），否则「播放 N 首后关闭」会被重播
+/// 提前消耗掉。
+fn commit(app: AppHandle, index: usize, song: Value, counts_as_track_change: bool) {
     if let Ok(mut slot) = queue_state().lock() {
         slot.index = index;
+    }
+    if counts_as_track_change {
+        // 后台切到的歌补记进听歌历史（界面重建/下次启动时合并）。
+        super::play_history::record(&app, &song);
     }
     let state = app.state::<AppState>();
     if let Ok(mut slot) = state.now_playing.lock() {
@@ -563,6 +668,10 @@ fn commit(app: AppHandle, index: usize, song: Value) {
     }
     // SMTC 线程每 400ms 轮询 now_playing，会自己把新歌带到系统媒体卡片上。
     desktop::tray::refresh(&app);
+    if counts_as_track_change {
+        // 「按歌曲数」定时：后台每次切歌递减，减到 0 暂停（与渲染层语义一致）。
+        super::sleep_timer::on_background_track_changed(&app);
+    }
 }
 
 /// 调本地 NCM API 解播放地址：`GET /song/url/v1?id=<id>&level=<level>[&cookie=...]`。
@@ -726,7 +835,7 @@ mod tests {
             ]
         }));
         let resolve =
-            |index: usize| resolve_queue_song_url(&snapshot.songs[index], 0, "higher", None);
+            |index: usize| resolve_queue_song_url(&snapshot.songs[index], 0, "higher", None, None);
         assert_eq!(resolve(0).unwrap(), local_url);
         assert_eq!(resolve(1).unwrap(), file_url);
         assert!(resolve(2).is_err());
@@ -814,5 +923,29 @@ mod tests {
         assert!(!redacted.contains("MUSIC_U"), "cookie 没被抹掉: {redacted}");
         assert!(redacted.contains("<redacted>"));
         assert!(redacted.contains("timed out"));
+    }
+
+    /// 镜像地址只在未过期时可用：过期/没有过期时间/非 http(s) 都要回落到重新解析。
+    #[test]
+    fn reusable_play_url_requires_unexpired_http_link() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("系统时间异常")
+            .as_millis() as i64;
+
+        let fresh = json!({ "playMusicUrl": "https://cdn/x.mp3", "expiredAt": now + 60_000 });
+        assert_eq!(
+            reusable_play_url(&fresh).as_deref(),
+            Some("https://cdn/x.mp3")
+        );
+
+        let expired = json!({ "playMusicUrl": "https://cdn/x.mp3", "expiredAt": now - 1 });
+        assert!(reusable_play_url(&expired).is_none());
+
+        let no_expiry = json!({ "playMusicUrl": "https://cdn/x.mp3" });
+        assert!(reusable_play_url(&no_expiry).is_none());
+
+        let local = json!({ "playMusicUrl": "local:///C:/a.mp3", "expiredAt": now + 1 });
+        assert!(reusable_play_url(&local).is_none());
     }
 }

@@ -165,6 +165,10 @@ fn worker_loop(app: AppHandle, receiver: Arc<Mutex<Receiver<Job>>>) {
                     "filename": job.filename,
                 }),
             );
+            // 界面不在时事件没有接收者：用托盘提示兜一条，避免下完了完全没反馈。
+            if !crate::webview_ext::renderer_available(&app) {
+                crate::ext::system::notify(&app, "下载失败", &job.filename);
+            }
         }
         release_pending(&job.filename);
     }
@@ -326,6 +330,10 @@ fn run_job(app: &AppHandle, job: &Job) -> Result<(), String> {
             "songInfo": record,
         }),
     );
+    // 界面不在时页面收不到完成事件：托盘提示兜一条，重开下载页仍能对上记录。
+    if !crate::webview_ext::renderer_available(app) {
+        crate::ext::system::notify(app, "下载完成", &song_name);
+    }
     Ok(())
 }
 
@@ -695,11 +703,7 @@ fn write_tags(path: &Path, song: &Value, lyric: &str, cover: Option<(String, Vec
 /// 判断扩展名之前还要拦截假音频：CDN 出错时经常返回 HTTP 200 + HTML 错误页，
 /// 只看状态码和字节数会让错误页通过，改名成 `.flac` 再记进「已下载」。
 /// 因此这里先校验内容——网页、空文件、明确非音频的 Content-Type 直接判失败。
-fn detect_extension(
-    path: &Path,
-    content_type: Option<&str>,
-    kind: &str,
-) -> Result<String, String> {
+fn detect_extension(path: &Path, content_type: Option<&str>, kind: &str) -> Result<String, String> {
     let mut head = [0u8; 64];
     let read = File::open(path)
         .and_then(|mut file| file.read(&mut head))
@@ -723,7 +727,11 @@ fn detect_extension(
         if content_type_is_non_audio(content_type) {
             return Err(format!(
                 "下载内容不是音频文件 (Content-Type: {})",
-                content_type.split(';').next().unwrap_or(content_type).trim()
+                content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or(content_type)
+                    .trim()
             ));
         }
     }
@@ -751,9 +759,7 @@ fn looks_like_markup(head: &[u8]) -> bool {
         .take(16)
         .map(|byte| byte.to_ascii_lowercase())
         .collect();
-    prefix.starts_with(b"<!doctype")
-        || prefix.starts_with(b"<html")
-        || prefix.starts_with(b"<?xml")
+    prefix.starts_with(b"<!doctype") || prefix.starts_with(b"<html") || prefix.starts_with(b"<?xml")
 }
 
 /// Content-Type 是否明确属于「非音频」类别（网页、纯文本、JSON、XML）。
@@ -1407,7 +1413,11 @@ fn latest_downloaded_path(store: &DownloadStore, song_id: i64) -> Option<String>
             .get("downloadTime")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        if best.as_ref().map(|(best_time, _)| time > *best_time).unwrap_or(true) {
+        if best
+            .as_ref()
+            .map(|(best_time, _)| time > *best_time)
+            .unwrap_or(true)
+        {
             best = Some((time, path));
         }
     }
@@ -1565,8 +1575,7 @@ pub fn delete_downloaded(app: &AppHandle, args: &Value) -> Value {
                     .and_then(|other| other.to_str())
                     == Some(name)
             });
-            let same_song =
-                song_id.is_some() && entry.get("id").and_then(Value::as_i64) == song_id;
+            let same_song = song_id.is_some() && entry.get("id").and_then(Value::as_i64) == song_id;
             !(same_file && same_song)
         });
         changed = changed || store.history.len() != before;

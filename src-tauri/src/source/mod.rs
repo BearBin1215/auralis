@@ -196,6 +196,65 @@ pub fn handle_invoke(
     Some(Value::Null)
 }
 
+/// 后台队列用：按歌名/歌手在启用的外挂平台里找一条直链。
+///
+/// 界面销毁后没有渲染层做兜底解析，队列切到「官方接口拿不到地址」的歌时靠这里
+/// 续上。`sources` 为 `None` 表示快照没带开关（旧版本），按默认平台顺序尝试；
+/// `Some([])` 表示用户把所有外挂音源都关了，直接放弃。
+pub fn resolve_for_song(song: &Value, sources: Option<&[String]>) -> Option<String> {
+    let query = query_from(Some(song))?;
+    let order = match sources {
+        None => default_platforms(),
+        Some(names) => enabled_platforms(names),
+    };
+    if order.is_empty() {
+        return None;
+    }
+
+    // 后台切歌是用户点了「下一首」在等，所有平台共用 6 秒预算，超时就放弃，
+    // 免得一个卡住的平台把后台切歌拖到十几秒。
+    let budget = Budget::new(Duration::from_secs(6));
+    for platform in order {
+        if !platform.supported() {
+            continue;
+        }
+        let resolved = match platform {
+            Platform::Migu => migu::resolve(&query, &budget),
+            Platform::Kugou => kugou::resolve(&query, &budget),
+            Platform::Kuwo => kuwo::resolve(&query, &budget),
+            Platform::PyNcmd => None,
+        };
+        if let Some(resolved) = resolved.filter(|item| !item.url.is_empty()) {
+            println!(
+                "[source] 后台解析命中：{} - {}（{}）",
+                query.name,
+                query
+                    .artists
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("未知歌手"),
+                platform.name()
+            );
+            return Some(resolved.url);
+        }
+    }
+    None
+}
+
+/// 把渲染层同步下来的「已启用音源」名单换成平台顺序。
+fn enabled_platforms(names: &[String]) -> Vec<Platform> {
+    let mut order: Vec<Platform> = Vec::new();
+    for name in names {
+        let Some(platform) = Platform::from_name(name) else {
+            continue;
+        };
+        if platform.supported() && !order.contains(&platform) {
+            order.push(platform);
+        }
+    }
+    order
+}
+
 /// 带浏览器 UA、跟随跳转的客户端（搜索与取址都用它）。
 fn http_client() -> Option<&'static reqwest::blocking::Client> {
     static CELL: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
@@ -636,6 +695,24 @@ mod tests {
             platform_order(Some(&messy)),
             vec![Platform::Kuwo, Platform::Migu]
         );
+    }
+
+    #[test]
+    fn enabled_platforms_respects_user_selection() {
+        let names = vec![
+            "kuwo".to_string(),
+            "pyncmd".to_string(),
+            "custom".to_string(),
+            "kuwo".to_string(),
+            "migu".to_string(),
+        ];
+        assert_eq!(
+            enabled_platforms(&names),
+            vec![Platform::Kuwo, Platform::Migu]
+        );
+        // 用户全关（空数组）与只选了 Rust 没有实现的平台：都不解析。
+        assert!(enabled_platforms(&[]).is_empty());
+        assert!(enabled_platforms(&["custom".to_string()]).is_empty());
     }
 
     #[test]

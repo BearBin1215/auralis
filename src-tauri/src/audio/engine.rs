@@ -71,6 +71,8 @@ struct Snapshot {
     volume: Option<f32>,
     /// None 表示本次进程还未恢复输出设备设置。
     device_id: Option<String>,
+    /// 当前输出流实际打开的设备名（后台设备监测拿它和系统默认/现存设备比较）。
+    device_name: Option<String>,
 }
 
 enum Cmd {
@@ -95,6 +97,15 @@ enum Cmd {
         id: String,
         reply: Sender<Result<String, String>>,
     },
+    /// 枚举输出设备（后台设备监测用）。
+    ProbeDefault(Sender<Result<Value, String>>),
+    /// 指定设备是否还在（只在不使用默认设备时才枚举）。
+    CheckDevice {
+        name: String,
+        reply: Sender<Result<bool, String>>,
+    },
+    /// 输出设备消失 / 默认设备变化：在默认设备上重建输出流继续播。
+    RestartOutput(Sender<Result<(), String>>),
 }
 
 /// 渲染层持有的内核句柄。
@@ -251,7 +262,27 @@ impl AudioEngine {
             "url": snap.url,
             "volume": snap.volume,
             "deviceId": snap.device_id,
+            "deviceName": snap.device_name,
         })
+    }
+
+    /// 只读系统默认输出设备的名字（不枚举其它端点，代价小）。
+    pub fn probe_default_device(&self) -> Result<Value, String> {
+        self.request(Cmd::ProbeDefault, Duration::from_secs(5))
+    }
+
+    /// 指定输出设备是否还在（会枚举一次，调用方要控制频率）。
+    pub fn has_output_device(&self, name: &str) -> Result<bool, String> {
+        let name = name.to_string();
+        self.request(
+            move |reply| Cmd::CheckDevice { name, reply },
+            Duration::from_secs(5),
+        )
+    }
+
+    /// 后台检测到当前输出设备没了/默认设备变了：在默认设备上重建输出流并续播。
+    pub fn restart_output(&self) -> Result<(), String> {
+        self.request(Cmd::RestartOutput, Duration::from_secs(30))
     }
 }
 
@@ -356,6 +387,15 @@ impl Worker {
             Cmd::SetDevice { id, reply } => {
                 let result = self.set_device(&id).map(|()| self.sync_device_selection());
                 let _ = reply.send(result);
+            }
+            Cmd::ProbeDefault(reply) => {
+                let _ = reply.send(self.probe_default_device());
+            }
+            Cmd::CheckDevice { name, reply } => {
+                let _ = reply.send(self.output_device_exists(&name));
+            }
+            Cmd::RestartOutput(reply) => {
+                let _ = reply.send(self.restart_output());
             }
         }
     }
@@ -467,8 +507,11 @@ impl Worker {
             stream.config().channel_count(),
             device_name.as_deref().unwrap_or("默认")
         );
-        self.device_name = device_name;
+        self.device_name = device_name.clone();
         self.stream = Some(stream);
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.device_name = device_name;
+        }
         Ok(())
     }
 
@@ -500,13 +543,15 @@ impl Worker {
         self.paused = false;
         self.ended = true;
         if let Ok(mut snap) = self.snap.lock() {
-            // 停播后保留音量和输出设备设置。
+            // 停播后保留音量、输出设备设置与设备名（后台设备监测还要用）。
             let volume = snap.volume;
             let device_id = snap.device_id.take();
+            let device_name = snap.device_name.take();
             *snap = Snapshot {
                 rate: self.rate,
                 volume,
                 device_id,
+                device_name,
                 ..Snapshot::default()
             };
         }
@@ -586,6 +631,80 @@ impl Worker {
         self.open_chain(&url, position, was_paused)?;
         self.update_snapshot(position);
         self.emit_state();
+        Ok(())
+    }
+
+    /// 只读系统默认输出设备名，供后台设备监测比较（不枚举其它端点）。
+    fn probe_default_device(&self) -> Result<Value, String> {
+        Ok(json!({ "defaultName": default_output_label() }))
+    }
+
+    /// 指定设备是否还在。只有用户选了非默认设备时才会走到这里，调用方控制频率。
+    fn output_device_exists(&self, name: &str) -> Result<bool, String> {
+        let devices = output_devices()?;
+        Ok(devices.iter().any(|device| device_label(device) == name))
+    }
+
+    /// 在默认设备上重建输出流并从当前位置续播。
+    ///
+    /// 关键点：先在新流上把解码链完整建好（含 seek），成功后才丢掉旧流。任何一步失败都
+    /// 直接返回错误，旧流原样保留——绝不能出现「设备没换成、播放也停了」。
+    fn restart_output(&mut self) -> Result<(), String> {
+        let Some(url) = self.url.clone() else {
+            return Ok(());
+        };
+        if self.sink.is_none() {
+            return Ok(());
+        }
+        let position = self.position_secs();
+        let was_paused = self.paused;
+
+        let stream = OutputStreamBuilder::open_default_stream()
+            .map_err(|err| format!("重建输出流失败: {err}"))?;
+        let device_name = default_output_label();
+
+        let reader = SourceReader::open_cached(&self.app, &url)?;
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|err| format!("解码器初始化失败: {err}"))?;
+        let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
+        let sample_rate = decoder.sample_rate();
+        let channels = decoder.channels();
+        if position > 0.5 {
+            decoder
+                .try_seek(Duration::from_secs_f64(position))
+                .map_err(|err| format!("跳转失败: {err}"))?;
+        }
+        let eq_source = EqSource::new(decoder, self.eq.clone());
+        let chain: Chain = eq_source.speed(self.rate);
+        let sink = Sink::connect_new(stream.mixer());
+        sink.set_volume(self.volume);
+        sink.append(chain);
+        if was_paused {
+            sink.pause();
+        }
+
+        // 新链已经就绪：从这里开始替换旧输出流，不再有失败分支。
+        self.sink = None;
+        self.stream = Some(stream);
+        self.sink = Some(sink);
+        self.device_id.clear();
+        self.device_name = device_name.clone();
+        self.duration = duration;
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        self.base_secs = position;
+        self.opened_at = Instant::now();
+        self.paused = was_paused;
+        self.ended = false;
+        self.last_progress = Instant::now();
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.device_id = Some("default".into());
+            snap.device_name = device_name;
+        }
+        self.update_snapshot(position);
+        self.emit_state();
+        println!("[audio] 输出设备已重建，从 {position:.1}s 续播");
         Ok(())
     }
 
@@ -788,10 +907,7 @@ fn default_output_label() -> Option<String> {
 /// 保证升级前的选择仍然可用。
 fn resolve_output_device(id: &str) -> Result<rodio::Device, String> {
     let devices = output_devices()?;
-    if let Some(device) = devices
-        .iter()
-        .find(|device| device_label(device) == id)
-    {
+    if let Some(device) = devices.iter().find(|device| device_label(device) == id) {
         return Ok(device.clone());
     }
     if let Ok(index) = id.parse::<usize>() {

@@ -87,6 +87,15 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     // 窗口被销毁再重建）把新界面误判成冻结。
     crate::webview_ext::set_suspended(false);
 
+    // 后台策略可能在迷你模式下把窗口销毁了，而 Rust 的 mini_mode 是进程级的。
+    // 重建出来的是普通窗口，标志必须一起清掉：否则 enter_mini_mode 会早退（迷你按钮
+    // 点了没反应）、save_state 也一直跳过（窗口位置不再记忆），直到重启应用。
+    let state = app.state::<AppState>();
+    state.mini_mode.store(false, Ordering::SeqCst);
+    if let Ok(mut slot) = state.pre_mini.lock() {
+        *slot = None;
+    }
+
     if let Some(saved) = &saved {
         if monitor_contains(app, saved.x, saved.y) {
             let _ = window.set_position(LogicalPosition::new(saved.x, saved.y));

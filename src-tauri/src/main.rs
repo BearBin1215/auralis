@@ -611,6 +611,22 @@ async fn ipc_invoke(
             let playing = state.playing.lock().map(|p| *p).unwrap_or(false);
             json!({ "nowPlaying": song, "playing": playing })
         }
+        // 排障用：模拟「后台输出设备变化」，验证重建输出流能续播、不会打断播放。
+        "debug-restart-output" => {
+            if !debug_ipc_enabled() {
+                json!({ "ok": false, "error": "需要 AMP_DEBUG_IPC=1" })
+            } else if let Some(engine) = window.try_state::<std::sync::Arc<AudioEngine>>() {
+                let engine = engine.inner().clone();
+                tauri::async_runtime::spawn_blocking(move || match engine.restart_output() {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(err) => json!({ "ok": false, "error": err }),
+                })
+                .await
+                .unwrap_or_else(|err| json!({ "ok": false, "error": err.to_string() }))
+            } else {
+                json!({ "ok": false, "error": "音频内核未初始化" })
+            }
+        }
         // shim 包装后的 window.open 走这里：只允许 http/https，用系统浏览器打开。
         "open-external" => {
             let url = args
@@ -826,6 +842,11 @@ fn main() {
             audio::engine::set_end_hook(move || {
                 desktop::queue::handle_track_end(&end_hook_handle);
             });
+
+            // 后台睡眠定时：界面销毁/挂起后到点暂停内核（渲染层通过 sleep-timer:sync 同步）。
+            desktop::sleep_timer::init(&handle);
+            // 后台输出设备监测：界面不在时拔耳机/蓝牙断开，自动在默认设备上重建输出流。
+            desktop::device_watch::init(&handle, audio_engine.clone());
 
             // 系统媒体控制（SMTC）线程，窗口创建后由 window 模块绑定 HWND。
             desktop::smtc::init(&handle, audio_engine.clone());

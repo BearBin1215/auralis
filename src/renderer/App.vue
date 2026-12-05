@@ -22,12 +22,15 @@ import DisclaimerModal from '@/components/common/DisclaimerModal.vue';
 import { usePlayerStore } from '@/store/modules/player';
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
 import { useSettingsStore } from '@/store/modules/settings';
+import { useSleepTimerStore } from '@/store/modules/sleepTimer';
 import { useUserStore } from '@/store/modules/user';
 import { isElectron, isLyricWindow } from '@/utils';
 import { checkLoginStatus } from '@/utils/auth';
 
 import { initAudioListeners, initMusicHook } from './hooks/MusicHook';
 import { audioService } from './services/audioService';
+import { applyBackgroundHistory } from './services/backgroundHistory';
+import { applyBackgroundFavorites, initFavoriteMirror } from './services/favoriteMirror';
 import { initLxMusicRunner } from './services/LxMusicSourceRunner';
 import { initQueueMirror } from './services/queueMirror';
 import { isMobile } from './utils';
@@ -98,6 +101,8 @@ handleSetLanguage(settingsStore.setData.language);
 if (isElectron) {
   window.api.onLanguageChanged(handleSetLanguage);
   window.electron.ipcRenderer.on('mini-mode', (_, value) => {
+    // 桌面歌词窗不参与迷你模式：以前这里会把歌词页导航到 /mini，歌词直接消失。
+    if (isLyricWindow.value) return;
     settingsStore.setMiniMode(value);
     if (value) {
       // 存储当前路由
@@ -157,8 +162,17 @@ onMounted(async () => {
   initMusicHook(playerStore);
   // 队列镜像：界面被后台策略销毁后，托盘/媒体键的上一首、下一首靠它。
   initQueueMirror();
+  // 收藏镜像：后台托盘的收藏动作由 Rust 处理，界面重建时先合并变更再同步回去。
+  if (isElectron) {
+    await applyBackgroundFavorites();
+    initFavoriteMirror();
+  }
   // 初始化播放状态
   await playerStore.initializePlayState();
+  // 后台切歌的听歌历史补记（界面不在时没人调 addMusic）。
+  await applyBackgroundHistory();
+  // 持久化的定时关闭同步给 Rust：界面不在时由它到点暂停。
+  useSleepTimerStore().syncKernelSleepTimer();
 
   // 初始化音频设备变化监听器
   playerCoreStore.initAudioDeviceListener();

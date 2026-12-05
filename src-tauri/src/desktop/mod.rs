@@ -1,6 +1,10 @@
+pub mod device_watch;
+pub mod favorite;
 pub mod lyric;
+pub mod play_history;
 pub mod queue;
 pub mod shortcuts;
+pub mod sleep_timer;
 pub mod smtc;
 pub mod tray;
 pub mod window;
@@ -36,8 +40,9 @@ pub fn dispatch_action(app: &AppHandle, action: &str) {
         "prevPlay" | "previoustrack" => queue::play_relative(app, -1),
         "volumeUp" => step_kernel_volume(app, VOLUME_STEP),
         "volumeDown" => step_kernel_volume(app, -VOLUME_STEP),
-        // 收藏依赖渲染层登录态与「是否已收藏」判断，界面不在时做不了，跳过并留一行日志。
-        "toggleFavorite" => println!("[desktop] 界面不在，收藏动作需要渲染层状态，跳过"),
+        // 收藏依赖渲染层登录态与「是否已收藏」判断；界面不在时由 Rust 维护镜像集合
+        // （渲染层通过 favorite:sync 同步），并直接调本地 API /like。
+        "toggleFavorite" => favorite::toggle(app),
         other => println!("[desktop] 界面不在，忽略动作 {other}"),
     }
 }

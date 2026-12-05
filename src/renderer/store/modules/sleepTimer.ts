@@ -36,6 +36,30 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
   const showSleepTimer = ref(false);
   const timerInterval = ref<number | null>(null);
 
+  /**
+   * 把定时状态同步给 Rust（AMP-PATCH）。
+   *
+   * 界面被后台策略销毁/挂起后，渲染层的 setInterval 不再起作用；Rust 侧持有这份镜像，
+   * 到点由内核暂停。界面可用时仍由这里负责，Rust 不会重复动手。
+   */
+  const syncKernelSleepTimer = () => {
+    const electron = (window as any).electron;
+    if (!electron?.ipcRenderer) return;
+    const timer = sleepTimer.value;
+    const payload: Record<string, unknown> = { type: timer.type };
+    if (timer.type === SleepTimerType.TIME && timer.endTime) {
+      payload.endTime = timer.endTime;
+    }
+    if (timer.type === SleepTimerType.SONGS) {
+      payload.remainingSongs = timer.remainingSongs || 0;
+    }
+    try {
+      electron.ipcRenderer.send('sleep-timer:sync', payload);
+    } catch (error) {
+      console.warn('[sleepTimer] 同步定时状态到内核失败:', error);
+    }
+  };
+
   // ==================== Computed ====================
   const currentSleepTimer = computed(() => sleepTimer.value);
   const hasSleepTimerActive = computed(() => sleepTimer.value.type !== SleepTimerType.NONE);
@@ -79,6 +103,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       checkSleepTimer();
     }, 1000) as unknown as number;
 
+    syncKernelSleepTimer();
     console.log(`设置定时关闭: ${minutes}分钟后`);
     return true;
   };
@@ -103,6 +128,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       remainingSongs: songs
     };
 
+    syncKernelSleepTimer();
     console.log(`设置定时关闭: 再播放${songs}首歌后`);
     return true;
   };
@@ -118,6 +144,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       value: 0
     };
 
+    syncKernelSleepTimer();
     console.log('设置定时关闭: 播放列表结束时');
     return true;
   };
@@ -136,6 +163,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       value: 0
     };
 
+    syncKernelSleepTimer();
     console.log('取消定时关闭');
     return true;
   };
@@ -201,6 +229,9 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
         setTimeout(() => {
           stopPlayback();
         }, 1000);
+      } else {
+        // 后台切歌时 Rust 会自己递减；这里把最新剩余数同步过去，避免两边算错。
+        syncKernelSleepTimer();
       }
     }
 
@@ -248,6 +279,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
     checkSleepTimer,
     stopPlayback,
     handleSongChange,
+    syncKernelSleepTimer,
     setShowSleepTimer
   };
 }, {

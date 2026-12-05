@@ -225,7 +225,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 
 import ThemeColorPanel from '@/components/lyric/ThemeColorPanel.vue';
-import { SongResult } from '@/types/music';
+import { ILyricText, SongResult } from '@/types/music';
 import {
   getCurrentLyricThemeColor,
   loadLyricThemeColor,
@@ -807,7 +807,12 @@ if (import.meta.env.DEV) {
     play: dynamicData.value.isPlay,
     mode: displayMode.value,
     height: containerHeight.value,
-    lastKernelTime
+    lastKernelTime,
+    // 主界面不在时歌词窗自行取词的状态：谁推过、自己取过哪首、内核当前是哪首。
+    song: songKey(staticData.value.playMusic),
+    kernelSong: songKey(kernelSong),
+    hostLyricSongId,
+    selfLoadedSongId
   });
 }
 
@@ -815,6 +820,133 @@ const stopKernelSync = () => {
   if (kernelSyncTimer) {
     window.clearInterval(kernelSyncTimer);
     kernelSyncTimer = null;
+  }
+};
+
+// ===== AMP-PATCH: 主界面不在时歌词窗自己取歌词 =====
+// 歌词文本一直由主界面推来（MusicHook.sendLyricToWin）。后台 `destroy` 策略会销毁界面、
+// `suspend` 策略会冻结界面，两种情况都没有发送方：托盘新开的歌词窗是空的，后台切歌后
+// 歌词窗停在上首。这里按内核当前歌曲自己取一份（与主窗口共用同一套解析），主界面可用
+// 时不动——它推的歌词带译文与修正，更准。
+const SELF_LOAD_DELAY = 800;
+const SONG_POLL_INTERVAL = 1000;
+/** 取歌词失败后的重试间隔：别每秒打一次接口。 */
+const SELF_RETRY_DELAY = 5000;
+/** 主界面推送过歌词的歌曲 id：优先用它的数据。 */
+let hostLyricSongId = '';
+/** 已自行取过歌词的歌曲 id；取失败也记，避免同一首歌反复请求接口。 */
+let selfLoadedSongId = '';
+/** 正在取的歌曲 id：快速切歌时防止同一首并发取两次。 */
+let selfLoadingSongId = '';
+/** 下一次允许重试取歌词的时间戳（网络失败才用得到）。 */
+let selfRetryAt = 0;
+/** 最近一次知道的当前歌曲：先用建窗时的内核快照，之后靠轮询更新。 */
+let kernelSong: any = (window as any).__AMP_BOOTSTRAP__?.nowPlaying || null;
+let kernelSongTimer: number | null = null;
+let startupSelfLoadTimer: number | null = null;
+
+const songKey = (song: any): string =>
+  song && song.id !== undefined && song.id !== null ? String(song.id) : '';
+
+/** 按歌曲 id 自己取歌词并写进 staticData。 */
+const selfLoadLyric = async (song: any) => {
+  const key = songKey(song);
+  if (
+    !key ||
+    key === hostLyricSongId ||
+    key === selfLoadingSongId ||
+    key === selfLoadedSongId ||
+    Date.now() < selfRetryAt
+  ) {
+    return;
+  }
+  selfLoadingSongId = key;
+
+  // 只有真正拿到结果（包括接口明确返回「无歌词」）才记「取过了」；
+  // 网络异常留给下一次轮询重试。
+  let applied = false;
+
+  try {
+    const numericId = Number(song.id);
+    let lyric: { lrcArray: ILyricText[]; lrcTimeArray: number[] };
+    if (Number.isFinite(numericId)) {
+      const { loadLyricText } = await import('@/services/lyricLoader');
+      lyric = await loadLyricText(numericId);
+    } else {
+      // 本地/外挂音源的 id 不是数字，没有可取的在线歌词。
+      lyric = { lrcArray: [], lrcTimeArray: [] };
+    }
+
+    // 取的过程中又切了歌、或主界面刚推了新歌词：这次结果作废。
+    if (selfLoadingSongId !== key || songKey(kernelSong) !== key || key === hostLyricSongId) {
+      return;
+    }
+
+    let lrcArray = lyric.lrcArray;
+    try {
+      const { translateLyrics } = await import('@/services/lyricTranslation');
+      lrcArray = await translateLyrics(lrcArray);
+    } catch (error) {
+      console.warn('翻译歌词失败，使用原始歌词：', error);
+    }
+
+    staticData.value = {
+      lrcArray,
+      lrcTimeArray: lyric.lrcTimeArray,
+      allTime: Number(song.dt || song.duration || 0) / 1000 || staticData.value.allTime,
+      playMusic: song as SongResult
+    };
+    if (canPollKernel) syncIndexFromKernelTime(lastKernelTime);
+    applied = true;
+    console.log('[lyric] 主界面不在，已自行加载歌词:', song.name, lrcArray.length);
+  } catch (error) {
+    selfRetryAt = Date.now() + SELF_RETRY_DELAY;
+    console.warn('[lyric] 自行加载歌词失败，稍后重试:', error);
+  } finally {
+    if (selfLoadingSongId === key) selfLoadingSongId = '';
+    if (applied) selfLoadedSongId = key;
+  }
+};
+
+/** 问 Rust 当前在放哪首、主界面是否可用；不可用且没推送过就自己取。 */
+const pollKernelSong = async () => {
+  if (!canPollKernel) return;
+  try {
+    const state = await tauriInternals.invoke('ipc_invoke', {
+      channel: 'lyric:state',
+      args: []
+    });
+    if (!state) return;
+    if (state.song) kernelSong = state.song;
+    // 主界面可用：歌词由它推，别重复请求歌词接口。
+    if (state.rendererAvailable !== false) return;
+    if (state.song && songKey(state.song) !== hostLyricSongId) {
+      void selfLoadLyric(state.song);
+    }
+  } catch {
+    // 通道不可用（非 Tauri 环境）：保持原来的推送链路。
+  }
+};
+
+/** 打开歌词窗后先等一小会儿：主界面在的话它会马上推整首歌词，别跟它抢。 */
+const startupSelfLoad = async () => {
+  if (staticData.value.lrcArray.length > 0) return;
+  await pollKernelSong();
+};
+
+const startKernelSongWatch = () => {
+  if (!canPollKernel || kernelSongTimer) return;
+  kernelSongTimer = window.setInterval(pollKernelSong, SONG_POLL_INTERVAL);
+};
+
+const stopKernelSongWatch = () => {
+  if (kernelSongTimer) {
+    window.clearInterval(kernelSongTimer);
+    kernelSongTimer = null;
+  }
+  if (startupSelfLoadTimer) {
+    window.clearTimeout(startupSelfLoadTimer);
+    startupSelfLoadTimer = null;
   }
 };
 
@@ -859,6 +991,8 @@ const handleDataUpdate = (parsedData: {
   }
 
   // 完整更新或空歌词提示
+  // 主界面推过这首的歌词（含「暂无歌词」）：之后不必自己再取。
+  hostLyricSongId = songKey(parsedData.playMusic) || hostLyricSongId;
   // 更新静态数据
   staticData.value = {
     lrcArray: parsedData.lrcArray || [],
@@ -915,11 +1049,19 @@ onMounted(() => {
 
   // 主窗口可能已经不在了：自己按内核进度推进歌词。
   startKernelSync();
+
+  // AMP-PATCH: 主界面可能已销毁或挂起，没人推歌词。等一小会儿没等到就自己取；
+  // 之后每秒核对当前歌曲，后台切歌、界面被回收后都能跟上。
+  startupSelfLoadTimer = window.setTimeout(() => {
+    void startupSelfLoad();
+  }, SELF_LOAD_DELAY);
+  startKernelSongWatch();
 });
 
 onUnmounted(() => {
   window.removeEventListener('resize', updateContainerHeight);
   stopKernelSync();
+  stopKernelSongWatch();
 });
 
 const checkTheme = () => {

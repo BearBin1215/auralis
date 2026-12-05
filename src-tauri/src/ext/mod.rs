@@ -18,7 +18,7 @@ mod http_proxy;
 mod login_window;
 mod plugins;
 pub mod remote;
-mod system;
+pub mod system;
 mod update;
 
 use serde_json::Value;

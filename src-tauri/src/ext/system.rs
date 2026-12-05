@@ -132,6 +132,14 @@ fn show_notification(app: &AppHandle, args: &Value) {
         .and_then(Value::as_str)
         .unwrap_or("AMP");
     let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+    notify(app, title, body);
+}
+
+/// 后台事件（下载完成、定时关闭、收藏切换）的提示入口。
+///
+/// 与渲染层主动调 `show-notification` 走同一套降级：托盘 tooltip 停 6 秒再刷新回
+/// 「正在播放」，另外在控制台留一行，便于无界面时排障。
+pub fn notify(app: &AppHandle, title: &str, body: &str) {
     println!("[ext] 通知: {title} {body}");
 
     let Some(tray) = app.tray_by_id(TRAY_ID) else {

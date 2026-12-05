@@ -32,14 +32,26 @@ let started = false;
 let lastSerialized = '';
 
 /**
- * 保留后台切歌需要的本地文件地址。在线地址可能过期，由 Rust 重新获取。
+ * 保留后台切歌需要的播放地址：本地文件一直带；在线地址只在没过期时带。
+ *
+ * 在线地址可能来自自定义 API / 外挂直链 / 磁盘缓存，Rust 自己解析不出来；只要
+ * `expiredAt` 还没到就直接复用，过期了再让 Rust 走官方接口或外挂平台重新解析。
  */
 const exportSong = (song: SongResult): Record<string, unknown> => {
   const copy: Record<string, unknown> = { ...song };
   for (const key of HEAVY_FIELDS) {
     delete copy[key];
   }
-  if (!isLocalPlaybackUrl(song.playMusicUrl)) {
+  const url = song.playMusicUrl;
+  const reusable =
+    isLocalPlaybackUrl(url) ||
+    (typeof url === 'string' &&
+      /^https?:\/\//i.test(url) &&
+      typeof song.expiredAt === 'number' &&
+      song.expiredAt > Date.now());
+  if (reusable && url) {
+    copy.playMusicUrl = url;
+  } else {
     delete copy.playMusicUrl;
   }
   return copy;
@@ -73,7 +85,9 @@ const flush = (
     // 后台播完时 Rust 靠它决定重播、随机还是顺序推进。
     mode: Number(playlist.playMode) || 0,
     // 私人 FM 的队列只有 1 首，播完不是「重播」而是「再取一首」，必须显式告诉 Rust。
-    isFm: playerCore.isFmPlaying === true
+    isFm: playerCore.isFmPlaying === true,
+    // 启用的外挂音源：官方接口拿不到地址时，Rust 按这个名单兜底解析（空数组＝全关）。
+    sources: settings.setData?.enabledMusicSources || []
   };
   // 没登录就不带 cookie 字段（空串对 Rust 没意义）。
   if (cookie) payload.cookie = cookie;
