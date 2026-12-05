@@ -12,7 +12,7 @@
 //! 这里另外放了几个读配置的小工具：`AppState` 的配置锁只做「取一份快照」，
 //! 各功能域拿到快照之后自己慢慢用，避免在下载线程里长时间持有锁。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
@@ -36,12 +36,9 @@ pub fn handle_send(app: &AppHandle, state: &AppState, channel: &str, args: &Valu
         "download-music" => download::handle_download_music(app, state, args),
         "open-directory" => {
             if let Some(path) = crate::ipc_util::str_at(args, 0).filter(|path| !path.is_empty()) {
-                // 渲染层传来的路径不可信：只允许打开下载目录 / 缓存目录 / 应用数据目录里的路径。
-                let config = config_snapshot(app);
-                let roots = paths::allowed_roots(app, &config);
-                match paths::ensure_within_roots(std::path::Path::new(path), &roots) {
+                match file_operation_target(app, path) {
                     // 校验通过后仍把原始字符串交给 explorer：它不认 `\\?\` 前缀。
-                    Ok(_) => paths::open_path(std::path::Path::new(path)),
+                    Ok(_) => paths::open_path(Path::new(path)),
                     Err(err) => eprintln!("[media] 拒绝打开目录 {path}: {err}"),
                 }
             }
@@ -51,6 +48,13 @@ pub fn handle_send(app: &AppHandle, state: &AppState, channel: &str, args: &Valu
         "clear-downloads-history" => download::clear_history(app),
         _ => false,
     }
+}
+
+fn file_operation_target(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
+    let config = config_snapshot(app);
+    let roots = paths::allowed_roots(app, &config);
+    paths::ensure_within_roots(Path::new(path), &roots)
+        .or_else(|err| download::recorded_download_file(app, path).ok_or(err))
 }
 
 /// 记住用户选择扫描的本地曲库目录，写进 `set.localMusicDirs` 并落盘。
@@ -110,17 +114,8 @@ pub fn handle_invoke(
         "clear-downloaded-music" => download::clear_downloaded(app),
         "check-file-exists" => {
             let exists = crate::ipc_util::str_at(args, 0)
-                .map(|path| {
-                    // 只回答「允许目录内是否存在」，目录外一律 false（不报错、不 panic）。
-                    // 这里不写日志：本地曲库清理会逐条调用，拒绝时打日志会把日志刷满。
-                    let config = config_snapshot(app);
-                    let roots = paths::allowed_roots(app, &config);
-                    match paths::ensure_within_roots(std::path::Path::new(path), &roots) {
-                        Ok(resolved) => resolved.exists(),
-                        Err(_) => false,
-                    }
-                })
-                .unwrap_or(false);
+                .and_then(|path| file_operation_target(app, path).ok())
+                .is_some_and(|resolved| resolved.exists());
             Value::Bool(exists)
         }
         "select-directory" => paths::select_directory(),

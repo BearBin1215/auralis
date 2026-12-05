@@ -25,7 +25,7 @@ interface AudioDeviceInfo {
 
 interface AudioDevicesResult {
   devices: AudioDeviceInfo[];
-  currentId: string;
+  currentId: string | null;
 }
 
 /** Rust 内核通过 audio:event 推送的事件 */
@@ -44,6 +44,7 @@ interface BootstrapAudio {
   url?: string | null;
   /** 内核当前音量；null/缺省表示本次进程内还没设置过（冷启动）。 */
   volume?: number | null;
+  deviceId?: string | null;
 }
 
 interface BootstrapSnapshot {
@@ -173,7 +174,7 @@ class AudioService {
 
   private bypass = false;
 
-  private currentSinkId: string = 'default';
+  private outputDeviceReady?: Promise<string | null>;
 
   /** 最近一次本地发起 seek 的时间戳，用于忽略内核短时间内的旧位置 */
   private lastLocalSeekTimestamp = 0;
@@ -246,9 +247,6 @@ class AudioService {
         console.warn('初始化内核音量失败:', error);
       });
     }
-
-    // 只记录上次选择的输出设备，不主动切换（内核默认设备即可）
-    this.currentSinkId = localStorage.getItem('audioOutputDeviceId') || 'default';
 
     // 页面加载时立即强制重置操作锁
     this.forceResetOperationLock();
@@ -796,6 +794,9 @@ class AudioService {
         if (abortIfStale()) return;
 
         try {
+          await this.outputDeviceReady;
+          if (abortIfStale()) return;
+
           this.transitioning = true;
           this.loading = true;
 
@@ -1180,45 +1181,52 @@ class AudioService {
   // ==================== 音频输出设备管理 ====================
 
   /**
-   * 获取可用的音频输出设备列表（由内核枚举）
+   * 读取内核的可用输出设备和当前选择。
    */
-  public async getAudioOutputDevices(): Promise<AudioOutputDevice[]> {
+  public async getAudioOutputDevices(): Promise<{
+    devices: AudioOutputDevice[];
+    currentId: string | null;
+  } | null> {
     try {
-      const result = await invoke<AudioDevicesResult>('audio_devices');
-      const devices = Array.isArray(result?.devices) ? result.devices : [];
-
-      return devices.map((device, index) => ({
-        deviceId: device.id,
-        label: device.label || `Speaker ${index + 1}`,
-        isDefault: !!device.isDefault
-      }));
+      const { devices, currentId } = await invoke<AudioDevicesResult>('audio_devices');
+      return {
+        devices: devices.map((device, index) => ({
+          deviceId: device.id,
+          label: device.label || `Speaker ${index + 1}`,
+          isDefault: device.isDefault
+        })),
+        currentId
+      };
     } catch (error) {
       console.error('枚举音频设备失败:', error);
-      return [{ deviceId: 'default', label: 'Default', isDefault: true }];
+      return null;
     }
   }
 
-  /**
-   * 设置音频输出设备（由内核切换）
-   */
-  public async setAudioOutputDevice(deviceId: string): Promise<boolean> {
+  public initializeOutputDevice(savedId: string): Promise<string | null> {
+    return (this.outputDeviceReady ??= (async () => {
+      // 窗口重建时沿用内核的设备，避免打断托盘中的播放。
+      const kernelId = readBootstrap().audio?.deviceId;
+      if (kernelId) return kernelId;
+
+      const selected = await this.applyOutputDevice(savedId);
+      if (selected || savedId === 'default') return selected;
+      return this.applyOutputDevice('default');
+    })());
+  }
+
+  public async setAudioOutputDevice(deviceId: string): Promise<string | null> {
+    await this.outputDeviceReady;
+    return this.applyOutputDevice(deviceId);
+  }
+
+  private async applyOutputDevice(deviceId: string): Promise<string | null> {
     try {
-      await invoke('audio_set_device', { deviceId });
-      this.currentSinkId = deviceId;
-      localStorage.setItem('audioOutputDeviceId', deviceId);
-      console.log('音频输出设备已切换:', deviceId);
-      return true;
+      return await invoke<string>('audio_set_device', { deviceId });
     } catch (error) {
       console.error('设置音频输出设备失败:', error);
-      return false;
+      return null;
     }
-  }
-
-  /**
-   * 获取当前输出设备ID
-   */
-  public getCurrentSinkId(): string {
-    return this.currentSinkId;
   }
 
   // ==================== 状态查询 ====================

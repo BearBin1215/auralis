@@ -1,5 +1,10 @@
 import type { SongResult } from '@/types/music';
 
+export const isLocalPlaybackUrl = (url?: string): url is string =>
+  typeof url === 'string' && /^(local|file):\/\//i.test(url.trimStart());
+
+export const toLocalPlaybackUrl = (path: string) => `local:///${path}`;
+
 /**
  * 从 localStorage 获取项目，带类型安全和错误处理
  */

@@ -87,6 +87,7 @@ export default {
     audioDeviceDesc: '选择音频输出设备，如扬声器、耳机或蓝牙设备',
     testAudio: '测试',
     selectAudioDevice: '选择输出设备',
+    systemDefaultOutput: '系统默认设备',
     showStatusBar: '是否显示状态栏控制功能',
     showStatusBarContent: '可以在您的mac状态栏显示音乐控制功能(重启后生效)',
 

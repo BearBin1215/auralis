@@ -1173,6 +1173,15 @@ struct DownloadStore {
 }
 
 impl DownloadStore {
+    fn recorded_file(&self, path: &str) -> Option<PathBuf> {
+        if !self.songs.contains_key(path) {
+            return None;
+        }
+        paths::canonical_for_check(Path::new(path))
+            .ok()
+            .filter(|resolved| resolved.is_file())
+    }
+
     fn load(path: &Path) -> Self {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
@@ -1235,6 +1244,12 @@ fn store_path(app: &AppHandle) -> PathBuf {
 
 fn load_store(app: &AppHandle) -> DownloadStore {
     DownloadStore::load(&store_path(app))
+}
+
+/// 更换下载目录后，仍可访问下载记录里的文件。
+pub(super) fn recorded_download_file(app: &AppHandle, path: &str) -> Option<PathBuf> {
+    let _guard = store_lock();
+    load_store(app).recorded_file(path)
 }
 
 fn save_store(app: &AppHandle, store: &DownloadStore) {
@@ -1774,6 +1789,30 @@ mod tests {
         assert!(delete_target(r"\\server\share\b.mp3", true, &roots).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recorded_file_allows_only_the_existing_download() {
+        let dir = std::env::temp_dir().join("amp-media-test-recorded-file");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("download.mp3");
+        let neighbor = dir.join("neighbor.mp3");
+        fs::write(&path, b"ID3").unwrap();
+        fs::write(&neighbor, b"ID3").unwrap();
+
+        let mut store = DownloadStore::default();
+        let key = path.to_string_lossy().into_owned();
+        store.songs.insert(key.clone(), json!({ "path": key }));
+
+        assert_eq!(
+            store.recorded_file(&key).unwrap(),
+            fs::canonicalize(&path).unwrap()
+        );
+        assert_eq!(store.recorded_file(&neighbor.to_string_lossy()), None);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(store.recorded_file(&key), None);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

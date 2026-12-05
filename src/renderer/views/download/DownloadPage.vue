@@ -479,11 +479,14 @@ import { useI18n } from 'vue-i18n';
 import { getMusicDetail } from '@/api/music';
 import { useDownloadStatus } from '@/hooks/useDownloadStatus';
 import { usePlayerStore } from '@/store/modules/player';
+import { useSettingsStore } from '@/store/modules/settings';
 import type { SongResult } from '@/types/music';
 import { formatBytes, getImgUrl } from '@/utils';
+import { toLocalPlaybackUrl } from '@/utils/playerUtils';
 
 const { t } = useI18n();
 const playerStore = usePlayerStore();
+const settingsStore = useSettingsStore();
 const message = useMessage();
 
 interface DownloadItem {
@@ -621,14 +624,6 @@ const shortenPath = (path: string) => {
   return `${start}/.../${end}/${fileName}`;
 };
 
-// 获取本地文件URL
-const getLocalFilePath = (path: string) => {
-  if (!path) return '';
-  // 传原始路径：`local://` 是本应用自定义协议，Rust 侧直接按路径打开。
-  // 不能再做 URL 编码——盘符冒号会被编码成 %3A，驱动路径识别失效导致文件打不开。
-  return `local:///${path}`;
-};
-
 // 打开目录
 const openDirectory = (path: string) => {
   window.electron.ipcRenderer.send('open-directory', path);
@@ -673,7 +668,7 @@ const handlePlayMusic = async (item: DownloadedItem) => {
       } as any,
       picUrl: item.picUrl,
       // 使用本地文件协议
-      playMusicUrl: getLocalFilePath(item.path),
+      playMusicUrl: toLocalPlaybackUrl(item.path),
       source: 'netease' as 'netease',
       count: 0
     };
@@ -991,27 +986,13 @@ const openDownloadPath = () => {
 
 // 保存下载设置
 const saveDownloadSettings = () => {
-  // 保存到配置
-  window.electron.ipcRenderer.send(
-    'set-store-value',
-    'set.downloadPath',
-    downloadSettings.value.path
-  );
-  window.electron.ipcRenderer.send(
-    'set-store-value',
-    'set.downloadNameFormat',
-    downloadSettings.value.nameFormat
-  );
-  window.electron.ipcRenderer.send(
-    'set-store-value',
-    'set.downloadSeparator',
-    downloadSettings.value.separator
-  );
-  window.electron.ipcRenderer.send(
-    'set-store-value',
-    'set.downloadSaveLyric',
-    downloadSettings.value.saveLyric
-  );
+  const { path, nameFormat, separator, saveLyric } = downloadSettings.value;
+  settingsStore.setSetData({
+    downloadPath: path,
+    downloadNameFormat: nameFormat,
+    downloadSeparator: separator,
+    downloadSaveLyric: saveLyric
+  });
 
   // 如果是在已下载页面，刷新列表以更新显示
   if (tabName.value === 'downloaded') {

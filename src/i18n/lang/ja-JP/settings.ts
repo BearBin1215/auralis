@@ -90,6 +90,7 @@ export default {
     audioDeviceDesc: 'スピーカー、ヘッドホン、Bluetoothデバイスなどの出力先を選択',
     testAudio: 'テスト',
     selectAudioDevice: '出力デバイスを選択',
+    systemDefaultOutput: 'システム既定のデバイス',
     showStatusBar: 'ステータスバーコントロール機能を表示するかどうか',
     showStatusBarContent:
       'Macのステータスバーに音楽コントロール機能を表示できます（再起動後に有効）',

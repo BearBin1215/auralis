@@ -69,6 +69,8 @@ struct Snapshot {
     url: Option<String>,
     /// 渲染层/后台快捷键下发过的音量；`None` 表示本次进程内还没设置过。
     volume: Option<f32>,
+    /// None 表示本次进程还未恢复输出设备设置。
+    device_id: Option<String>,
 }
 
 enum Cmd {
@@ -91,7 +93,7 @@ enum Cmd {
     },
     SetDevice {
         id: String,
-        reply: Sender<Result<(), String>>,
+        reply: Sender<Result<String, String>>,
     },
 }
 
@@ -100,8 +102,6 @@ pub struct AudioEngine {
     tx: Mutex<Sender<Cmd>>,
     snap: Arc<Mutex<Snapshot>>,
     eq: Arc<EqHandle>,
-    /// 当前输出设备 id（空串表示系统默认）。
-    device: Mutex<String>,
 }
 
 impl AudioEngine {
@@ -145,7 +145,6 @@ impl AudioEngine {
             tx: Mutex::new(tx),
             snap,
             eq,
-            device: Mutex::new(String::new()),
         }
     }
 
@@ -229,30 +228,16 @@ impl AudioEngine {
         self.eq.set(EqParams::from_slice(enabled, gains));
     }
 
-    pub fn set_device(&self, id: &str) -> Result<(), String> {
+    pub fn set_device(&self, id: &str) -> Result<String, String> {
         let id = id.to_string();
-        let result = self.request(
-            {
-                let id = id.clone();
-                move |reply| Cmd::SetDevice { id, reply }
-            },
+        self.request(
+            move |reply| Cmd::SetDevice { id, reply },
             Duration::from_secs(15),
-        );
-        if result.is_ok() {
-            if let Ok(mut current) = self.device.lock() {
-                *current = id;
-            }
-        }
-        result
+        )
     }
 
-    pub fn current_device(&self) -> String {
-        let id = self.device.lock().map(|d| d.clone()).unwrap_or_default();
-        if id.is_empty() {
-            "default".into()
-        } else {
-            id
-        }
+    fn current_device(&self) -> Option<String> {
+        self.snap.lock().ok()?.device_id.clone()
     }
 
     pub fn status(&self) -> Value {
@@ -265,6 +250,7 @@ impl AudioEngine {
             "rate": snap.rate,
             "url": snap.url,
             "volume": snap.volume,
+            "deviceId": snap.device_id,
         })
     }
 }
@@ -368,7 +354,7 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Cmd::SetDevice { id, reply } => {
-                let result = self.set_device(&id);
+                let result = self.set_device(&id).map(|()| self.sync_device_selection());
                 let _ = reply.send(result);
             }
         }
@@ -454,20 +440,21 @@ impl Worker {
         } else {
             // 指定设备：优先按名称解析（旧配置里的序号也兼容）。
             // 设备已经不在时回退到系统默认，避免拔掉设备后播放彻底失败。
-            match resolve_output_device(&self.device_id) {
-                Ok(device) => {
-                    let name = device_label(&device);
-                    let builder = OutputStreamBuilder::from_device(device)
-                        .map_err(|e| format!("读取输出设备失败: {e}"))?;
-                    let stream = builder
-                        .open_stream_or_fallback()
-                        .map_err(|e| format!("打开输出设备失败: {e}"))?;
-                    (stream, Some(name))
-                }
+            match resolve_output_device(&self.device_id).and_then(|device| {
+                let name = device_label(&device);
+                let builder = OutputStreamBuilder::from_device(device)
+                    .map_err(|e| format!("读取输出设备失败: {e}"))?;
+                let stream = builder
+                    .open_stream_or_fallback()
+                    .map_err(|e| format!("打开输出设备失败: {e}"))?;
+                Ok((stream, Some(name)))
+            }) {
+                Ok(output) => output,
                 Err(err) => {
                     eprintln!("[audio] 指定的输出设备不可用（{err}），回退到默认设备");
                     // 记住回退结果：后续重建解码链直接走默认设备，不用每次枚举试探。
                     self.device_id.clear();
+                    self.sync_device_selection();
                     let stream = OutputStreamBuilder::open_default_stream()
                         .map_err(|e| format!("打开默认音频输出失败: {e}"))?;
                     (stream, default_output_label())
@@ -513,11 +500,13 @@ impl Worker {
         self.paused = false;
         self.ended = true;
         if let Ok(mut snap) = self.snap.lock() {
-            // 停播重置其余字段，但音量是进程级设置，不清掉（否则后台快捷键的调整丢失）。
+            // 停播后保留音量和输出设备设置。
             let volume = snap.volume;
+            let device_id = snap.device_id.take();
             *snap = Snapshot {
                 rate: self.rate,
                 volume,
+                device_id,
                 ..Snapshot::default()
             };
         }
@@ -558,26 +547,27 @@ impl Worker {
     }
 
     fn set_device(&mut self, id: &str) -> Result<(), String> {
-        let next = if id == "default" { "" } else { id }.to_string();
+        let id = if id == "default" { "" } else { id };
+        if id == self.device_id {
+            return Ok(());
+        }
+        let (next, target_name) = if id.is_empty() {
+            (
+                String::new(),
+                self.stream.as_ref().and_then(|_| default_output_label()),
+            )
+        } else {
+            let name = device_label(&resolve_output_device(id)?);
+            (name.clone(), Some(name))
+        };
         if next == self.device_id {
             return Ok(());
         }
         // 目标与当前实际打开的是同一台设备（例如旧序号恰好指向同一台）：
         // 只更新记录，不重建输出流——重建会让蓝牙端点重新协商，声音一停就是几秒。
-        if self.stream.is_some() {
-            let target_name = if next.is_empty() {
-                default_output_label()
-            } else {
-                resolve_output_device(&next)
-                    .ok()
-                    .map(|device| device_label(&device))
-            };
-            if let (Some(current), Some(target)) = (self.device_name.as_ref(), target_name.as_ref()) {
-                if current == target {
-                    self.device_id = next;
-                    return Ok(());
-                }
-            }
+        if target_name.is_some() && self.device_name == target_name {
+            self.device_id = next;
+            return Ok(());
         }
         let resume = self.url.clone();
         let position = self.position_secs();
@@ -597,6 +587,18 @@ impl Worker {
         self.update_snapshot(position);
         self.emit_state();
         Ok(())
+    }
+
+    fn sync_device_selection(&self) -> String {
+        let id = if self.device_id.is_empty() {
+            "default".into()
+        } else {
+            self.device_id.clone()
+        };
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.device_id = Some(id.clone());
+        }
+        id
     }
 
     fn duration_secs(&self) -> f64 {
@@ -916,7 +918,7 @@ pub async fn audio_set_eq(
 
 #[tauri::command]
 pub async fn audio_devices(state: State<'_, Arc<AudioEngine>>) -> Result<Value, String> {
-    let current = state.inner().current_device();
+    let engine = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let devices = output_devices()?;
         let default_name = {
@@ -936,7 +938,7 @@ pub async fn audio_devices(state: State<'_, Arc<AudioEngine>>) -> Result<Value, 
                 })
             })
             .collect();
-        Ok(json!({ "devices": list, "currentId": current }))
+        Ok(json!({ "devices": list, "currentId": engine.current_device() }))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -946,7 +948,7 @@ pub async fn audio_devices(state: State<'_, Arc<AudioEngine>>) -> Result<Value, 
 pub async fn audio_set_device(
     state: State<'_, Arc<AudioEngine>>,
     device_id: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let engine = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || engine.set_device(&device_id))
         .await

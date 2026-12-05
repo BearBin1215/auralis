@@ -9,7 +9,12 @@ import { useSongDetail } from '@/hooks/usePlayerHooks';
 import { preloadService } from '@/services/preloadService';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
-import { performShuffle, preloadCoverImage } from '@/utils/playerUtils';
+import {
+  isLocalPlaybackUrl,
+  performShuffle,
+  preloadCoverImage,
+  toLocalPlaybackUrl
+} from '@/utils/playerUtils';
 
 import { useIntelligenceModeStore } from './intelligenceMode';
 import { usePlayerCoreStore } from './playerCore';
@@ -23,8 +28,7 @@ const getMessage = () => {
 };
 
 /**
- * 精简 SongResult 对象，只保留持久化必要字段
- * 排除大体积字段：lyric, song, playMusicUrl, backgroundColor, primaryColor
+ * 保存队列所需的歌曲信息和本地文件地址。
  */
 const minifySong = (s: SongResult) => ({
   id: s.id,
@@ -33,7 +37,8 @@ const minifySong = (s: SongResult) => ({
   ar: s.ar?.map((a) => ({ id: a.id, name: a.name })),
   al: s.al,
   source: s.source,
-  dt: s.dt
+  dt: s.dt,
+  playMusicUrl: isLocalPlaybackUrl(s.playMusicUrl) ? s.playMusicUrl : undefined
 });
 
 const minifySongList = (list: SongResult[] | undefined) => list?.map(minifySong) ?? [];
@@ -455,7 +460,7 @@ export const usePlaylistStore = defineStore(
         const nextSong = { ...playList.value[nowPlayListIndex] };
 
         // 同一首歌重试时强制刷新在线 URL，避免卡在失效链接上
-        if (singleTrackRetryCount > 0 && !nextSong.playMusicUrl?.startsWith('local://')) {
+        if (singleTrackRetryCount > 0 && !isLocalPlaybackUrl(nextSong.playMusicUrl)) {
           nextSong.playMusicUrl = undefined;
           nextSong.expiredAt = undefined;
         }
@@ -619,7 +624,7 @@ export const usePlaylistStore = defineStore(
         // 检查URL是否已过期
         if (song.expiredAt && song.expiredAt < Date.now()) {
           // 本地音乐（local:// 协议）不会过期
-          if (!song.playMusicUrl?.startsWith('local://')) {
+          if (!isLocalPlaybackUrl(song.playMusicUrl)) {
             console.info(`歌曲URL已过期，重新获取: ${song.name}`);
             song.playMusicUrl = undefined;
             song.expiredAt = undefined;
@@ -651,7 +656,7 @@ export const usePlaylistStore = defineStore(
               const recoverSong = {
                 ...playerCore.playMusic,
                 isFirstPlay: true,
-                playMusicUrl: playerCore.playMusic.playMusicUrl?.startsWith('local://')
+                playMusicUrl: isLocalPlaybackUrl(playerCore.playMusic.playMusicUrl)
                   ? playerCore.playMusic.playMusicUrl
                   : undefined
               };
@@ -701,6 +706,32 @@ export const usePlaylistStore = defineStore(
       }
     };
 
+    const restoreLocalPlaybackPaths = async () => {
+      const needsLocalPath = (song: SongResult) =>
+        song.source === 'netease' &&
+        typeof song.id === 'string' &&
+        song.al?.id === 0 &&
+        !song.playMusicUrl;
+      if (!playList.value.some(needsLocalPath) && !originalPlayList.value.some(needsLocalPath)) {
+        return;
+      }
+
+      // 旧版保存的队列缺少本地文件地址，从曲库缓存按 ID 找回。
+      const { useLocalMusicStore } = await import('./localMusic');
+      const localMusic = useLocalMusicStore();
+      await localMusic.loadFromCache();
+      const paths = new Map(localMusic.musicList.map((entry) => [entry.id, entry.filePath]));
+      if (paths.size === 0) return;
+
+      const restorePaths = (songs: SongResult[]) =>
+        songs.map((song) => {
+          const path = needsLocalPath(song) ? paths.get(String(song.id)) : undefined;
+          return path ? { ...song, playMusicUrl: toLocalPlaybackUrl(path) } : song;
+        });
+      playList.value = restorePaths(playList.value);
+      originalPlayList.value = restorePaths(originalPlayList.value);
+    };
+
     /**
      * 初始化播放列表
      * 注意：状态已由 pinia-plugin-persistedstate 自动恢复
@@ -743,6 +774,7 @@ export const usePlaylistStore = defineStore(
       prevPlay: prevPlay as unknown as typeof _prevPlay,
       setPlayListDrawerVisible,
       setPlay,
+      restoreLocalPlaybackPaths,
       initializePlaylist,
       fetchSongs,
       updateSong: (song: SongResult) => {

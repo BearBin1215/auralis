@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
+use crate::audio::source::{classify_source, SourceSpec};
 use crate::audio::AudioEngine;
 use crate::webview_ext;
 use crate::{desktop, AppState};
@@ -221,10 +222,7 @@ fn advance(index: usize, len: usize, delta: i32) -> usize {
     next as usize
 }
 
-/// 从歌曲对象里取网易云数字 id。
-///
-/// 只有网易云的歌能用本地 NCM API 解析播放地址；本地音乐（`local://`）与其它音源
-/// 需要渲染层的解析链路（扩展音源、本地文件），界面不在时先跳过。
+/// 从歌曲对象里取供网易云接口使用的数字 ID。
 fn netease_id(song: &Value) -> Option<u64> {
     if let Some(source) = song.get("source").and_then(Value::as_str) {
         if source != "netease" {
@@ -236,6 +234,29 @@ fn netease_id(song: &Value) -> Option<u64> {
         Some(Value::String(text)) => text.parse::<u64>().ok(),
         _ => None,
     }
+}
+
+/// 本地文件直接交给内核，在线曲目重新获取播放地址。
+fn resolve_queue_song_url(
+    song: &Value,
+    api_port: u16,
+    level: &str,
+    cookie: Option<&str>,
+) -> Result<String, String> {
+    if let Some(url) = song
+        .get("playMusicUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        let is_local_url = url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("local") || scheme.eq_ignore_ascii_case("file")
+        });
+        if is_local_url && matches!(classify_source(url), Ok(SourceSpec::Local { .. })) {
+            return Ok(url.to_owned());
+        }
+    }
+    let id = netease_id(song).ok_or_else(|| "没有本地文件地址或网易云 ID".to_string())?;
+    resolve_song_url(api_port, id, level, cookie)
 }
 
 /// 后台推进一首：`delta = 1` 下一首，`delta = -1` 上一首。
@@ -302,24 +323,15 @@ fn run_replay(app: AppHandle, snapshot: QueueSnapshot) {
     let index = snapshot.index.min(snapshot.songs.len() - 1);
     let song = snapshot.songs[index].clone();
 
-    let Some(id) = netease_id(&song) else {
-        println!("[queue] 当前曲不是网易云可解析歌曲，重播改走顺序下一首");
-        play_relative(&app, 1);
-        return;
-    };
-    match resolve_song_url(api_port, id, &level, snapshot.cookie.as_deref()) {
-        Ok(url) => match engine.play(&url, 0.0) {
-            Ok(_) => {
-                commit(app, index, song);
-                println!("[queue] 后台重播成功 index={index} id={id}");
-            }
-            Err(err) => {
-                eprintln!("[queue] 重播时内核播放失败 id={id}: {err}，改走顺序下一首");
-                play_relative(&app, 1);
-            }
-        },
+    match resolve_queue_song_url(&song, api_port, &level, snapshot.cookie.as_deref())
+        .and_then(|url| engine.play(&url, 0.0))
+    {
+        Ok(_) => {
+            println!("[queue] 后台重播成功 index={index} id={}", song["id"]);
+            commit(app, index, song);
+        }
         Err(err) => {
-            eprintln!("[queue] 重播解析播放地址失败 id={id}: {err}，改走顺序下一首");
+            eprintln!("[queue] 重播失败 index={index}: {err}，改走顺序下一首");
             play_relative(&app, 1);
         }
     }
@@ -338,27 +350,22 @@ fn play_candidates(app: AppHandle, snapshot: &QueueSnapshot, candidates: Vec<usi
 
     for candidate in candidates {
         let song = &snapshot.songs[candidate];
-        let Some(id) = netease_id(song) else {
-            println!(
-                "[queue] 第 {candidate} 首不是网易云可解析歌曲（source={:?}），跳过",
-                song.get("source")
-            );
-            continue;
-        };
-
-        match resolve_song_url(api_port, id, &level, snapshot.cookie.as_deref()) {
-            Ok(url) => match engine.play(&url, 0.0) {
-                Ok(_) => {
-                    commit(app.clone(), candidate, song.clone());
-                    println!(
-                        "[queue] 后台切歌成功 index={candidate} id={id} name={}",
-                        song.get("name").and_then(Value::as_str).unwrap_or("")
-                    );
-                    return;
-                }
-                Err(err) => eprintln!("[queue] 内核播放失败 id={id}: {err}"),
-            },
-            Err(err) => eprintln!("[queue] 解析播放地址失败 id={id}: {err}"),
+        match resolve_queue_song_url(song, api_port, &level, snapshot.cookie.as_deref())
+            .and_then(|url| engine.play(&url, 0.0))
+        {
+            Ok(_) => {
+                commit(app, candidate, song.clone());
+                println!(
+                    "[queue] 后台切歌成功 index={candidate} id={} name={}",
+                    song["id"],
+                    song.get("name").and_then(Value::as_str).unwrap_or("")
+                );
+                return;
+            }
+            Err(err) => eprintln!(
+                "[queue] 后台切歌失败 index={candidate} id={}: {err}",
+                song["id"]
+            ),
         }
     }
     println!("[queue] 尝试 {total} 首都没能播放，放弃本次切歌");
@@ -705,6 +712,24 @@ mod tests {
         assert_eq!(netease_id(&json!({ "id": "local://a.mp3" })), None);
         assert_eq!(netease_id(&json!({ "id": 1, "source": "kuwo" })), None);
         assert_eq!(netease_id(&json!({ "id": null })), None);
+    }
+
+    #[test]
+    fn background_queue_resolves_local_files_before_netease_ids() {
+        let local_url = r"local:///C:\Music\现场 录音.wav";
+        let file_url = "file:///C:/Music/a%20b.flac";
+        let snapshot = parse_payload(&json!({
+            "songs": [
+                { "id": "a986bcd2", "source": "netease", "playMusicUrl": local_url },
+                { "id": "12345678", "source": "netease", "playMusicUrl": file_url },
+                { "id": "a986bcde", "source": "netease", "playMusicUrl": "https://example.com/expired" }
+            ]
+        }));
+        let resolve =
+            |index: usize| resolve_queue_song_url(&snapshot.songs[index], 0, "higher", None);
+        assert_eq!(resolve(0).unwrap(), local_url);
+        assert_eq!(resolve(1).unwrap(), file_url);
+        assert!(resolve(2).is_err());
     }
 
     /// 后台播完的判定表：覆盖单曲循环、私人 FM、顺序播放末首停止、

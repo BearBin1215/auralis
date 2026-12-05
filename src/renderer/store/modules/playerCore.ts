@@ -14,6 +14,7 @@ import type { AudioOutputDevice, PreloadedTrack } from '@/types/audio';
 import type { Platform, SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { getImageLinearBackground } from '@/utils/linearColor';
+import { isLocalPlaybackUrl } from '@/utils/playerUtils';
 
 import { usePlayHistoryStore } from './playHistory';
 
@@ -720,7 +721,7 @@ export const usePlayerCoreStore = defineStore(
             const isPlaying = settingStore.setData.autoPlay || kernelPlaying;
 
             // 本地音乐（local:// 协议）不需要重新获取 URL，保留原始路径
-            const isLocalMusic = restoreSong.playMusicUrl?.startsWith('local://');
+            const isLocalMusic = isLocalPlaybackUrl(restoreSong.playMusicUrl);
 
             await handlePlayMusic(
               {
@@ -747,22 +748,30 @@ export const usePlayerCoreStore = defineStore(
 
     // ==================== 音频输出设备管理 ====================
 
+    const initializeAudioOutputDevice = async () => {
+      const deviceId = await audioService.initializeOutputDevice(audioOutputDeviceId.value);
+      if (deviceId) audioOutputDeviceId.value = deviceId;
+    };
+
     /**
-     * 刷新可用音频输出设备列表
+     * 刷新设备列表和内核当前选择。
      */
     const refreshAudioDevices = async () => {
-      availableAudioDevices.value = await audioService.getAudioOutputDevices();
+      const result = await audioService.getAudioOutputDevices();
+      if (!result) return false;
+      availableAudioDevices.value = result.devices;
+      if (result.currentId) audioOutputDeviceId.value = result.currentId;
+      return true;
     };
 
     /**
      * 切换音频输出设备
      */
     const setAudioOutputDevice = async (deviceId: string): Promise<boolean> => {
-      const success = await audioService.setAudioOutputDevice(deviceId);
-      if (success) {
-        audioOutputDeviceId.value = deviceId;
-      }
-      return success;
+      const selected = await audioService.setAudioOutputDevice(deviceId);
+      if (!selected) return false;
+      audioOutputDeviceId.value = selected;
+      return true;
     };
 
     /**
@@ -775,7 +784,7 @@ export const usePlayerCoreStore = defineStore(
       // （枚举会激活每个音频端点，播放过程中应尽量避免）。
       const handleDeviceChange = debounce(async () => {
         if (audioOutputDeviceId.value === 'default') return;
-        await refreshAudioDevices();
+        if (!(await refreshAudioDevices())) return;
         const exists = availableAudioDevices.value.some(
           (d) => d.deviceId === audioOutputDeviceId.value
         );
@@ -819,6 +828,7 @@ export const usePlayerCoreStore = defineStore(
       checkPlaybackState,
       reparseCurrentSong,
       initializePlayState,
+      initializeAudioOutputDevice,
       refreshAudioDevices,
       setAudioOutputDevice,
       initAudioDeviceListener

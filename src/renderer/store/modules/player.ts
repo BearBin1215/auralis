@@ -75,6 +75,8 @@ export const usePlayerStore = defineStore('player', () => {
     const playHistoryStore = usePlayHistoryStore();
     playHistoryStore.migrateFromLocalStorage();
 
+    await playerCore.initializeAudioOutputDevice();
+    await playlist.restoreLocalPlaybackPaths();
     await playerCore.initializePlayState();
     await playlist.initializePlaylist();
   };

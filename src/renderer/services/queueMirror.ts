@@ -20,15 +20,10 @@ import { usePlaylistStore } from '@/store/modules/playlist';
 import { useSettingsStore } from '@/store/modules/settings';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
+import { isLocalPlaybackUrl } from '@/utils/playerUtils';
 
 /** 每次切歌都发整个列表，大字段必须先裁掉，否则 IPC 明显拖慢切歌。 */
-const HEAVY_FIELDS = [
-  'lyric',
-  'song',
-  'playMusicUrl',
-  'backgroundColor',
-  'primaryColor'
-] as const;
+const HEAVY_FIELDS = ['lyric', 'song', 'backgroundColor', 'primaryColor'] as const;
 
 /** 合并短时间内的多次变化（切歌会同时改索引和当前歌曲）。 */
 const SYNC_DELAY_MS = 400;
@@ -37,13 +32,15 @@ let started = false;
 let lastSerialized = '';
 
 /**
- * 只保留 Rust 后台切歌需要的字段（id/name/picUrl/ar/al/source/dt），
- * 与上游持久化时的 minifySong 思路一致。
+ * 保留后台切歌需要的本地文件地址。在线地址可能过期，由 Rust 重新获取。
  */
 const exportSong = (song: SongResult): Record<string, unknown> => {
   const copy: Record<string, unknown> = { ...song };
   for (const key of HEAVY_FIELDS) {
     delete copy[key];
+  }
+  if (!isLocalPlaybackUrl(song.playMusicUrl)) {
+    delete copy.playMusicUrl;
   }
   return copy;
 };
@@ -125,9 +122,13 @@ export const initQueueMirror = () => {
     { immediate: true }
   );
 
-  // 窗口卸载前把最后状态发出去（界面销毁是异步的，尽力同步一次）。
-  window.addEventListener('pagehide', () => {
+  const flushPending = () => {
     schedule.cancel();
     flush(playlist, playerCore, settings);
+  };
+  // 关闭到托盘时可能还有尚未同步的队列变更。
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flushPending();
   });
+  window.addEventListener('pagehide', flushPending);
 };

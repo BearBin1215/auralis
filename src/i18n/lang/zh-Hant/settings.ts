@@ -87,6 +87,7 @@ export default {
     audioDeviceDesc: '選擇音訊輸出裝置，如揚聲器、耳機或藍牙裝置',
     testAudio: '測試',
     selectAudioDevice: '選擇輸出裝置',
+    systemDefaultOutput: '系統預設裝置',
     showStatusBar: '是否顯示狀態列控制功能',
     showStatusBarContent: '可以在您的mac狀態列顯示音樂控制功能(重啟後生效)',
     fallbackParser: '備用解析服務 (GD音樂台)',

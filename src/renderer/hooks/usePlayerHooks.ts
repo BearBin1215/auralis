@@ -8,6 +8,7 @@ import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
 import type { ILyric, ILyricText, IWordData, SongResult } from '@/types/music';
 import { getImgUrl, isElectron } from '@/utils';
 import { getImageLinearBackground } from '@/utils/linearColor';
+import { isLocalPlaybackUrl } from '@/utils/playerUtils';
 import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
 
 const { message } = createDiscreteApi(['message']);
@@ -80,7 +81,7 @@ export const getSongUrl = async (
     }
 
     // 本地曲库与下载页播放传入的本地地址不需要取址与缓存解析
-    if (songData.playMusicUrl && /^(local|file):\/\//i.test(songData.playMusicUrl)) {
+    if (isLocalPlaybackUrl(songData.playMusicUrl)) {
       return songData.playMusicUrl;
     }
 
@@ -415,7 +416,7 @@ export const useSongDetail = () => {
 
     if (playMusic.expiredAt && playMusic.expiredAt < Date.now()) {
       // 本地音乐（local:// 协议）不会过期，跳过清除
-      if (!playMusic.playMusicUrl?.startsWith('local://')) {
+      if (!isLocalPlaybackUrl(playMusic.playMusicUrl)) {
         console.info(`歌曲已过期，重新获取: ${playMusic.name}`);
         playMusic.playMusicUrl = undefined;
       }

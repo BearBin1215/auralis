@@ -229,7 +229,7 @@ async function main() {
   // 8. 设备列表（内核枚举）
   const devices = await evaluate(
     cdp,
-    `window.__ampAudio.getAudioOutputDevices().then((list) => list.slice(0, 5))`
+    `window.__ampAudio.getAudioOutputDevices().then((result) => result?.devices.slice(0, 5))`
   );
   report(
     '设备枚举',

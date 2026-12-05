@@ -91,6 +91,7 @@ export default {
     audioDeviceDesc: 'Select audio output device such as speakers, headphones or Bluetooth devices',
     testAudio: 'Test',
     selectAudioDevice: 'Select output device',
+    systemDefaultOutput: 'System Default',
     showStatusBar: 'Show Status Bar',
     showStatusBarContent:
       'You can display the music control function in your mac status bar (effective after a restart)',

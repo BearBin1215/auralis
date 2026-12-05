@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
@@ -9,6 +9,13 @@ const playerStore = usePlayerCoreStore();
 
 const isLoading = ref(false);
 const isTesting = ref(false);
+const deviceOptions = computed(() => [
+  { label: t('settings.playback.systemDefaultOutput'), value: 'default' },
+  ...playerStore.availableAudioDevices.map((device) => ({
+    label: device.label,
+    value: device.deviceId
+  }))
+]);
 
 const handleRefresh = async () => {
   isLoading.value = true;
@@ -79,12 +86,7 @@ onMounted(() => {
 
     <n-select
       :value="playerStore.audioOutputDeviceId"
-      :options="
-        playerStore.availableAudioDevices.map((d) => ({
-          label: d.label,
-          value: d.deviceId
-        }))
-      "
+      :options="deviceOptions"
       :loading="isLoading"
       :placeholder="t('settings.playback.selectAudioDevice')"
       @update:value="handleDeviceChange"
