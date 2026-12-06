@@ -169,7 +169,10 @@
 
           <!-- Downloaded List -->
           <div v-else class="downloaded-container">
-            <n-spin :show="isLoadingDownloaded">
+            <div
+              class="transition-opacity duration-300"
+              :class="{ 'pointer-events-none select-none opacity-50': isLoadingDownloaded }"
+            >
               <div v-if="downloadedList.length === 0" class="empty-state py-20 text-center">
                 <i
                   class="ri-inbox-archive-line text-5xl mb-4 text-neutral-200 dark:text-neutral-800"
@@ -279,11 +282,19 @@
               >
                 — {{ t('common.noMore') }} —
               </p>
-            </n-spin>
+            </div>
           </div>
         </section>
       </div>
     </n-scrollbar>
+
+    <!-- 加载层相对页面可视区域居中，避免被长列表撑到窗口之外 -->
+    <div
+      v-if="tabName === 'downloaded' && isLoadingDownloaded"
+      class="pointer-events-none absolute inset-0 z-30 flex items-center justify-center"
+    >
+      <n-spin />
+    </div>
 
     <!-- 删除确认对话框 -->
     <n-modal
