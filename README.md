@@ -36,7 +36,7 @@ pnpm tauri dev     # 开发
 pnpm tauri build   # 打 Windows 安装包，产物在 src-tauri/target/release/bundle/nsis/
 ```
 
-本机直连 GitHub 不稳定时，NSIS 工具链的离线处理见 [docs/packaging.md](docs/packaging.md)。
+本机直连 GitHub 不稳定时，NSIS 工具链的离线处理见 [docs/build.md](docs/build.md)。
 
 改 `src/renderer` 前先停掉 `pnpm tauri dev`：Windows 上文件监听器遇到临时文件偶发 `EBUSY`，会让 Vite 退出。
 
@@ -56,19 +56,17 @@ pnpm tauri build   # 打 Windows 安装包，产物在 src-tauri/target/release/
 - 后台连播的私人 FM 需要登录态；`suspend` 恢复后界面曲目元数据可能要刷新一次才对齐。
 - 后台连播切到本地音乐时没有在线歌词可取，桌面歌词窗会显示「无歌词」；网易云曲目不受影响。
 - 后台收藏需要登录态才会同步到网易云，未登录时只记本地、重开界面后合并；后台外挂解析按歌名/歌手匹配，可能命中同名的其它版本（与前台兜底逻辑一致）。
-- 后台输出设备变化会定期检查（默认设备 15 秒、指定设备 30 秒），拔掉耳机/蓝牙断开后最多约半分钟回退到默认设备。
+- 后台输出设备变化会定期检查（默认设备 2 秒、指定设备 30 秒），拔掉耳机/蓝牙断开后最多约半分钟回退到默认设备。
 
 ## 与上游的关系
 
 界面与业务逻辑来自 [algerkong/AlgerMusicPlayer](https://github.com/algerkong/AlgerMusicPlayer) v5.1.0（MIT，版权归上游作者）；
 本项目新增的 Rust 后端与配置按 MIT 发布。许可全文见 `LICENSE` 与 `LICENSE.upstream`，第三方组件见 [NOTICE.md](NOTICE.md)。
-上游升级按「整份导入渲染层 → 重放补丁」处理，补丁清单见 [docs/patches.md](docs/patches.md)。
+上游基线、渲染层补丁清单与同步方式见 [docs/patches.md](docs/patches.md)。
 
 ## 文档
 
 - [docs/architecture.md](docs/architecture.md)：分层、播放内核、桌面外壳、线程与窗口纪律
-- [docs/patches.md](docs/patches.md)：对上游渲染层的改动
-- [docs/packaging.md](docs/packaging.md)：构建与安装包
-- [docs/release.md](docs/release.md)：发布流程
-- [UPSTREAM.md](UPSTREAM.md)：上游基线与同步方式
+- [docs/patches.md](docs/patches.md)：上游基线、渲染层补丁与同步方式
+- [docs/build.md](docs/build.md)：构建、打包与发布流程
 - [CHANGELOG.md](CHANGELOG.md)：版本记录

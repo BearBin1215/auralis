@@ -1,6 +1,5 @@
 # 更新记录
 
-> 状态：现行｜最后核验：2026-12-07｜取代：—
 > 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
 ## [未发布]

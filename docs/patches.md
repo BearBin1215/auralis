@@ -1,17 +1,39 @@
-# 对上游渲染层的改动（补丁清单）
+# 上游代码与补丁
 
-> 状态：现行｜最后核验：2026-12-07｜取代：—
->
-> `src/renderer`、`src/i18n`、`src/shared` 来自上游 v5.1.0（MIT；上游仓库与同步方式见 [UPSTREAM.md](../UPSTREAM.md)）。下面是按功能分组的改动；每处在代码里都有 `AMP-PATCH` 注释，逐条细节用 `git log` 查本仓库历史。
+`src/renderer`、`src/i18n`、`src/shared` 来自上游 [algerkong/AlgerMusicPlayer](https://github.com/algerkong/AlgerMusicPlayer)（MIT），本文件记录上游基线、导入范围、渲染层补丁清单与同步流程。每处补丁在代码里都有 `AMP-PATCH` 注释，逐条细节用 `git log` 查本仓库历史。
 
-## 1. 去品牌化与推广清理
+## 基线
+
+| 项 | 值 |
+| --- | --- |
+| 仓库 | https://github.com/algerkong/AlgerMusicPlayer |
+| 版本 | v5.1.0 |
+| commit | `59f71148af96a35b055b5bda87983a4a2c738e08` |
+| 许可 | MIT（见 `LICENSE.upstream`） |
+
+## 导入范围
+
+| 上游路径 | 本项目路径 | 说明 |
+| --- | --- | --- |
+| `src/renderer/**` | `src/renderer/**` | 原样导入，仅打补丁（见下） |
+| `src/i18n/**` | `src/i18n/**` | 语言包与 i18n 入口 |
+| `src/shared/**` | `src/shared/**` | 前后端共享类型（appUpdate、shortcuts） |
+| `src/main/set.json` | `src/shared/set.json` | 默认配置，前后端唯一来源 |
+| `resources/favicon.ico` | `public/favicon.ico` | 页面图标 |
+| `LICENSE` | `LICENSE.upstream` | 保留上游许可 |
+
+未导入：`src/main/**`（Electron 主进程，Rust 重写）、`src/preload/**`（由注入脚本替代）、electron-vite / electron-builder 配置、`android/`、`docs/` 图片、`.github/`。
+
+## 补丁清单
+
+### 1. 去品牌化与推广清理
 
 - 删除上游的推广/捐赠内容：欢迎下载页（`TrafficWarningDrawer`）、捐赠弹层（`DisclaimerModal` 里的捐赠/二维码流程）、捐赠列表、安装 App/移动端更新弹窗、设置里的「捐赠支持」页、支付宝/微信/公众号图片。
 - `TitleBar` / `index.html` / `playerCore` 的标题、`AboutTab` 文案改成 Auralis；关于页写清与上游的关系、许可与出处。
 - 搜索栏去掉「喝咖啡」与 GitHub 捐赠按钮、去掉上游更新检查跳转；`index.html` 去掉 SEO 与作者元数据。
 - i18n 删除 `donation` 命名空间与已移除功能的文案（`installApp`、收付款、咖啡等）。
 
-## 2. 播放适配
+### 2. 播放适配
 
 - `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断；初始音量、倍速、EQ 与暂停态随播放命令一并提交，已失效的请求与旧音频对象不再干扰当前歌曲。
 - 输出设备恢复统一由 Rust 内核处理；前端同步 `audio-output-changed` 的实际选择，按 `recoveringOutput` 冻结失效输出的进度，避免设备恢复失败时重新取址或跳歌。窗口恢复沿用内核倍速，不再延迟重设。
@@ -26,7 +48,7 @@
 - `store/modules/playerCore.ts`：`isFmPlaying` 加入持久化，界面重建后后台仍能识别正在播放私人 FM。
 - `store/modules/settings.ts`：初始化不回写整份配置，保存时只提交变化字段；Rust 合并这些字段，保留原生端新增的曲库目录等配置。
 
-## 3. 桌面与窗口
+### 3. 桌面与窗口
 
 - `layout/components/TitleBar.vue`：无边框窗口的拖拽与窗口按钮走 Tauri 命令。
 - 迷你模式、桌面歌词窗、登录窗、快捷键设置、更新检查等界面能力改为调用 Tauri 命令（`utils/update.ts` 走 `app-update:*` 通道）。
@@ -35,7 +57,7 @@
 - `components/lyric/ThemeColorPanel.vue`：阻止面板内的鼠标按下事件冒泡，关闭、选色和输入时不再触发外层窗口拖动。
 - `views/set/tabs/AboutTab.vue`、`ServerSetting.vue`：外链统一走系统浏览器，不再用 `window.open`。
 
-## 4. 界面行为与性能
+### 4. 界面行为与性能
 
 - `layout/components/SearchBar.vue`：展开动画改 `flex-grow` 插值；搜索类型下拉从悬停改点击，避免误触。
 - `views/login/index.vue`：去掉 `animate.css` 双层动画，切 tab 改成 0.16s CSS 过渡。
@@ -43,17 +65,23 @@
 - `components/common/UpdateModal.vue`：release notes 先过白名单净化再渲染（不新增依赖）。
 - 全局：`v-html` 只保留在净化后的更新说明里，歌名/歌手简介一律文本插值。
 
-## 5. Tauri 兼容层
+### 5. Tauri 兼容层
 
 - `src-tauri/assets/preload_shim.js`：把 Electron 的 `ipcRenderer`（send/invoke/on/sendSync）映射到 Tauri 命令与事件；同一通道共用监听、限定当前窗口，处理异步注册期间的取消并提供 `ready()` 等待注册完成。统一注入用户配置与 `__AMP_BOOTSTRAP__` 启动快照（内核状态与队列快照，机制见 [architecture.md](architecture.md)「关键数据流 · 窗口重建」）；失败时把错误抛出（脱敏后上报），不再静默返回 null。
 
-## 6. 依赖升级适配
+### 6. 依赖升级适配
 
 - vue-router 5：全局前置守卫从 `next()` 回调改为返回值写法（`next()` 已弃用，运行时会告警）。
 - vue-tsc 3：`v-for` 遍历 `any` 时索引推导为 `string | number`，`views/search/SearchResult.vue` 用 `Number(index)` 转成数字，`layout/components/AppMenu.vue` 的 `isChecked` / `iconStyle` 参数放宽为 `number | string`。
 
-## 同步上游的做法
+## 同步上游
 
-1. 记下新版本 commit，整份替换 `src/renderer`、`src/i18n`、`src/shared`；
-2. 按本清单逐组重放改动（`AMP-PATCH` 注释可 grep）；
-3. 跑 `pnpm typecheck`、`pnpm build`，再实测播放、歌词窗、托盘、下载页与设置页。
+上游继续在 `main` 上迭代，同步流程：
+
+1. 取新版本 tag，按「导入范围」比对改动量（`git diff --stat v5.1.0 <new> -- src/renderer src/i18n src/shared`），整份替换 `src/renderer`、`src/i18n`、`src/shared`；
+2. 新建分支，用 `git diff` 检查覆盖有没有盖掉本项目的补丁，按上面清单逐组重放（`AMP-PATCH` 注释可 grep）；
+3. 上游改动涉及 Electron 专属能力时，同时在 Rust 侧补充对应命令；
+4. 跑 `pnpm typecheck`、`pnpm build`，实测播放、歌词窗、托盘、下载页与设置页；
+5. 合并后更新本文件的基线表。
+
+不自动跟随主线。侦查用的浅克隆放在 `.upstream/`（已 gitignore），可随时 `git clone --depth 1 --branch v5.1.0` 重建。
