@@ -31,7 +31,13 @@ interface AudioDevicesResult {
 /** Rust 内核通过 audio:event 推送的事件 */
 type KernelAudioEvent =
   | { type: 'progress'; positionSecs: number; durationSecs: number; playing: boolean }
-  | { type: 'state'; playing: boolean; positionSecs: number; durationSecs: number }
+  | {
+      type: 'state';
+      playing: boolean;
+      positionSecs: number;
+      durationSecs: number;
+      recoveringOutput?: boolean;
+    }
   | { type: 'end' }
   | { type: 'error'; message: string };
 
@@ -41,10 +47,12 @@ interface BootstrapAudio {
   paused?: boolean;
   positionSecs?: number;
   durationSecs?: number;
+  rate?: number;
   url?: string | null;
   /** 内核当前音量；null/缺省表示本次进程内还没设置过（冷启动）。 */
   volume?: number | null;
   deviceId?: string | null;
+  recoveringOutput?: boolean;
 }
 
 interface BootstrapSnapshot {
@@ -156,6 +164,10 @@ class AudioService {
   // ==================== 内核播放状态（单一解码链） ====================
   private kernelPlaying = false;
 
+  private recoveringOutput = false;
+
+  private resumePending = false;
+
   private loading = false;
 
   private transitioning = false;
@@ -236,9 +248,19 @@ class AudioService {
       ? Math.max(0, Math.min(1, parsedVolume))
       : 1;
 
-    // 界面重建（后台策略销毁过）时以内核音量为准：后台快捷键可能已经改过它。
-    // 冷启动内核还没有音量，把持久化值推过去，后台快捷键才能从保存值开始调。
-    const kernelVolume = readBootstrap().audio?.volume;
+    // 界面重建时沿用内核倍速，保证进度插值与实际播放一致。
+    const kernelAudio = readBootstrap().audio;
+    if (
+      kernelAudio?.url &&
+      typeof kernelAudio.rate === 'number' &&
+      Number.isFinite(kernelAudio.rate) &&
+      kernelAudio.rate > 0
+    ) {
+      this.playbackRate = kernelAudio.rate;
+    }
+
+    // 后台快捷键可能已改过音量：重建时以内核为准，冷启动则恢复持久化值。
+    const kernelVolume = kernelAudio?.volume;
     if (typeof kernelVolume === 'number') {
       this.volumeValue = Math.max(0, Math.min(1, kernelVolume));
       localStorage.setItem('volume', this.volumeValue.toString());
@@ -278,6 +300,9 @@ class AudioService {
     switch (event.type) {
       case 'progress':
       case 'state': {
+        if (event.type === 'state') {
+          this.recoveringOutput = event.recoveringOutput === true;
+        }
         this.updateFromKernel(
           event.positionSecs,
           event.durationSecs,
@@ -330,9 +355,11 @@ class AudioService {
     const skipPosition = now - this.lastLocalSeekTimestamp < SEEK_SETTLE_MS;
 
     if (previousPlaying && !playing) {
-      // 暂停：把插值冻结在当前时刻
-      const frozen = this.getCurrentPosition();
-      this.basePositionSecs = frozen;
+      // 输出失效时以内核最后实际播放的位置冻结，避免界面继续显示虚假的进度。
+      this.basePositionSecs =
+        this.recoveringOutput && Number.isFinite(positionSecs)
+          ? Math.max(0, positionSecs)
+          : this.getCurrentPosition();
       this.baseTimestamp = now;
     } else if (!skipPosition && typeof positionSecs === 'number' && Number.isFinite(positionSecs)) {
       this.basePositionSecs = Math.max(0, positionSecs);
@@ -686,6 +713,7 @@ class AudioService {
     this.baseTimestamp = performance.now();
     this.lastLocalSeekTimestamp = performance.now();
     this.kernelPlaying = audio.playing === true;
+    this.recoveringOutput = audio.recoveringOutput === true;
     this.loading = false;
     this.transitioning = false;
 
@@ -937,38 +965,30 @@ class AudioService {
   public resume(): void {
     this.forceResetOperationLock();
 
-    if (!this.currentSound) {
-      // 没有音频对象时，直接尝试让内核恢复
-      invoke('audio_resume').catch((error) => {
-        console.error('恢复播放失败:', error);
-      });
-      return;
-    }
+    if (this.kernelPlaying || this.resumePending) return;
 
-    if (this.kernelPlaying) return;
-
-    void this.resumeKernelPlayback(0);
+    void this.resumeKernelPlayback();
   }
 
-  private async resumeKernelPlayback(retry: number): Promise<void> {
+  private async resumeKernelPlayback(): Promise<void> {
+    this.resumePending = true;
     try {
-      await invoke('audio_resume');
-      this.kernelPlaying = true;
-      this.baseTimestamp = performance.now();
-      this.updateMediaSessionState(true);
-      this.emit('play');
-    } catch (error) {
-      console.error('Audio play error:', error);
-      this.emit('playerror', { track: this.currentTrack, error });
+      const state = await invoke<BootstrapAudio>('audio_resume').catch(async (error) => {
+        console.error('恢复播放失败:', error);
+        // 失败回复与恢复事件可能交错，重新读取内核实际状态。
+        return invoke<BootstrapAudio>('audio_status').catch(() => null);
+      });
+      if (!state) return;
 
-      if (retry < 1) {
-        console.log('Retrying resume (1/1)...');
-        setTimeout(() => {
-          void this.resumeKernelPlayback(retry + 1);
-        }, 1000);
-      } else {
-        this.emit('url_expired', this.currentTrack);
-      }
+      this.recoveringOutput = state.recoveringOutput === true;
+      this.updateFromKernel(
+        state.positionSecs ?? this.basePositionSecs,
+        state.durationSecs ?? this.durationSecs,
+        state.playing === true,
+        true
+      );
+    } finally {
+      this.resumePending = false;
     }
   }
 
@@ -987,6 +1007,7 @@ class AudioService {
       this.currentSound = null;
       this.currentTrack = null;
       this.kernelPlaying = false;
+      this.recoveringOutput = false;
       this.loading = false;
       this.basePositionSecs = 0;
       this.baseTimestamp = 0;
@@ -1128,6 +1149,7 @@ class AudioService {
 
   public setPlaybackRate(rate: number) {
     const targetRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+    if (targetRate === this.playbackRate) return;
 
     // 先把当前插值位置结算掉，避免换速率后位置跳变
     const currentPosition = this.getCurrentPosition();

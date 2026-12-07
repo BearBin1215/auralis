@@ -14,6 +14,7 @@
 ## 2. 播放适配
 
 - `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断。
+- 输出设备恢复统一由 Rust 内核处理；前端同步 `audio-output-changed` 的实际选择，按 `recoveringOutput` 冻结失效输出的进度，避免设备恢复失败时重新取址或跳歌。窗口恢复沿用内核倍速，不再延迟重设。
 - `hooks/MusicHook.ts`：切歌、歌词推送与媒体会话元数据改为读取内核状态；内核数据缺失的字段按可选值处理。
 - `views/lyric/index.vue`：歌词窗自己轮询内核进度（`lrcTimeArray` 按秒比较），主窗口销毁后仍继续滚动；主界面不在时按 `lyric:state` 的当前曲目自行取词（后台打开歌词窗、后台切歌都能加载）。
 - `services/lyricLoader.ts`（新增）：歌词取用与解析（磁盘缓存 / 本地 API、逐字歌词、翻译行对齐），主窗口 `loadLrc` 与桌面歌词窗共用，避免两套解析规则走样。

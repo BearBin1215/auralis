@@ -4,6 +4,7 @@
 //! 一条名为 `amp-audio` 的线程里，命令通过 mpsc 送进去、用一次性通道回收结果。
 //! 渲染层只跟 `AudioEngine` 交互，因此窗口隐藏、WebView 挂起都不会打断播放。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::eq::{EqHandle, EqParams, EqSource};
 use super::source::SourceReader;
@@ -33,6 +34,10 @@ const END_POSITION_TOLERANCE: f64 = 1.0;
 const STARTUP_GRACE: Duration = Duration::from_secs(2);
 /// 启动宽限内认为「位置还在起点」的阈值（秒）。
 const STARTUP_POSITION: f64 = 0.2;
+/// 默认设备检查与输出失败后的重试间隔；暂停和前台状态也参与检查。
+const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// 指定设备只在低频检查时枚举，避免反复激活蓝牙端点。
+const SPECIFIC_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 「一首歌自然播完」的回调：主窗口被销毁时由 Rust 接管队列推进，界面在时渲染层自己处理。
 ///
@@ -71,8 +76,9 @@ struct Snapshot {
     volume: Option<f32>,
     /// None 表示本次进程还未恢复输出设备设置。
     device_id: Option<String>,
-    /// 当前输出流实际打开的设备名（后台设备监测拿它和系统默认/现存设备比较）。
+    /// 当前输出流实际打开的设备名，供状态查询与排障。
     device_name: Option<String>,
+    recovering_output: bool,
 }
 
 enum Cmd {
@@ -97,14 +103,7 @@ enum Cmd {
         id: String,
         reply: Sender<Result<String, String>>,
     },
-    /// 枚举输出设备（后台设备监测用）。
-    ProbeDefault(Sender<Result<Value, String>>),
-    /// 指定设备是否还在（只在不使用默认设备时才枚举）。
-    CheckDevice {
-        name: String,
-        reply: Sender<Result<bool, String>>,
-    },
-    /// 输出设备消失 / 默认设备变化：在默认设备上重建输出流继续播。
+    /// 排障命令：在默认设备上重建输出流。
     RestartOutput(Sender<Result<(), String>>),
 }
 
@@ -143,6 +142,10 @@ impl AudioEngine {
             ended: true,
             device_id: String::new(),
             device_name: None,
+            output_failed: Arc::new(AtomicBool::new(false)),
+            recovering_output: false,
+            next_output_check: Instant::now(),
+            next_specific_check: Instant::now() + SPECIFIC_CHECK_INTERVAL,
             last_progress: Instant::now(),
             status_file: std::env::var("AMP_AUDIO_STATUS_FILE").ok(),
         };
@@ -195,7 +198,7 @@ impl AudioEngine {
     }
 
     pub fn resume(&self) -> Result<(), String> {
-        self.request(Cmd::Resume, Duration::from_secs(5))
+        self.request(Cmd::Resume, Duration::from_secs(30))
     }
 
     pub fn stop(&self) {
@@ -263,24 +266,11 @@ impl AudioEngine {
             "volume": snap.volume,
             "deviceId": snap.device_id,
             "deviceName": snap.device_name,
+            "recoveringOutput": snap.recovering_output,
         })
     }
 
-    /// 只读系统默认输出设备的名字（不枚举其它端点，代价小）。
-    pub fn probe_default_device(&self) -> Result<Value, String> {
-        self.request(Cmd::ProbeDefault, Duration::from_secs(5))
-    }
-
-    /// 指定输出设备是否还在（会枚举一次，调用方要控制频率）。
-    pub fn has_output_device(&self, name: &str) -> Result<bool, String> {
-        let name = name.to_string();
-        self.request(
-            move |reply| Cmd::CheckDevice { name, reply },
-            Duration::from_secs(5),
-        )
-    }
-
-    /// 后台检测到当前输出设备没了/默认设备变了：在默认设备上重建输出流并续播。
+    /// 排障入口：在默认设备上重建输出流并保留播放位置与暂停状态。
     pub fn restart_output(&self) -> Result<(), String> {
         self.request(Cmd::RestartOutput, Duration::from_secs(30))
     }
@@ -309,6 +299,11 @@ struct Worker {
     /// 当前输出流实际打开的设备名：切换设备前用它判断「目标其实是同一台」，
     /// 避免蓝牙端点因为枚举序号变化被无谓地重建（重建会让声音停几秒）。
     device_name: Option<String>,
+    /// 每条输出流独立持有错误标志；旧流的迟到回调不会污染新流。
+    output_failed: Arc<AtomicBool>,
+    recovering_output: bool,
+    next_output_check: Instant,
+    next_specific_check: Instant,
     last_progress: Instant,
     /// 排障用：设置 AMP_AUDIO_STATUS_FILE 时，把播放状态按 250ms 写进该文件。
     status_file: Option<String>,
@@ -388,12 +383,6 @@ impl Worker {
                 let result = self.set_device(&id).map(|()| self.sync_device_selection());
                 let _ = reply.send(result);
             }
-            Cmd::ProbeDefault(reply) => {
-                let _ = reply.send(self.probe_default_device());
-            }
-            Cmd::CheckDevice { name, reply } => {
-                let _ = reply.send(self.output_device_exists(&name));
-            }
             Cmd::RestartOutput(reply) => {
                 let _ = reply.send(self.restart_output());
             }
@@ -444,11 +433,11 @@ impl Worker {
             return Err("音频输出未就绪".into());
         };
         let sink = Sink::connect_new(stream.mixer());
-        sink.set_volume(self.volume);
-        sink.append(chain);
         if paused {
             sink.pause();
         }
+        sink.set_volume(self.volume);
+        sink.append(chain);
 
         self.sink = Some(sink);
         self.url = Some(url.to_string());
@@ -459,6 +448,9 @@ impl Worker {
         self.opened_at = Instant::now();
         self.paused = paused;
         self.ended = false;
+        self.recovering_output = false;
+        self.next_output_check = Instant::now() + OUTPUT_CHECK_INTERVAL;
+        self.next_specific_check = Instant::now() + SPECIFIC_CHECK_INTERVAL;
         self.last_progress = Instant::now();
         self.update_snapshot(start_secs);
 
@@ -470,47 +462,26 @@ impl Worker {
     }
 
     fn ensure_stream(&mut self) -> Result<(), String> {
-        if self.stream.is_some() {
+        let default_changed = self.device_id.is_empty()
+            && default_output_label().is_some_and(|name| Some(name) != self.device_name);
+        if self.stream.is_some() && !self.output_failed.load(Ordering::Acquire) && !default_changed
+        {
             return Ok(());
         }
-        let (stream, device_name) = if self.device_id.is_empty() {
-            let stream = OutputStreamBuilder::open_default_stream()
-                .map_err(|e| format!("打开默认音频输出失败: {e}"))?;
-            (stream, default_output_label())
-        } else {
-            // 指定设备：优先按名称解析（旧配置里的序号也兼容）。
-            // 设备已经不在时回退到系统默认，避免拔掉设备后播放彻底失败。
-            match resolve_output_device(&self.device_id).and_then(|device| {
-                let name = device_label(&device);
-                let builder = OutputStreamBuilder::from_device(device)
-                    .map_err(|e| format!("读取输出设备失败: {e}"))?;
-                let stream = builder
-                    .open_stream_or_fallback()
-                    .map_err(|e| format!("打开输出设备失败: {e}"))?;
-                Ok((stream, Some(name)))
-            }) {
-                Ok(output) => output,
-                Err(err) => {
-                    eprintln!("[audio] 指定的输出设备不可用（{err}），回退到默认设备");
-                    // 记住回退结果：后续重建解码链直接走默认设备，不用每次枚举试探。
-                    self.device_id.clear();
-                    self.sync_device_selection();
-                    let stream = OutputStreamBuilder::open_default_stream()
-                        .map_err(|e| format!("打开默认音频输出失败: {e}"))?;
-                    (stream, default_output_label())
-                }
-            }
-        };
+        let output = open_output(&self.device_id)?;
         println!(
             "[audio] 输出流已打开 sr={} ch={} device={}",
-            stream.config().sample_rate(),
-            stream.config().channel_count(),
-            device_name.as_deref().unwrap_or("默认")
+            output.stream.config().sample_rate(),
+            output.stream.config().channel_count(),
+            output.name
         );
-        self.device_name = device_name.clone();
-        self.stream = Some(stream);
+        self.device_id = output.id;
+        self.device_name = Some(output.name);
+        self.output_failed = output.failed;
+        self.stream = Some(output.stream);
+        self.sync_device_selection();
         if let Ok(mut snap) = self.snap.lock() {
-            snap.device_name = device_name;
+            snap.device_name = self.device_name.clone();
         }
         Ok(())
     }
@@ -518,6 +489,8 @@ impl Worker {
     fn pause(&mut self) -> Result<(), String> {
         if let Some(sink) = &self.sink {
             sink.pause();
+        }
+        if self.url.is_some() {
             self.paused = true;
             self.emit_state();
         }
@@ -525,6 +498,26 @@ impl Worker {
     }
 
     fn resume(&mut self) -> Result<(), String> {
+        if self.url.is_none() {
+            return Err("没有可继续播放的歌曲".into());
+        }
+        let default_changed = self.device_id.is_empty()
+            && default_output_label().is_some_and(|name| Some(name) != self.device_name);
+        if self.output_failed.load(Ordering::Acquire)
+            || self.recovering_output
+            || self.stream.is_none()
+            || self.sink.is_none()
+            || default_changed
+        {
+            self.begin_output_recovery();
+            self.paused = false;
+            let result = self.rebuild_output(&self.device_id.clone());
+            if result.is_err() {
+                self.next_output_check = Instant::now() + OUTPUT_CHECK_INTERVAL;
+                self.emit_state();
+            }
+            return result;
+        }
         if let Some(sink) = &self.sink {
             sink.play();
             self.paused = false;
@@ -542,8 +535,9 @@ impl Worker {
         self.base_secs = 0.0;
         self.paused = false;
         self.ended = true;
+        self.recovering_output = false;
         if let Ok(mut snap) = self.snap.lock() {
-            // 停播后保留音量、输出设备设置与设备名（后台设备监测还要用）。
+            // 停播后保留音量和输出设备设置，供下次播放与窗口重建沿用。
             let volume = snap.volume;
             let device_id = snap.device_id.take();
             let device_name = snap.device_name.take();
@@ -562,6 +556,11 @@ impl Worker {
             return Ok(0.0);
         };
         let target = secs.max(0.0).min(self.duration_secs());
+        if self.recovering_output {
+            self.base_secs = target;
+            self.emit_state();
+            return Ok(target);
+        }
         let was_paused = self.paused;
         self.sink = None;
         self.open_chain(&url, target, was_paused)?;
@@ -570,8 +569,17 @@ impl Worker {
     }
 
     fn set_rate(&mut self, rate: f32) -> Result<(), String> {
+        // 窗口恢复或重复设置同一倍速时保留正在输出的播放链。
+        if rate == self.rate {
+            return Ok(());
+        }
         let old = self.rate;
+        let position = self.position_secs();
         self.rate = rate;
+        if self.recovering_output {
+            self.update_snapshot(position);
+            return Ok(());
+        }
         if self.sink.is_none() {
             self.update_snapshot(0.0);
             return Ok(());
@@ -579,21 +587,23 @@ impl Worker {
         let Some(url) = self.url.clone() else {
             return Ok(());
         };
-        let position = self.position_secs();
         let was_paused = self.paused;
         self.sink = None;
         if let Err(err) = self.open_chain(&url, position, was_paused) {
             self.rate = old;
             return Err(err);
         }
-        self.update_snapshot(position);
         self.emit_state();
         Ok(())
     }
 
     fn set_device(&mut self, id: &str) -> Result<(), String> {
         let id = if id == "default" { "" } else { id };
-        if id == self.device_id {
+        let failed = self.output_failed.load(Ordering::Acquire)
+            || self.recovering_output
+            || (id.is_empty()
+                && default_output_label().is_some_and(|name| Some(name) != self.device_name));
+        if id == self.device_id && !failed {
             return Ok(());
         }
         let (next, target_name) = if id.is_empty() {
@@ -605,63 +615,34 @@ impl Worker {
             let name = device_label(&resolve_output_device(id)?);
             (name.clone(), Some(name))
         };
-        if next == self.device_id {
+        if next == self.device_id && !failed {
             return Ok(());
         }
         // 目标与当前实际打开的是同一台设备（例如旧序号恰好指向同一台）：
         // 只更新记录，不重建输出流——重建会让蓝牙端点重新协商，声音一停就是几秒。
-        if target_name.is_some() && self.device_name == target_name {
+        if target_name.is_some() && self.device_name == target_name && !failed {
             self.device_id = next;
             return Ok(());
         }
-        let resume = self.url.clone();
-        let position = self.position_secs();
-        let was_paused = self.paused;
-        let was_playing = self.sink.is_some();
-        self.sink = None;
-        self.stream = None;
-        self.device_name = None;
-        self.device_id = next;
-        if !was_playing {
+        if self.url.is_none() {
+            self.stream = None;
+            self.device_name = None;
+            self.device_id = next;
             return Ok(());
         }
-        let Some(url) = resume else {
-            return Ok(());
-        };
-        self.open_chain(&url, position, was_paused)?;
-        self.update_snapshot(position);
-        self.emit_state();
-        Ok(())
+        self.rebuild_output(&next)
     }
 
-    /// 只读系统默认输出设备名，供后台设备监测比较（不枚举其它端点）。
-    fn probe_default_device(&self) -> Result<Value, String> {
-        Ok(json!({ "defaultName": default_output_label() }))
-    }
-
-    /// 指定设备是否还在。只有用户选了非默认设备时才会走到这里，调用方控制频率。
-    fn output_device_exists(&self, name: &str) -> Result<bool, String> {
-        let devices = output_devices()?;
-        Ok(devices.iter().any(|device| device_label(device) == name))
-    }
-
-    /// 在默认设备上重建输出流并从当前位置续播。
-    ///
-    /// 关键点：先在新流上把解码链完整建好（含 seek），成功后才丢掉旧流。任何一步失败都
-    /// 直接返回错误，旧流原样保留——绝不能出现「设备没换成、播放也停了」。
     fn restart_output(&mut self) -> Result<(), String> {
+        self.rebuild_output("")
+    }
+
+    /// 先准备新播放链（含定位），成功后替换输出；失败时保留旧输出。
+    fn rebuild_output(&mut self, device_id: &str) -> Result<(), String> {
         let Some(url) = self.url.clone() else {
             return Ok(());
         };
-        if self.sink.is_none() {
-            return Ok(());
-        }
-        let position = self.position_secs();
         let was_paused = self.paused;
-
-        let stream = OutputStreamBuilder::open_default_stream()
-            .map_err(|err| format!("重建输出流失败: {err}"))?;
-        let device_name = default_output_label();
 
         let reader = SourceReader::open_cached(&self.app, &url)?;
         let mut decoder = reader
@@ -670,6 +651,8 @@ impl Worker {
         let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
         let sample_rate = decoder.sample_rate();
         let channels = decoder.channels();
+        let output = open_output(device_id)?;
+        let position = self.position_secs();
         if position > 0.5 {
             decoder
                 .try_seek(Duration::from_secs_f64(position))
@@ -677,19 +660,23 @@ impl Worker {
         }
         let eq_source = EqSource::new(decoder, self.eq.clone());
         let chain: Chain = eq_source.speed(self.rate);
-        let sink = Sink::connect_new(stream.mixer());
+        let sink = Sink::connect_new(output.stream.mixer());
+        // 新链先保持暂停，避免新旧输出短暂叠加或重复消耗进度。
+        sink.pause();
         sink.set_volume(self.volume);
         sink.append(chain);
-        if was_paused {
-            sink.pause();
+        if output.failed.load(Ordering::Acquire) {
+            return Err("新音频输出已失效，等待设备就绪后重试".into());
         }
 
         // 新链已经就绪：从这里开始替换旧输出流，不再有失败分支。
         self.sink = None;
-        self.stream = Some(stream);
+        self.stream = Some(output.stream);
         self.sink = Some(sink);
-        self.device_id.clear();
-        self.device_name = device_name.clone();
+        self.device_id = output.id;
+        self.device_name = Some(output.name);
+        self.output_failed = output.failed;
+        self.recovering_output = false;
         self.duration = duration;
         self.sample_rate = sample_rate;
         self.channels = channels;
@@ -698,14 +685,75 @@ impl Worker {
         self.paused = was_paused;
         self.ended = false;
         self.last_progress = Instant::now();
-        if let Ok(mut snap) = self.snap.lock() {
-            snap.device_id = Some("default".into());
-            snap.device_name = device_name;
+        self.next_output_check = Instant::now() + OUTPUT_CHECK_INTERVAL;
+        self.next_specific_check = Instant::now() + SPECIFIC_CHECK_INTERVAL;
+        if !was_paused {
+            if let Some(sink) = &self.sink {
+                sink.play();
+            }
         }
-        self.update_snapshot(position);
+        self.sync_device_selection();
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.device_name = self.device_name.clone();
+        }
         self.emit_state();
         println!("[audio] 输出设备已重建，从 {position:.1}s 续播");
         Ok(())
+    }
+
+    fn begin_output_recovery(&mut self) {
+        if self.recovering_output {
+            return;
+        }
+        let position = self.position_secs();
+        if let Some(sink) = &self.sink {
+            sink.pause();
+        }
+        self.base_secs = position;
+        self.recovering_output = true;
+        self.next_output_check = Instant::now();
+        self.emit_state();
+    }
+
+    /// 所有窗口状态与暂停期间都检查；输出错误标志不依赖设备名是否变化。
+    fn check_output(&mut self) {
+        if self.url.is_none() {
+            return;
+        }
+        if self.output_failed.load(Ordering::Acquire) {
+            self.begin_output_recovery();
+        }
+        let now = Instant::now();
+        if now < self.next_output_check {
+            return;
+        }
+        self.next_output_check = now + OUTPUT_CHECK_INTERVAL;
+        let mut target = self.device_id.clone();
+        let changed = if target.is_empty() {
+            default_output_label().is_some_and(|name| Some(name) != self.device_name)
+        } else if now >= self.next_specific_check {
+            self.next_specific_check = now + SPECIFIC_CHECK_INTERVAL;
+            let missing = output_devices()
+                .map(|devices| {
+                    !devices
+                        .iter()
+                        .any(|device| Some(device_label(device)) == self.device_name)
+                })
+                .unwrap_or(false);
+            if missing {
+                target.clear();
+            }
+            missing
+        } else {
+            false
+        };
+        if self.recovering_output || changed {
+            if let Err(err) = self.rebuild_output(&target) {
+                eprintln!("[audio] 恢复输出失败，保留歌曲和位置稍后重试: {err}");
+            }
+            // 打开设备、解码和定位都可能耗时，间隔从本次尝试完成后计算。
+            self.next_output_check = Instant::now() + OUTPUT_CHECK_INTERVAL;
+        }
     }
 
     fn sync_device_selection(&self) -> String {
@@ -714,8 +762,15 @@ impl Worker {
         } else {
             self.device_id.clone()
         };
-        if let Ok(mut snap) = self.snap.lock() {
+        let changed = if let Ok(mut snap) = self.snap.lock() {
+            let changed = snap.device_id.as_deref() != Some(id.as_str());
             snap.device_id = Some(id.clone());
+            changed
+        } else {
+            false
+        };
+        if changed {
+            let _ = self.app.emit("ipc:audio-output-changed", &id);
         }
         id
     }
@@ -725,6 +780,9 @@ impl Worker {
     }
 
     fn position_secs(&self) -> f64 {
+        if self.recovering_output {
+            return self.base_secs;
+        }
         match &self.sink {
             Some(sink) => self.base_secs + sink.get_pos().as_secs_f64() * self.rate as f64,
             None => 0.0,
@@ -732,7 +790,7 @@ impl Worker {
     }
 
     fn update_snapshot(&mut self, position: f64) {
-        let playing = self.sink.is_some() && !self.paused;
+        let playing = self.sink.is_some() && !self.paused && !self.recovering_output;
         if let Ok(mut snap) = self.snap.lock() {
             snap.playing = playing;
             snap.paused = self.paused;
@@ -740,11 +798,13 @@ impl Worker {
             snap.duration_secs = self.duration_secs();
             snap.rate = self.rate;
             snap.url = self.url.clone();
+            snap.recovering_output = self.recovering_output;
         }
     }
 
     fn tick(&mut self) {
-        if self.sink.is_none() {
+        self.check_output();
+        if self.sink.is_none() || self.recovering_output {
             return;
         }
         let position = self.position_secs();
@@ -787,6 +847,7 @@ impl Worker {
     fn finish_playback(&mut self, kind: StopKind, position: f64) {
         self.ended = true;
         self.paused = false;
+        self.recovering_output = false;
         let duration = self.duration_secs();
         let final_position = match kind {
             StopKind::Finished => duration.max(position),
@@ -800,6 +861,7 @@ impl Worker {
             snap.position_secs = final_position;
             snap.duration_secs = duration;
             snap.url = None;
+            snap.recovering_output = false;
         }
 
         match kind {
@@ -835,10 +897,27 @@ impl Worker {
         let position = self.position_secs();
         self.update_snapshot(position);
         self.dump_status(position);
+        if let Some(state) = self.app.try_state::<crate::AppState>() {
+            let playing = self.sink.is_some() && !self.paused && !self.recovering_output;
+            let changed = if let Ok(mut value) = state.playing.lock() {
+                let changed = *value != playing;
+                *value = playing;
+                changed
+            } else {
+                false
+            };
+            if changed {
+                let app = self.app.clone();
+                let _ = self
+                    .app
+                    .run_on_main_thread(move || crate::desktop::tray::refresh(&app));
+            }
+        }
         self.emit(&json!({
             "type": "state",
-            "playing": self.sink.is_some() && !self.paused,
+            "playing": self.sink.is_some() && !self.paused && !self.recovering_output,
             "paused": self.paused,
+            "recoveringOutput": self.recovering_output,
             "positionSecs": position,
             "durationSecs": self.duration_secs(),
         }));
@@ -850,8 +929,9 @@ impl Worker {
             return;
         };
         let payload = json!({
-            "playing": self.sink.is_some() && !self.paused,
+            "playing": self.sink.is_some() && !self.paused && !self.recovering_output,
             "paused": self.paused,
+            "recoveringOutput": self.recovering_output,
             "positionSecs": position,
             "durationSecs": self.duration_secs(),
             "rate": self.rate,
@@ -874,6 +954,53 @@ impl Drop for Worker {
         self.sink = None;
         self.stream = None;
     }
+}
+
+struct OpenedOutput {
+    stream: OutputStream,
+    id: String,
+    name: String,
+    failed: Arc<AtomicBool>,
+}
+
+fn open_output_device(device: rodio::Device, specific: bool) -> Result<OpenedOutput, String> {
+    let name = device_label(&device);
+    let failed = Arc::new(AtomicBool::new(false));
+    let callback_flag = failed.clone();
+    let stream = OutputStreamBuilder::from_device(device)
+        .map_err(|err| format!("读取音频输出配置失败: {err}"))?
+        .with_error_callback(move |err| {
+            // WASAPI 在设备失效后可能终止输出线程；这里只置位，由 amp-audio 重建。
+            callback_flag.store(true, Ordering::Release);
+            eprintln!("[audio] 输出流失效: {err}");
+        })
+        .open_stream_or_fallback()
+        .map_err(|err| format!("打开音频输出失败: {err}"))?;
+    Ok(OpenedOutput {
+        stream,
+        id: if specific {
+            name.clone()
+        } else {
+            String::new()
+        },
+        name,
+        failed,
+    })
+}
+
+fn open_output(id: &str) -> Result<OpenedOutput, String> {
+    if !id.is_empty() {
+        match resolve_output_device(id).and_then(|device| open_output_device(device, true)) {
+            Ok(output) => return Ok(output),
+            Err(err) => eprintln!("[audio] 指定输出不可用（{err}），尝试系统默认输出"),
+        }
+    }
+    use rodio::cpal::traits::HostTrait;
+    let device = rodio::cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| "系统默认输出设备尚未就绪".to_string())?;
+    // 只在选定的默认端点上尝试不同格式，避免静默切到其它设备后仍记录成默认设备。
+    open_output_device(device, false)
 }
 
 /// 枚举输出设备；渲染层用设备名当 id（枚举序号会随蓝牙重连、端点增减漂移，
@@ -980,11 +1107,14 @@ pub async fn audio_pause(state: State<'_, Arc<AudioEngine>>) -> Result<(), Strin
 }
 
 #[tauri::command]
-pub async fn audio_resume(state: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
+pub async fn audio_resume(state: State<'_, Arc<AudioEngine>>) -> Result<Value, String> {
     let engine = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || engine.resume())
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.resume()?;
+        Ok(engine.status())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1078,8 +1208,226 @@ pub async fn audio_status(state: State<'_, Arc<AudioEngine>>) -> Result<Value, S
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_stop, probe_blocking, StopKind};
+    use super::{
+        classify_stop, probe_blocking, Snapshot, StopKind, Worker, OUTPUT_CHECK_INTERVAL,
+        SPECIFIC_CHECK_INTERVAL,
+    };
+    use crate::audio::eq::EqHandle;
     use crate::audio::source::write_test_wav;
+    use rodio::{buffer::SamplesBuffer, Sink};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[cfg(windows)]
+    fn test_worker(
+        app: &tauri::AppHandle,
+        rate: f32,
+        paused: bool,
+    ) -> (Worker, rodio::queue::SourcesQueueOutput) {
+        let (sink, mut samples) = Sink::new();
+        sink.append(SamplesBuffer::new(1, 8_000, vec![0.5; 80_000]));
+        for _ in 0..4_000 {
+            assert_eq!(samples.next(), Some(0.5));
+        }
+        if paused {
+            sink.pause();
+        }
+        let worker = Worker {
+            app: app.clone(),
+            snap: Arc::new(Mutex::new(Snapshot {
+                rate,
+                ..Snapshot::default()
+            })),
+            eq: Arc::new(EqHandle::default()),
+            stream: None,
+            sink: Some(sink),
+            url: Some("local:///C:/definitely-not-here/rate-test.wav".into()),
+            duration: Duration::from_secs(10),
+            sample_rate: 8_000,
+            channels: 1,
+            base_secs: 2.0,
+            opened_at: Instant::now(),
+            rate,
+            volume: 0.5,
+            paused,
+            ended: false,
+            device_id: String::new(),
+            device_name: None,
+            output_failed: Arc::new(AtomicBool::new(false)),
+            recovering_output: false,
+            next_output_check: Instant::now() + OUTPUT_CHECK_INTERVAL,
+            next_specific_check: Instant::now() + SPECIFIC_CHECK_INTERVAL,
+            last_progress: Instant::now(),
+            status_file: None,
+        };
+        (worker, samples)
+    }
+
+    /// 离线验证重复倍速、设备失效和恢复失败时歌曲、位置及暂停状态不会丢失。
+    #[cfg(windows)]
+    #[test]
+    fn preserves_playback_state_during_rate_repeats_and_output_failures() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::generate_context!())
+            .expect("创建测试应用失败");
+
+        for rate in [1.0, 1.5] {
+            for paused in [false, true] {
+                let (mut worker, samples) = test_worker(app.handle(), rate, paused);
+                let position = worker.position_secs();
+                let opened_at = worker.opened_at;
+                worker.set_rate(rate).expect("相同倍速应直接成功");
+                assert!(worker.stream.is_none(), "不应重新打开系统输出流");
+                assert_eq!(worker.opened_at, opened_at);
+                assert_eq!(worker.position_secs(), position);
+                let sink = worker.sink.as_ref().expect("现有播放队列应保留");
+                assert_eq!(sink.is_paused(), paused);
+                sink.play();
+                // 足够多的样本会经过 rodio 的控制轮询，已被丢弃的 Sink 会变成静音。
+                assert!(samples.take(4_000).all(|sample| sample == 0.5));
+            }
+        }
+
+        for paused in [false, true] {
+            let (mut worker, _samples) = test_worker(app.handle(), 1.5, paused);
+            let url = worker.url.clone();
+            let position = worker.position_secs();
+            worker.device_name = Some("同名蓝牙耳机".into());
+            worker.output_failed.store(true, Ordering::Release);
+            // 错误发生在播放/暂停期间都必须进入恢复；源不可打开则保留旧状态重试。
+            worker.check_output();
+            assert!(worker.recovering_output);
+            assert_eq!(worker.paused, paused);
+            assert_eq!(worker.position_secs(), position);
+            assert_eq!(worker.url, url);
+            assert!(!worker.ended);
+            {
+                let status = worker.snap.lock().unwrap();
+                assert!(!status.playing);
+                assert!(status.recovering_output);
+            }
+            worker.set_rate(0.75).unwrap();
+            assert_eq!(worker.position_secs(), position);
+            worker.seek(5.0).unwrap();
+            assert_eq!(worker.position_secs(), 5.0);
+            worker.pause().unwrap();
+            assert!(worker.paused);
+            worker.check_output();
+            assert_eq!(worker.position_secs(), 5.0);
+            worker.stop_playback();
+            worker.check_output();
+            assert!(!worker.recovering_output);
+            assert!(worker.url.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn waiting_for_source_data_does_not_invalidate_output() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::generate_context!())
+            .unwrap();
+        let (mut worker, mut samples) = test_worker(app.handle(), 1.0, false);
+        worker.device_id = "test-output".into();
+        worker.check_output();
+        let position = worker.position_secs();
+        let opened_at = worker.opened_at;
+
+        // 模拟音源等待数据，保留队列超过三秒后恢复消费。
+        std::thread::sleep(Duration::from_millis(3100));
+        worker.tick();
+        assert!(!worker.output_failed.load(Ordering::Acquire));
+        assert!(!worker.recovering_output);
+        assert_eq!(worker.position_secs(), position);
+        assert!(samples.by_ref().take(4_000).all(|sample| sample == 0.5));
+        worker.tick();
+        assert_eq!(worker.opened_at, opened_at);
+        assert!(worker.position_secs() > position);
+    }
+
+    /// 使用本机默认 WASAPI 输出（静音）验证错误后重建；不依赖蓝牙耳机实际断连。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "需要本机可用的默认音频输出"]
+    fn recovers_invalidated_output_on_real_device() {
+        use std::io::{Seek, SeekFrom, Write};
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::generate_context!())
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "auralis-output-recovery-{}.wav",
+            std::process::id()
+        ));
+        write_test_wav(&path);
+        {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let bytes = 8_000u32 * 2 * 60;
+            file.set_len(44 + bytes as u64).unwrap();
+            file.seek(SeekFrom::Start(4)).unwrap();
+            file.write_all(&(36 + bytes).to_le_bytes()).unwrap();
+            file.seek(SeekFrom::Start(40)).unwrap();
+            file.write_all(&bytes.to_le_bytes()).unwrap();
+        }
+        for paused in [false, true] {
+            let (mut worker, _samples) = test_worker(app.handle(), 1.5, paused);
+            worker.volume = 0.0;
+            let url = path.to_string_lossy().to_string();
+            worker.open_chain(&url, 2.0, paused).unwrap();
+            let old_flag = worker.output_failed.clone();
+            old_flag.store(true, Ordering::Release);
+            worker.check_output();
+            assert!(!worker.recovering_output);
+            assert_eq!(worker.paused, paused);
+            assert_eq!(worker.rate, 1.5);
+            assert!(!Arc::ptr_eq(&old_flag, &worker.output_failed));
+            assert!((worker.position_secs() - 2.0).abs() < 1.0);
+            assert_eq!(worker.sink.as_ref().unwrap().is_paused(), paused);
+            let position = worker.position_secs();
+            std::thread::sleep(Duration::from_millis(200));
+            if paused {
+                assert_eq!(worker.position_secs(), position);
+            } else {
+                assert!(
+                    worker.position_secs() > position,
+                    "重建后实际输出应继续推进"
+                );
+            }
+            let opened_at = worker.opened_at;
+            old_flag.store(true, Ordering::Release);
+            worker.check_output();
+            assert_eq!(worker.opened_at, opened_at, "旧流错误不能触发新流重建");
+
+            // 重建暂时失败后，恢复源并重试仍能继续同一首。
+            worker.url = Some("local:///C:/definitely-not-here/recovery.wav".into());
+            worker.output_failed.store(true, Ordering::Release);
+            worker.check_output();
+            assert!(worker.recovering_output);
+            let position = worker.position_secs();
+            worker.url = Some(url);
+            worker.next_output_check = Instant::now();
+            worker.check_output();
+            assert!(!worker.recovering_output);
+            assert_eq!(worker.paused, paused);
+            assert!((worker.position_secs() - position).abs() < 0.5);
+
+            worker.pause().unwrap();
+            worker.output_failed.store(true, Ordering::Release);
+            worker.resume().unwrap();
+            assert!(!worker.paused);
+            assert!(!worker.recovering_output);
+            let flag = worker.output_failed.clone();
+            assert!(worker
+                .set_device("auralis-nonexistent-device-93ca26")
+                .is_err());
+            assert!(Arc::ptr_eq(&flag, &worker.output_failed));
+            worker.stop_playback();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// `audio_probe` 是渲染层预加载必走的一步（preloadService 拿不到元数据就抛错，
     /// 播放流程根本到不了 `audio_play`）。本地歌曲必须也能返回真实时长与格式。

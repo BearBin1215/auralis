@@ -66,6 +66,10 @@ pub struct HttpReader {
 }
 
 impl HttpReader {
+    pub fn byte_len(&self) -> Option<u64> {
+        self.total
+    }
+
     pub fn open(url: &str) -> io::Result<Self> {
         Self::open_inner(url, None)
     }

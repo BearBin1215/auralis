@@ -1,4 +1,4 @@
-import { cloneDeep, debounce } from 'lodash';
+import { cloneDeep } from 'lodash';
 import { createDiscreteApi } from 'naive-ui';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
@@ -633,6 +633,14 @@ export const usePlayerCoreStore = defineStore(
       // 滑块以对齐后的值为准，避免下一次调音量把内核值顶掉。
       volume.value = audioService.getVolumeValue();
 
+      // 窗口重建时沿用内核倍速；冷启动则在加载音频前恢复保存的倍速。
+      // 不再延迟重设，避免接管播放后又拆掉正在输出的解码链。
+      if (hasKernelTrack) {
+        playbackRate.value = audioService.getPlaybackRate();
+      } else {
+        audioService.setPlaybackRate(playbackRate.value);
+      }
+
       // Rust 侧队列比 localStorage 新（界面销毁期间后台可能已经切歌）：
       // 索引以 Rust 为准；列表内容对不上时同步覆盖，保证恢复后上一首/下一首和 Rust 一致。
       let targetSong: SongResult | null = null;
@@ -740,10 +748,6 @@ export const usePlayerCoreStore = defineStore(
           }
         }
       }
-
-      setTimeout(() => {
-        audioService.setPlaybackRate(playbackRate.value);
-      }, 2000);
     };
 
     // ==================== 音频输出设备管理 ====================
@@ -778,21 +782,10 @@ export const usePlayerCoreStore = defineStore(
      * 初始化设备变化监听
      */
     const initAudioDeviceListener = () => {
-      if (!navigator.mediaDevices) return;
-      // 设备事件常常成串出现（蓝牙握手、端点增减、WebView 重建），合并成一次检查；
-      // 使用系统默认设备时没有需要校验的选择，直接跳过，避免无谓地枚举内核输出设备
-      // （枚举会激活每个音频端点，播放过程中应尽量避免）。
-      const handleDeviceChange = debounce(async () => {
-        if (audioOutputDeviceId.value === 'default') return;
-        if (!(await refreshAudioDevices())) return;
-        const exists = availableAudioDevices.value.some(
-          (d) => d.deviceId === audioOutputDeviceId.value
-        );
-        if (!exists) {
-          await setAudioOutputDevice('default');
-        }
-      }, 800);
-      navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
+      // 设备恢复统一由 Rust 处理，前台只同步实际选择，避免两边抢着重建输出。
+      window.electron?.ipcRenderer.on('audio-output-changed', (_, deviceId: string) => {
+        audioOutputDeviceId.value = deviceId;
+      });
     };
 
     return {

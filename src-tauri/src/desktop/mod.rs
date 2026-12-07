@@ -1,4 +1,3 @@
-pub mod device_watch;
 pub mod favorite;
 pub mod lyric;
 pub mod play_history;
@@ -15,7 +14,6 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::audio::AudioEngine;
-use crate::AppState;
 
 /// 把桌面动作（托盘菜单 / 系统媒体键 / 全局快捷键 / 歌词窗控制按钮）分发给渲染层。
 ///
@@ -63,7 +61,7 @@ fn step_kernel_volume(app: &AppHandle, step: f32) {
     );
 }
 
-/// 界面不在时用内核直接播放/暂停，并同步托盘状态。
+/// 界面不在时用内核直接播放/暂停。
 fn toggle_kernel_playback(app: &AppHandle) {
     let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
         return;
@@ -80,9 +78,4 @@ fn toggle_kernel_playback(app: &AppHandle) {
     } else if let Err(err) = engine.resume() {
         eprintln!("[desktop] 恢复播放失败: {err}");
     }
-    let state = app.state::<AppState>();
-    if let Ok(mut slot) = state.playing.lock() {
-        *slot = !playing;
-    }
-    tray::refresh(app);
 }

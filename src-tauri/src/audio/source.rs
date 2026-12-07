@@ -245,14 +245,10 @@ impl SourceReader {
 
     /// 构造解码器。
     ///
-    /// 本地文件必须把字节数交给 rodio：`Decoder::new` 的默认设置里 `byte_len` 为空、
-    /// 标记为不可 seek，symphonia 会拒绝随机定位（本地歌曲拖动进度条就失败），
-    /// mp3 这类没有精确时间基的格式也估不出总时长。给了长度之后，seek 走 File 的
-    /// seek，时长也能算出来。
-    ///
-    /// HTTP 分支仍用 `Decoder::new`，不改动既有的流式播放行为。
+    /// 文件大小或 HTTP 探测到的总长度必须交给 rodio，否则 symphonia 会拒绝随机定位，
+    /// 输出设备重建后就无法从原进度续播。长度未知的在线源允许流式顺序播放。
     pub fn into_decoder(self) -> Result<Decoder<Self>, rodio::decoder::DecoderError> {
-        match self.file_len() {
+        match self.byte_len() {
             Some(len) => Decoder::<Self>::builder()
                 .with_data(self)
                 .with_byte_len(len)
@@ -262,10 +258,10 @@ impl SourceReader {
         }
     }
 
-    fn file_len(&self) -> Option<u64> {
+    fn byte_len(&self) -> Option<u64> {
         match self {
             SourceReader::File { len, .. } => Some(*len),
-            SourceReader::Http(_) => None,
+            SourceReader::Http(reader) => reader.byte_len(),
         }
     }
 }
@@ -355,6 +351,67 @@ mod tests {
             SourceSpec::Local { path, raw } => (norm(&path), norm(&raw)),
             other => panic!("期望本地路径，实际是 {other:?}"),
         }
+    }
+
+    #[test]
+    fn http_wav_can_seek_for_output_recovery() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join("auralis-http-recovery-test.wav");
+        write_test_wav(&path);
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let shutdown = stopped.clone();
+        let server = std::thread::spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = [0u8; 4096];
+                let Ok(count) = stream.read(&mut request) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&request[..count]).to_lowercase();
+                let range = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="));
+                let (start, end) = range.and_then(|value| value.split_once('-')).unwrap();
+                let start: usize = start.parse().unwrap();
+                let end = end.parse::<usize>().unwrap().min(bytes.len() - 1);
+                if start > end {
+                    let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let header = format!("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n", end - start + 1, bytes.len());
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes[start..=end]);
+            }
+        });
+        let result = (|| {
+            let reader = SourceReader::open(&format!("http://{address}/test.wav"))?;
+            let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+            decoder
+                .try_seek(Duration::from_millis(50))
+                .map_err(|err| err.to_string())
+        })();
+        stopped.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "HTTP 音源重建后必须能定位原进度: {result:?}"
+        );
     }
 
     #[test]

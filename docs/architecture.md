@@ -37,7 +37,8 @@
 - **播放**：渲染层 `audio_play` → 内核线程建解码链（数据源 → 解码器 → EQ/变速 → 输出流）→ 进度事件 `audio:event` 回流 → 渲染层/歌词窗更新。
 - **后台续播**：内核检出「播完/异常中止」→ `handle_track_end` 按播放模式与私人 FM 标记决定重播、顺序推进、停止，或向本地 API 请求私人 FM 的下一首 → 更新托盘与 SMTC。
 - **窗口重建**：建窗时把内核状态、队列快照、配置注入初始化脚本（`__AMP_BOOTSTRAP__`），渲染层据此接管正在播放的内核，而不是从头重放。
-- **后台能力兜底**：界面销毁/挂起期间，定时关闭（`desktop/sleep_timer.rs`）、收藏（`desktop/favorite.rs`）、听歌历史（`desktop/play_history.rs`）与输出设备监测（`desktop/device_watch.rs`）由 Rust 接管；渲染层通过 `sleep-timer:sync` / `favorite:sync` / `queue:sync` 同步镜像，界面重建时用 `favorite:take-changes` / `background-history:take` 取回变更并合并。
+- **输出设备恢复**：`audio/engine.rs` 统一处理前台、后台与暂停期间的设备变化，由输出错误回调或设备变化触发重建；系统默认输出每 2 秒检查一次，指定设备每 30 秒检查一次。重建期间保留歌曲、位置、倍速、音量和暂停状态，设备未就绪时重试；渲染层按 `recoveringOutput` 冻结进度，实际选择变化通过 `audio-output-changed` 同步。续播只同步内核实际状态，失败时不自动重新取址。
+- **后台能力兜底**：界面销毁/挂起期间，定时关闭（`desktop/sleep_timer.rs`）、收藏（`desktop/favorite.rs`）和听歌历史（`desktop/play_history.rs`）由 Rust 接管；渲染层通过 `sleep-timer:sync` / `favorite:sync` / `queue:sync` 同步镜像，界面重建时用 `favorite:take-changes` / `background-history:take` 取回变更并合并。
 - **本地 API**：`ncm-api-rs` 用 axum 在 `127.0.0.1:<api_port>` 起本地 HTTP 服务，渲染层的网易云请求都走它；端口占用时顺延，全部占用时应用照常启动，只是在线功能不可用。
 
 ## 安全边界

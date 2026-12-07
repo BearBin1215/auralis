@@ -34,7 +34,7 @@ pub(crate) struct AppState {
     pub seen_unknown: Mutex<HashSet<String>>,
     /// 渲染层 `update-current-song` 推上来的歌曲信息，托盘菜单与提示用。
     pub now_playing: Mutex<Option<Value>>,
-    /// 渲染层 `update-play-state` 推上来的播放状态。
+    /// 托盘使用的播放状态。
     pub playing: Mutex<bool>,
     /// 是否正在退出：退出时不再拦截窗口关闭。
     pub quitting: AtomicBool,
@@ -845,8 +845,6 @@ fn main() {
 
             // 后台睡眠定时：界面销毁/挂起后到点暂停内核（渲染层通过 sleep-timer:sync 同步）。
             desktop::sleep_timer::init(&handle);
-            // 后台输出设备监测：界面不在时拔耳机/蓝牙断开，自动在默认设备上重建输出流。
-            desktop::device_watch::init(&handle, audio_engine.clone());
 
             // 系统媒体控制（SMTC）线程，窗口创建后由 window 模块绑定 HWND。
             desktop::smtc::init(&handle, audio_engine.clone());
