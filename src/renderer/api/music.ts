@@ -4,7 +4,11 @@ import type { ILyric } from '@/types/lyric';
 import type { SongResult } from '@/types/music';
 import request from '@/utils/request';
 
-import { MusicParser, type MusicParseResult } from './musicParser';
+import requestMusic from '@/utils/request_music';
+
+interface MusicParseResult {
+  data: { code?: number; message?: string; data?: { url: string } };
+}
 
 const { addData, getData, deleteData } = musicDB;
 
@@ -32,8 +36,7 @@ export const getMusicUrl = async (id: number, isDownloaded: boolean = false) => 
         params: {
           id,
           level: settingStore.setData.musicQuality || 'higher',
-          encodeType: settingStore.setData.musicQuality == 'lossless' ? 'aac' : 'flac',
-          cookie: `${localStorage.getItem('token')} os=pc;`
+          encodeType: settingStore.setData.musicQuality == 'lossless' ? 'aac' : 'flac'
         }
       });
 
@@ -98,7 +101,18 @@ export const getParsingMusicUrl = async (
   id: number,
   data: SongResult
 ): Promise<MusicParseResult> => {
-  return await MusicParser.parseMusic(id, data);
+  // AMP-PATCH: 手动重解析和下载备用音源同样使用原生解析链。
+  if ((window as any).__AMP_BOOTSTRAP__) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const { SongSourceConfigManager } = await import('@/services/SongSourceConfigManager');
+    const sources = SongSourceConfigManager.getConfig(id)?.sources;
+    const { url } = await invoke<{ url: string }>('resolve_track', {
+      song: data,
+      sources: sources || null
+    });
+    return { data: { code: 200, message: 'success', data: { url } } };
+  }
+  return await requestMusic.get('/music', { params: { id } });
 };
 
 // 收藏歌曲

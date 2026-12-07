@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 import type { AmpSound, AudioOutputDevice, PreloadedTrack } from '@/types/audio';
@@ -38,8 +38,8 @@ type KernelAudioEvent =
       durationSecs: number;
       recoveringOutput?: boolean;
     }
-  | { type: 'end'; rendererOwned?: boolean }
-  | { type: 'error'; message: string; rendererOwned?: boolean };
+  | { type: 'end' }
+  | { type: 'error'; message: string };
 
 /** 启动时 Rust 注入的内核快照（窗口被后台策略销毁后重建时用来接管播放）。 */
 interface BootstrapAudio {
@@ -158,8 +158,7 @@ class KernelAmpSound implements AmpSound {
 }
 
 class AudioService {
-  private rendererActive = !(window as any).__TAURI_INTERNALS__;
-  private pendingEnd = false;
+  private rendererActive = !isTauri();
   public readonly kernelListenerReady: Promise<void>;
   private currentSound: KernelAmpSound | null = null;
 
@@ -315,24 +314,11 @@ class AudioService {
         );
         break;
       }
-      case 'end': {
-        if (event.rendererOwned === false) return;
-        if (!this.rendererActive) { this.pendingEnd = true; return; }
-        if (this.transitioning) return;
-        this.handleKernelEnd();
-        break;
-      }
+      case 'end':
       case 'error': {
-        if (event.rendererOwned === false) return;
-        if (!this.rendererActive) return;
-        if (this.transitioning) return;
-        const message = typeof event.message === 'string' ? event.message : String(event.message);
-        console.error('音频内核报错:', message);
-        if (this.kernelPlaying) {
-          this.kernelPlaying = false;
-          this.emit('playerror', { track: this.currentTrack, error: message });
-        }
-        this.emit('audio_error', { type: 'kernel_error', message });
+        // AMP-PATCH: 结束时更新界面播放态，续播仍由原生队列处理。
+        const position = event.type === 'end' ? this.durationSecs : this.getCurrentPosition();
+        this.updateFromKernel(position, this.durationSecs, false, this.rendererActive);
         break;
       }
       default:
@@ -342,14 +328,6 @@ class AudioService {
 
   public setRendererActive(active: boolean) {
     this.rendererActive = active;
-    if (active && this.pendingEnd) {
-      this.pendingEnd = false;
-      this.handleKernelEnd();
-    }
-  }
-
-  public async continueTrackEnd() {
-    await Promise.all((this.callbacks.end || []).map((callback) => callback()));
   }
 
   // AMP-PATCH: 窗口恢复或 resume 时直接接管最新快照，不重新启动解码链。
@@ -359,7 +337,6 @@ class AudioService {
     boot.audio = audio;
     boot.nowPlaying = { ...track };
     this.adoptChecked = false;
-    this.pendingEnd = false;
     this.playbackRate = audio.rate || 1;
     if (typeof audio.volume === 'number') this.volumeValue = audio.volume;
     if (!audio.url) {
@@ -432,23 +409,6 @@ class AudioService {
       this.updateMediaSessionState(false);
       this.emit('pause');
     }
-  }
-
-  private handleKernelEnd() {
-    const sound = this.currentSound;
-    if (!sound) return;
-
-    const now = performance.now();
-    this.kernelPlaying = false;
-    this.basePositionSecs = this.durationSecs;
-    this.baseTimestamp = now;
-    sound.lastPositionSecs = this.basePositionSecs;
-
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'none';
-    }
-
-    void this.continueTrackEnd().catch((error) => console.error('处理播完事件失败:', error));
   }
 
   private initMediaSession() {
@@ -921,6 +881,9 @@ class AudioService {
           }
 
           console.log('audioService: 调用内核 audio_play 开始解码');
+          const { flushQueueMirror } = await import('./queueMirror');
+          await flushQueueMirror();
+          if (abortIfStale()) return;
           const info = await invoke<AudioInfoResult>('audio_play', args);
 
           if (abortIfStale()) return;

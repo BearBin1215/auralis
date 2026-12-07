@@ -9,6 +9,7 @@
 </template>
 
 <script setup lang="ts">
+import { isTauri } from '@tauri-apps/api/core';
 import { storeToRefs } from 'pinia';
 import { useI18n } from 'vue-i18n';
 
@@ -24,7 +25,7 @@ const refreshTrigger = ref(0);
 // 检查定时器是否已结束
 const checkTimerExpired = () => {
     // AMP-PATCH: 到期暂停与状态发布都在原生端完成，这里不要先清掉定时器。
-    if ((window as any).__TAURI_INTERNALS__) return;
+    if (isTauri()) return;
   if (sleepTimer.value.type === 'time' && sleepTimer.value.endTime) {
     const now = Date.now();
     if (now >= sleepTimer.value.endTime) {

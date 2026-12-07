@@ -97,7 +97,6 @@ import { useMessage } from 'naive-ui';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
-import { CacheManager } from '@/api/musicParser';
 import { playMusic } from '@/hooks/MusicHook';
 import { initLxMusicRunner, setLxMusicRunner } from '@/services/LxMusicSourceRunner';
 import { SongSourceConfigManager } from '@/services/SongSourceConfigManager';
@@ -245,10 +244,9 @@ const reparseWithLxScript = async (source: ReparseSourceItem) => {
     // 激活该脚本的 runner
     setLxMusicRunner(null);
     await initLxMusicRunner(script.script);
-    settingsStore.setSetData({ activeLxMusicApiId: script.id });
+    await settingsStore.setSetData({ activeLxMusicApiId: script.id });
 
     const songId = Number(playMusic.value.id);
-    await CacheManager.clearMusicCache(songId);
 
     selectedSourceId.value = source.id;
     SongSourceConfigManager.setConfig(songId, ['lxMusic'], 'manual');
@@ -278,7 +276,6 @@ const directReparseMusic = async (source: ReparseSourceItem) => {
     currentReparsingId.value = source.id;
 
     const songId = Number(playMusic.value.id);
-    await CacheManager.clearMusicCache(songId);
 
     selectedSourceId.value = source.id;
     SongSourceConfigManager.setConfig(songId, [source.platform], 'manual');

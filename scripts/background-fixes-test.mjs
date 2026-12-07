@@ -86,11 +86,11 @@ async function connect(target) {
   };
   const ipc = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_send', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_send' : 'ipc_send'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
   const invokeChannel = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_invoke', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_invoke' : 'ipc_invoke'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
   const invoke = (command, args) =>
     ev(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args || {})})`);
@@ -121,9 +121,6 @@ async function main() {
   const main = await attach(isMain);
   if (!main) throw new Error('主窗口页面没找到（127.0.0.1:1420）');
 
-  const apiPort = await main.ev(
-    `(() => { const set = window.electron.ipcRenderer.sendSync('get-store-value', 'set'); return set && set.musicApiPort; })()`
-  );
 
   // 上一轮测试可能留下持久化的定时关闭，先清掉，避免影响本轮。
   await main.ev(`(() => {
@@ -134,15 +131,15 @@ async function main() {
 
   // 选两首能播、有歌词的网易云歌曲（和歌词回归测试同一套筛选）。
   const songs = await main.ev(`(async () => {
-    const api = 'http://127.0.0.1:${apiPort}';
-    const search = await fetch(api + '/search?keywords=' + encodeURIComponent('周杰伦') + '&type=1&limit=20').then(r => r.json());
+    const api = async (path, params) => (await window.__TAURI_INTERNALS__.invoke('ncm_request', {request:{path,params}})).data;
+    const search = await api('/search', {keywords:'周杰伦',type:1,limit:20});
     const list = (search.result && search.result.songs) || [];
     const picked = [];
     for (const song of list) {
       if (picked.length >= 2) break;
-      const urlRes = await fetch(api + '/song/url/v1?id=' + song.id + '&level=standard').then(r => r.json()).catch(() => null);
+      const urlRes = await api('/song/url/v1', {id:song.id,level:'standard'}).catch(() => null);
       if (!(urlRes && urlRes.data && urlRes.data[0] && urlRes.data[0].url)) continue;
-      const lyric = await fetch(api + '/lyric/new?id=' + song.id).then(r => r.json()).catch(() => null);
+      const lyric = await api('/lyric/new', {id:song.id}).catch(() => null);
       if (!(lyric && ((lyric.lrc && lyric.lrc.lyric) || (lyric.yrc && lyric.yrc.lyric)))) continue;
       picked.push(song);
     }

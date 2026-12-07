@@ -12,33 +12,19 @@ use serde_json::Value;
 
 use super::AudioEngine;
 
-const KEYWORD: &str = "%E5%91%A8%E6%9D%B0%E4%BC%A6"; // 周杰伦
-
-pub fn run(engine: Arc<AudioEngine>, api_port: u16) {
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            println!("[selftest] HTTP 客户端初始化失败: {err}");
-            return;
-        }
-    };
-
+pub fn run(engine: Arc<AudioEngine>, app: tauri::AppHandle) {
     // 等本地 API 与窗口都就绪。
     sleep(Duration::from_secs(2));
 
-    let Some(id) = pick_song(&client, api_port) else {
+    let Some(id) = pick_song(&app) else {
         println!("[selftest] 没取到歌曲，跳过自检");
         return;
     };
-    let Some(url) = song_url(&client, api_port, id) else {
+    let Some(url) = song_url(&app, id) else {
         println!("[selftest] 没取到播放地址，跳过自检");
         return;
     };
-    let head: String = url.chars().take(72).collect();
-    println!("[selftest] 曲目 id={id} url={head}...");
+    println!("[selftest] 曲目 id={id}");
 
     match engine.play(&url, 0.0) {
         Ok(info) => println!(
@@ -102,20 +88,27 @@ fn position(engine: &AudioEngine) -> f64 {
     engine.status()["positionSecs"].as_f64().unwrap_or_default()
 }
 
-fn pick_song(client: &reqwest::blocking::Client, api_port: u16) -> Option<i64> {
-    let url = format!("http://127.0.0.1:{api_port}/search?keywords={KEYWORD}&limit=1");
-    let value: Value = client.get(url).send().ok()?.json().ok()?;
+fn pick_song(app: &tauri::AppHandle) -> Option<i64> {
+    let value = crate::api_server::request_blocking(
+        app,
+        "/search",
+        serde_json::json!({"keywords":"周杰伦", "limit":1}),
+    )
+    .ok()?;
     value
         .pointer("/result/songs/0/id")
         .or_else(|| value.pointer("/songs/0/id"))
         .and_then(Value::as_i64)
 }
-
-fn song_url(client: &reqwest::blocking::Client, api_port: u16, id: i64) -> Option<String> {
-    let url = format!("http://127.0.0.1:{api_port}/song/url/v1?id={id}&level=exhigh");
-    let value: Value = client.get(url).send().ok()?.json().ok()?;
+fn song_url(app: &tauri::AppHandle, id: i64) -> Option<String> {
+    let value = crate::api_server::request_blocking(
+        app,
+        "/song/url/v1",
+        serde_json::json!({"id":id,"level":"exhigh"}),
+    )
+    .ok()?;
     value
         .pointer("/data/0/url")
         .and_then(Value::as_str)
-        .map(|s| s.to_string())
+        .map(str::to_string)
 }

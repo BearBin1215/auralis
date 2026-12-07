@@ -23,9 +23,18 @@ const MAX_NAME_CHARS: usize = 120;
 
 /// 下载目录：配置优先，否则系统下载目录。
 pub fn download_dir(app: &AppHandle, config: &Value) -> PathBuf {
-    match super::config_str(config, "downloadPath") {
+    let selected = match super::config_str(config, "downloadPath") {
         Some(dir) => PathBuf::from(dir),
         None => system_download_dir(app),
+    };
+    if app
+        .try_state::<super::permissions::DirectoryGrants>()
+        .is_some()
+        && super::permissions::ensure(app, &selected).is_err()
+    {
+        system_download_dir(app)
+    } else {
+        selected
     }
 }
 
@@ -38,9 +47,18 @@ pub fn system_download_dir(app: &AppHandle) -> PathBuf {
 
 /// 磁盘缓存根目录：配置优先，否则应用本地数据目录下的 `cache`。
 pub fn cache_root_dir(app: &AppHandle, config: &Value) -> PathBuf {
-    match super::config_str(config, "diskCacheDir") {
+    let selected = match super::config_str(config, "diskCacheDir") {
         Some(dir) => PathBuf::from(dir),
         None => default_cache_root(app),
+    };
+    if app
+        .try_state::<super::permissions::DirectoryGrants>()
+        .is_some()
+        && super::permissions::ensure(app, &selected).is_err()
+    {
+        default_cache_root(app)
+    } else {
+        selected
     }
 }
 
@@ -208,10 +226,9 @@ fn resolve_root(root: &Path) -> Option<PathBuf> {
     canonical_for_check(root).ok()
 }
 
-/// 文件类 IPC 允许触碰的根目录：下载目录、磁盘缓存目录、应用数据目录、应用本地数据目录。
-///
-/// 全部按「当前配置」解析；配置里的目录还没建出来也能用（规范化时会取最近的已存在祖先）。
-pub fn allowed_roots(app: &AppHandle, config: &Value) -> Vec<PathBuf> {
+/// 仅用于首次升级迁移：收集旧配置中的下载、缓存和曲库目录。
+/// 后续权限校验读取独立的 DirectoryGrants，不再信任页面可修改的配置。
+pub fn configured_roots(app: &AppHandle, config: &Value) -> Vec<PathBuf> {
     let mut roots = vec![download_dir(app, config), cache_root_dir(app, config)];
     if let Ok(dir) = app.path().app_data_dir() {
         roots.push(dir);
@@ -362,12 +379,17 @@ pub fn open_path(path: &Path) {
 
 /// 弹原生文件夹选择框，返回值形状与 Electron 的 `dialog.showOpenDialog` 对齐，
 /// 渲染层（`fileOperation.ts`、下载设置、本地曲库）都按 `{ canceled, filePaths }` 取结果。
-pub fn select_directory() -> Value {
+pub fn select_directory(app: &AppHandle) -> Value {
     match rfd::FileDialog::new().set_title("选择目录").pick_folder() {
-        Some(path) => serde_json::json!({
-            "canceled": false,
-            "filePaths": [path.to_string_lossy()],
-        }),
+        Some(path) => match app
+            .state::<super::permissions::DirectoryGrants>()
+            .grant(&path)
+        {
+            Ok(()) => {
+                serde_json::json!({ "canceled": false, "filePaths": [path.to_string_lossy()] })
+            }
+            Err(error) => serde_json::json!({ "canceled": true, "filePaths": [], "error": error }),
+        },
         None => serde_json::json!({ "canceled": true, "filePaths": [] }),
     }
 }

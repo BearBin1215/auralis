@@ -207,6 +207,7 @@
 </template>
 
 <script lang="ts" setup>
+import { hasSession, saveSession } from '@/platform/session';
 import { useDebounceFn } from '@vueuse/core';
 import { computed, onMounted, ref, watch, watchEffect } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -426,7 +427,7 @@ const loadHotSearch = async () => {
   hotSearchValue.value = data.data.realkeyword;
 };
 const loadPage = async () => {
-  if (!localStorage.getItem('token')) return;
+  if (!hasSession()) return;
   const { data } = await getUserDetail();
   userStore.user =
     data.profile || userStore.user || JSON.parse(localStorage.getItem('user') || '{}');

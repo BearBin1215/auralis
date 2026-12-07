@@ -1,33 +1,13 @@
 //! 落雪音乐脚本的 HTTP 出口（M7）。
 //!
-//! 渲染层在 Worker 里跑用户脚本，脚本通过 `lxMusic` 的 request 能力发 HTTP 时，
-//! 交给这里的 `lx-music-http-request` 通道，绕开页面的 CORS 限制。
-//!
-//! 为什么用「接受请求 + 事件回填」而不是同步返回：
-//! `ipc_invoke` 是同步命令，跑在主线程上，一次网络往返（脚本默认超时 30 秒）
-//! 会把界面和整个事件循环一起卡住，`lx-music-http-cancel` 也就永远排不上队。
-//! 所以这里立即返回 `{accepted:true}`，真正的响应在独立线程里完成后
-//! 通过 `ipc:lx-music-http-response` 事件发回主窗口；
-//! 渲染层 `LxMusicSourceRunner` 负责把事件按 `requestId` 对回原来的请求。
-//!
-//! 已知限制：Cargo.toml 里 reqwest 只开了 `blocking` + `rustls-tls`，没有 gzip/brotli
-//! 解压特性，这里统一按 `Accept-Encoding: identity` 请求，避免拿到压缩字节流；
-//! 想原生支持脚本自带 `Accept-Encoding: gzip`，需要给 reqwest 加解压特性（见交付说明）。
+//! 由 LX 专用线程调用，不经过页面 IPC。
+//! 请求 Accept-Encoding: identity，响应体受大小上限约束。
 
-use std::collections::HashMap;
 use std::io::Read as _;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
-use tauri::AppHandle;
-
-use crate::ipc_util;
-
-/// 响应回填事件名。渲染层用 `ipcRenderer.on` 监听它。
-pub const EVENT_RESPONSE: &str = "lx-music-http-response";
 
 /// 与上游一致：脚本没给超时就用 30 秒。
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -36,140 +16,15 @@ const MIN_TIMEOUT_MS: u64 = 500;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 /// 响应体上限，避免脚本把进程内存吃光。
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-/// 同时进行的请求上限。
-const MAX_CONCURRENT: usize = 64;
 /// 脚本没指定 UA 时用的默认值，与上游 lxMusicHttp.ts 相同。
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 
-/// 正在执行的请求 -> 取消标志。线程结束时自己摘掉。
-static CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
-/// 当前正在跑的请求数，用来挡住脚本的疯狂并发。
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-
-fn cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 处理 `lx-music-http-request`。
-///
-/// 参数形状沿用上游：`args[0] = { url, options, requestId }`。
-pub fn handle_request(app: &AppHandle, args: &Value) -> Value {
-    let Some(request) = ipc_util::at(args, 0) else {
-        return error_ack("", "缺少请求参数");
-    };
-
-    let url = request
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return error_ack("", "只允许 http/https 请求");
-    }
-
-    let request_id = request
-        .get("requestId")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(next_request_id);
-
-    if ACTIVE.load(Ordering::Relaxed) >= MAX_CONCURRENT {
-        return error_ack(&request_id, "并发请求过多，请稍后再试");
-    }
-
-    let options = request.get("options").cloned().unwrap_or_else(|| json!({}));
-
-    // 先登记取消标志再起线程：脚本可能在请求刚发出时就取消。
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = cancels().lock() {
-        map.insert(request_id.clone(), cancel.clone());
-    }
-    ACTIVE.fetch_add(1, Ordering::Relaxed);
-
-    let app = app.clone();
-    let thread_request_id = request_id.clone();
-    let spawn_result = std::thread::Builder::new()
-        .name("lx-http".into())
-        .spawn(move || {
-            let result = perform(&url, &options, &cancel);
-            ACTIVE.fetch_sub(1, Ordering::Relaxed);
-            if let Ok(mut map) = cancels().lock() {
-                map.remove(&thread_request_id);
-            }
-            let payload = match result {
-                Ok(response) => json!({
-                    "requestId": thread_request_id,
-                    "error": Value::Null,
-                    "response": response,
-                    "body": response.get("body").cloned().unwrap_or(Value::Null),
-                }),
-                Err(message) => json!({
-                    "requestId": thread_request_id,
-                    "error": message,
-                    "response": Value::Null,
-                    "body": Value::Null,
-                }),
-            };
-            println!("[lx-http] 请求结束 {thread_request_id}");
-            ipc_util::emit_to(&app, ipc_util::main_label(), EVENT_RESPONSE, payload);
-        });
-
-    if let Err(err) = spawn_result {
-        ACTIVE.fetch_sub(1, Ordering::Relaxed);
-        if let Ok(mut map) = cancels().lock() {
-            map.remove(&request_id);
-        }
-        return error_ack(&request_id, &format!("请求线程启动失败: {err}"));
-    }
-
-    json!({ "accepted": true, "requestId": request_id })
-}
-
-/// 处理 `lx-music-http-cancel`。
-///
-/// 参数沿用上游：`args[0]` 就是 requestId 字符串。
-pub fn handle_cancel(args: &Value) -> Value {
-    let request_id = ipc_util::at(args, 0)
-        .and_then(Value::as_str)
-        .or_else(|| {
-            ipc_util::at(args, 0)
-                .and_then(|v| v.get("requestId"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("");
-    if request_id.is_empty() {
-        return json!(false);
-    }
-    if let Ok(map) = cancels().lock() {
-        if let Some(flag) = map.get(request_id) {
-            flag.store(true, Ordering::SeqCst);
-            println!("[lx-http] 取消请求 {request_id}");
-            return json!(true);
-        }
-    }
-    json!(false)
-}
-
-/// 立刻返回的结构化错误。渲染层把它当「这个通道不可用」处理。
-fn error_ack(request_id: &str, message: &str) -> Value {
-    json!({ "accepted": false, "requestId": request_id, "error": message })
-}
-
-fn next_request_id() -> String {
-    format!(
-        "lx_http_{}_{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
-        rand::random::<u32>()
-    )
-}
-
 /// 真正发请求。返回上游渲染层读的 `{ statusCode, headers, body }`（另附若干诊断字段）。
-fn perform(url: &str, options: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+pub(crate) fn perform(url: &str, options: &Value) -> Result<Value, String> {
+    let parsed = tauri::Url::parse(url).map_err(|_| "请求地址无效")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("只允许 http/https 请求".into());
+    }
     let method_text = options
         .get("method")
         .and_then(Value::as_str)
@@ -247,10 +102,6 @@ fn perform(url: &str, options: &Value, cancel: &AtomicBool) -> Result<Value, Str
     let mut bytes: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
-        // 每读一块检查一次取消：取消后直接丢掉这条连接。
-        if cancel.load(Ordering::SeqCst) {
-            return Err("请求已取消".to_string());
-        }
         let read = response
             .read(&mut chunk)
             .map_err(|err| describe_body_read_error(&err, timeout_ms))?;
@@ -265,7 +116,7 @@ fn perform(url: &str, options: &Value, cancel: &AtomicBool) -> Result<Value, Str
 
     let (body, is_base64) = decode_body(&bytes, &headers);
     println!(
-        "[lx-http] {status} {} 字节 {}ms {url}",
+        "[lx-http] {status} {} 字节 {}ms",
         bytes.len(),
         started.elapsed().as_millis()
     );
@@ -284,9 +135,9 @@ fn describe_reqwest_error(err: &reqwest::Error, timeout_ms: u64) -> String {
     if err.is_timeout() {
         format!("请求超时（{timeout_ms} ms）")
     } else if err.is_connect() {
-        format!("连接失败: {err}")
+        "连接失败".into()
     } else {
-        format!("请求失败: {err}")
+        "请求失败".into()
     }
 }
 
@@ -467,13 +318,6 @@ mod tests {
         assert!(text.ends_with(&format!("--{boundary}--\r\n")));
     }
 
-    #[test]
-    fn non_http_url_is_rejected() {
-        let ack = error_ack("id1", "只允许 http/https 请求");
-        assert_eq!(ack["accepted"], json!(false));
-        assert_eq!(ack["requestId"], json!("id1"));
-    }
-
     /// 起一个本机最小 HTTP 服务，验证真实请求链路：
     /// 自定义 header 有没有发出去、JSON 响应有没有解析成 body。
     #[test]
@@ -498,7 +342,6 @@ mod tests {
             request
         });
 
-        let cancel = AtomicBool::new(false);
         let options = json!({
             "method": "GET",
             "headers": {
@@ -507,8 +350,7 @@ mod tests {
                 "User-Agent": "lx-script/1.0"
             }
         });
-        let response =
-            perform(&format!("http://{addr}/hello"), &options, &cancel).expect("本机请求应成功");
+        let response = perform(&format!("http://{addr}/hello"), &options).expect("本机请求应成功");
 
         assert_eq!(response["statusCode"], json!(200));
         assert_eq!(response["body"]["ok"], json!(true));
@@ -528,33 +370,5 @@ mod tests {
             request.contains("user-agent: lx-script/1.0"),
             "脚本自定义 UA 优先于默认 UA"
         );
-    }
-
-    /// 请求发出前就置取消标志，应该以「请求已取消」结束，而不是卡到超时。
-    #[test]
-    fn cancelled_request_returns_error() {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("应能监听本机端口");
-        let addr = listener.local_addr().expect("应能拿到端口");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("应能接受连接");
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer);
-            let body = "ok";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-
-        let cancel = AtomicBool::new(true);
-        let error = perform(&format!("http://{addr}/x"), &json!({}), &cancel)
-            .expect_err("取消后应返回错误");
-        assert!(error.contains("取消"), "错误信息应说明已取消: {error}");
-        let _ = server.join();
     }
 }

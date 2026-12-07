@@ -23,6 +23,7 @@ pub mod cache;
 pub mod download;
 pub mod local;
 pub mod paths;
+pub mod permissions;
 
 /// 启动时初始化：拉起下载线程池、建好缓存目录。
 pub fn init(app: &AppHandle) {
@@ -51,9 +52,7 @@ pub fn handle_send(app: &AppHandle, state: &AppState, channel: &str, args: &Valu
 }
 
 fn file_operation_target(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
-    let config = config_snapshot(app);
-    let roots = paths::allowed_roots(app, &config);
-    paths::ensure_within_roots(Path::new(path), &roots)
+    permissions::ensure(app, Path::new(path))
         .or_else(|err| download::recorded_download_file(app, path).ok_or(err))
 }
 
@@ -103,16 +102,28 @@ pub fn handle_invoke(
                 .is_some_and(|resolved| resolved.exists());
             Value::Bool(exists)
         }
-        "select-directory" => paths::select_directory(),
-        "scan-local-music" => {
-            remember_library_dir(state, crate::ipc_util::str_at(args, 0));
-            local::scan(args, false)
+        "select-directory" => paths::select_directory(app),
+        "scan-local-music" | "scan-local-music-with-stats" => {
+            let directory = crate::ipc_util::str_at(args, 0).unwrap_or("");
+            if let Err(error) = permissions::ensure(app, Path::new(directory)) {
+                return Some(serde_json::json!({"error": error}));
+            }
+            remember_library_dir(state, Some(directory));
+            local::scan(args, channel == "scan-local-music-with-stats")
         }
-        "scan-local-music-with-stats" => {
-            remember_library_dir(state, crate::ipc_util::str_at(args, 0));
-            local::scan(args, true)
+        "parse-local-music-metadata" => {
+            let paths = crate::ipc_util::at(args, 0).and_then(Value::as_array);
+            if paths.map_or(true, |paths| {
+                paths.iter().any(|path| {
+                    path.as_str().map_or(true, |path| {
+                        permissions::ensure(app, Path::new(path)).is_err()
+                    })
+                })
+            }) {
+                return Some(serde_json::json!({"error": "元数据路径未获授权"}));
+            }
+            local::parse_metadata(args)
         }
-        "parse-local-music-metadata" => local::parse_metadata(args),
         "save-lyric-file" => download::save_lyric_file(app, args),
         "cache-lyric" => cache::cache_lyric(app, args),
         "get-cached-lyric" => cache::get_cached_lyric(app, args),
@@ -130,7 +141,7 @@ pub fn handle_invoke(
 /// 应用数据目录下本功能域自己的子目录（下载记录、缓存索引都放这里）。
 ///
 /// 不去写 `config.json`：下载记录里带歌词对象，写进主配置会让每次读配置都变重，
-/// 也让 `set-store-value` 的写盘和下载线程的写盘互相踩。
+/// 下载记录由媒体层独立保存，避免占用主配置写锁。
 pub(crate) fn media_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()

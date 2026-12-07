@@ -31,7 +31,7 @@ use crate::desktop;
 use crate::AppState;
 
 /// 默认端口：与上游默认值、`ServerSetting.vue` 的默认值保持一致；
-/// 和 NCM API 端口（`set.musicApiPort`，30488 起顺延）是两个独立服务，互不占位。
+/// 与进程内 NCM API 独立，仅在用户启用远程控制时监听局域网。
 const DEFAULT_PORT: u16 = 31888;
 
 /// 只绑定通配地址，手机才能从局域网访问；回环地址服务手机连不上。

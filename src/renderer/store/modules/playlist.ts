@@ -426,6 +426,12 @@ export const usePlaylistStore = defineStore(
      * @param singleTrackRetryCount 单曲重试次数（同一首歌的重试）
      */
     const _nextPlay = async (singleTrackRetryCount: number = 0) => {
+      if ((window as any).__AMP_BOOTSTRAP__) {
+        const { flushQueueMirror } = await import('@/services/queueMirror');
+        await flushQueueMirror();
+        await window.electron.ipcRenderer.invoke('queue:step', 1);
+        return;
+      }
       try {
         if (playList.value.length === 0) {
           return;
@@ -540,6 +546,12 @@ export const usePlaylistStore = defineStore(
      * 上一首
      */
     const _prevPlay = async () => {
+      if ((window as any).__AMP_BOOTSTRAP__) {
+        const { flushQueueMirror } = await import('@/services/queueMirror');
+        await flushQueueMirror();
+        await window.electron.ipcRenderer.invoke('queue:step', -1);
+        return;
+      }
       try {
         if (playList.value.length === 0) {
           return;
@@ -612,8 +624,6 @@ export const usePlaylistStore = defineStore(
     };
 
     const prevPlay = useThrottleFn(_prevPlay, 500);
-    // AMP-PATCH: 恢复时顺序执行已接受的后台动作，不再经过按键节流。
-    const continueBackgroundStep = (delta: number) => delta > 0 ? _nextPlay() : _prevPlay();
 
     /**
      * 设置播放列表抽屉显示状态
@@ -780,7 +790,6 @@ export const usePlaylistStore = defineStore(
       preloadNextSongs,
       nextPlay: nextPlay as unknown as typeof _nextPlay,
       prevPlay: prevPlay as unknown as typeof _prevPlay,
-      continueBackgroundStep,
       setPlayListDrawerVisible,
       setPlay,
       restoreLocalPlaybackPaths,

@@ -66,11 +66,11 @@ async function connect(target) {
   };
   const ipc = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_send', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_send' : 'ipc_send'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
   const invokeChannel = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_invoke', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_invoke' : 'ipc_invoke'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
   const invoke = (command, args) =>
     ev(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args || {})})`);

@@ -1,8 +1,11 @@
-import axios, { InternalAxiosRequestConfig } from 'axios';
+import axios, { AxiosError, type AxiosResponse, InternalAxiosRequestConfig } from 'axios';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { useSettingsStore } from '@/store/modules/settings';
 
 import { useUserStore } from '@/store/modules/user';
 
-import { getSetData, isElectron, isMobile } from '.';
+import { isElectron, isMobile } from '.';
 
 let setData: any = null;
 
@@ -12,16 +15,25 @@ interface CustomAxiosRequestConfig extends InternalAxiosRequestConfig {
   noRetry?: boolean;
 }
 
-const baseURL = window.electron
-  ? `http://127.0.0.1:${setData?.musicApiPort}`
-  : import.meta.env.VITE_API;
-
+// AMP-PATCH: 保留 Axios 业务接口，桌面请求直接调用原生服务，不再访问本机端口。
 const request = axios.create({
-  baseURL,
+  baseURL: isTauri() ? undefined : import.meta.env.VITE_API,
   timeout: 15000,
-  // AMP-PATCH: Tauri 版本地 API 的 CORS 不带 credentials（登录态走 query 里的 cookie），
-  // 浏览器不允许 "Access-Control-Allow-Origin: *" 与 credentials 同时使用。
-  withCredentials: false
+  withCredentials: false,
+  ...(isTauri() ? { adapter: async (config) => {
+    const params = config.params || {};
+    const data = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+    const command = getCurrentWindow().label === 'lyric' ? 'lyric_ncm_request' : 'ncm_request';
+    let result: { status: number; data: any };
+    try {
+      result = await invoke(command, { request: { path: config.url, method: config.method, params, data, timeoutMs: config.timeout } });
+    } catch (error) { throw new AxiosError(String(error), 'ERR_NETWORK', config); }
+    const response: AxiosResponse = { ...result, statusText: String(result.status), headers: {}, config };
+    if (config.validateStatus && !config.validateStatus(result.status)) {
+      throw new AxiosError('网易云 API 请求失败', 'ERR_BAD_RESPONSE', config, undefined, response);
+    }
+    return response;
+  } } : {})
 });
 
 // 最大重试次数
@@ -32,10 +44,7 @@ const RETRY_DELAY = 500;
 // 请求拦截器
 request.interceptors.request.use(
   (config: CustomAxiosRequestConfig) => {
-    setData = getSetData();
-    config.baseURL = window.electron
-      ? `http://127.0.0.1:${setData?.musicApiPort}`
-      : import.meta.env.VITE_API;
+    setData = useSettingsStore().setData;
     // 只在retryCount未定义时初始化为0
     if (config.retryCount === undefined) {
       config.retryCount = 0;
@@ -48,7 +57,7 @@ request.interceptors.request.use(
       timestamp: Date.now(),
       device: isElectron ? 'pc' : isMobile ? 'mobile' : 'web'
     };
-    const token = localStorage.getItem('token');
+    const token = isTauri() ? null : localStorage.getItem('token');
     if (token && config.method !== 'post') {
       config.params.cookie = config.params.cookie !== undefined ? config.params.cookie : token;
     } else if (token && config.method === 'post') {
@@ -57,7 +66,7 @@ request.interceptors.request.use(
         cookie: token
       };
     }
-    if (isElectron) {
+    if (isElectron && !isTauri()) {
       const proxyConfig = setData?.proxyConfig;
       if (proxyConfig?.enable && ['http', 'https'].includes(proxyConfig?.protocol)) {
         config.params.proxy = `${proxyConfig.protocol}://${proxyConfig.host}:${proxyConfig.port}`;
@@ -93,7 +102,7 @@ request.interceptors.response.use(
 
     // AMP-PATCH: Rust 版 API 把「未登录/登录失效」映射成 HTTP 401（响应体 code=301），
     // 与 Node 版的 301 一并按登出处理。
-    if ([301, 401].includes(error.response?.status) && config.params.noLogin !== true) {
+    if ([301, 401].includes(error.response?.status) && config.params?.noLogin !== true && config.url !== '/logout') {
       // 使用 store mutation 清除用户信息
       const userStore = useUserStore();
       userStore.handleLogout();

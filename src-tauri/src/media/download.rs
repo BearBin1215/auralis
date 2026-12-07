@@ -28,7 +28,7 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey, TagExt};
 use lofty::tag::{Tag, TagType};
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use super::{config_bool, config_snapshot, config_str, media_dir, paths};
 use crate::{ipc_util, AppState};
@@ -526,67 +526,34 @@ fn client() -> &'static reqwest::blocking::Client {
     })
 }
 
-fn api_base(app: &AppHandle) -> String {
-    let port = app
-        .try_state::<AppState>()
-        .map(|state| state.api_port)
-        .unwrap_or(0);
-    format!("http://127.0.0.1:{port}")
-}
-
-/// 向本机 API 重新要一条直链；不登录或取不到时返回 `None`，由调用方回退。
 fn refetch_url(app: &AppHandle, song_id: i64, quality: &str) -> Option<String> {
     if song_id <= 0 {
         return None;
     }
-    let url = format!(
-        "{}/song/url/v1?id={song_id}&level={}",
-        api_base(app),
-        urlencoding::encode(quality)
-    );
-    let value: Value = client()
-        .get(url)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .ok()?;
-    let direct = value.pointer("/data/0/url").and_then(Value::as_str)?;
-    // 版权受限时接口返回 null 或空串，此时不要拿它覆盖渲染层给过的地址。
-    if direct.starts_with("http") {
-        Some(direct.to_string())
-    } else {
-        None
-    }
+    let value = crate::api_server::request_blocking(
+        app,
+        "/song/url/v1",
+        json!({"id": song_id, "level": quality}),
+    )
+    .ok()?;
+    value
+        .pointer("/data/0/url")
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("http"))
+        .map(str::to_string)
 }
 
 fn fetch_lyric(app: &AppHandle, song_id: i64) -> Option<Value> {
     if song_id <= 0 {
         return None;
     }
-    let url = format!("{}/lyric?id={song_id}", api_base(app));
-    let value: Value = client()
-        .get(url)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .ok()?;
-
-    let has_original = value
-        .pointer("/lrc/lyric")
-        .and_then(Value::as_str)
-        .map(|text| !text.trim().is_empty())
-        .unwrap_or(false);
-    let has_translation = value
-        .pointer("/tlyric/lyric")
-        .and_then(Value::as_str)
-        .map(|text| !text.trim().is_empty())
-        .unwrap_or(false);
-
-    if has_original || has_translation {
+    let value = crate::api_server::request_blocking(app, "/lyric", json!({"id": song_id})).ok()?;
+    if ["/lrc/lyric", "/tlyric/lyric"].iter().any(|path| {
+        value
+            .pointer(path)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+    }) {
         Some(value)
     } else {
         None
@@ -1180,12 +1147,12 @@ struct DownloadStore {
 
 impl DownloadStore {
     fn recorded_file(&self, path: &str) -> Option<PathBuf> {
-        if !self.songs.contains_key(path) {
-            return None;
-        }
-        paths::canonical_for_check(Path::new(path))
-            .ok()
-            .filter(|resolved| resolved.is_file())
+        let target = paths::canonical_for_check(Path::new(path)).ok()?;
+        (target.is_file()
+            && self.songs.keys().any(|record| {
+                paths::canonical_for_check(Path::new(record)).ok().as_ref() == Some(&target)
+            }))
+        .then_some(target)
     }
 
     fn load(path: &Path) -> Self {
@@ -1253,7 +1220,7 @@ fn load_store(app: &AppHandle) -> DownloadStore {
 }
 
 /// 更换下载目录后，仍可访问下载记录里的文件。
-pub(super) fn recorded_download_file(app: &AppHandle, path: &str) -> Option<PathBuf> {
+pub(crate) fn recorded_download_file(app: &AppHandle, path: &str) -> Option<PathBuf> {
     let _guard = store_lock();
     load_store(app).recorded_file(path)
 }
@@ -1503,22 +1470,17 @@ pub fn downloaded_list(app: &AppHandle) -> Value {
     Value::Array(valid)
 }
 
-/// 决定删除目标：下载记录里的路径放宽到「形状合法」即可（记录是本程序自己写的，
-/// 换过下载目录之后旧目录里的文件仍要能删）；其余路径必须落在允许的根目录内。
-fn delete_target(path: &str, recorded: bool, roots: &[PathBuf]) -> Result<PathBuf, String> {
-    let raw = Path::new(path);
-    if recorded {
-        paths::canonical_for_check(raw)
-    } else {
-        paths::ensure_within_roots(raw, roots)
+/// 只有原生下载记录中的文件可以删除；旧目录的记录仍然有效。
+fn delete_target(path: &str, recorded: bool) -> Result<PathBuf, String> {
+    if !recorded {
+        return Err("文件不在下载记录中".into());
     }
+    paths::canonical_for_check(Path::new(path))
 }
 
 /// `delete-downloaded-music`：删文件 + 删记录（有同名的 `.lrc` 一起带走）。
 ///
-/// 渲染层传来的路径一律当不可信输入：只允许删「下载记录里列出的文件」或
-/// 「当前下载目录内」的文件，`.lrc` 走同一套校验。早期写法直接
-/// `remove_file(渲染层给的路径)`，等于把任意文件删除能力交给了页面。
+/// 只允许删除下载记录里的文件，同名歌词必须位于同一目录。
 pub fn delete_downloaded(app: &AppHandle, args: &Value) -> Value {
     let Some(path) = ipc_util::str_at(args, 0) else {
         return Value::Bool(false);
@@ -1527,15 +1489,10 @@ pub fn delete_downloaded(app: &AppHandle, args: &Value) -> Value {
         return Value::Bool(false);
     }
 
-    let config = config_snapshot(app);
-    // 删除比「打开 / 查存在」更危险，根目录只给下载目录，不收缓存与数据目录。
-    let roots = vec![paths::download_dir(app, &config)];
-
     let _guard = store_lock();
     let mut store = load_store(app);
     let recorded = store.songs.contains_key(path);
-
-    let resolved = match delete_target(path, recorded, &roots) {
+    let resolved = match delete_target(path, recorded) {
         Ok(resolved) => resolved,
         Err(err) => {
             eprintln!("[download] 拒绝删除 {path}: {err}");
@@ -1584,25 +1541,16 @@ pub fn delete_downloaded(app: &AppHandle, args: &Value) -> Value {
         save_store(app, &store);
     }
 
-    // 同名 `.lrc` 与主文件同目录：把「主文件所在目录」加进根目录再校验一次。
-    // 这样换过下载目录后旧目录里的歌词也能清掉，而不会把校验放宽到该目录之外。
-    let lrc_path = resolved.with_extension("lrc");
-    let mut lrc_roots = roots.clone();
-    if let Some(parent) = resolved.parent() {
-        lrc_roots.push(parent.to_path_buf());
-    }
-    match paths::ensure_within_roots(&lrc_path, &lrc_roots) {
-        Ok(lrc_resolved) => {
-            if lrc_resolved.exists() {
-                if let Err(err) = fs::remove_file(&lrc_resolved) {
-                    eprintln!(
-                        "[download] 删除歌词文件失败 {}: {err}",
-                        lrc_resolved.display()
-                    );
-                }
-            }
+    // 同名歌词由程序生成，沿用同一个已验证文件的父目录。
+    let lrc_path = Path::new(path).with_extension("lrc");
+    let lrc_roots = vec![Path::new(path)
+        .parent()
+        .unwrap_or(Path::new(path))
+        .to_path_buf()];
+    if let Ok(lrc_path) = paths::ensure_within_roots(&lrc_path, &lrc_roots) {
+        if lrc_path.exists() {
+            let _ = fs::remove_file(lrc_path);
         }
-        Err(err) => eprintln!("[download] 跳过歌词文件 {}: {err}", lrc_path.display()),
     }
 
     Value::Bool(removed)
@@ -1785,17 +1733,16 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let inside = root.join("a.mp3");
         fs::write(&inside, b"x").unwrap();
-        let roots = vec![root.clone()];
 
-        // 下载目录内的文件：放行。
-        assert!(delete_target(&inside.to_string_lossy(), false, &roots).is_ok());
+        // 没有下载记录，即使位于下载目录也拒绝删除。
+        assert!(delete_target(&inside.to_string_lossy(), false).is_err());
         // 记录里列出的文件可能在别的目录（换过下载目录），放行。
         let elsewhere = std::env::temp_dir().join("amp-media-test-delete-elsewhere.mp3");
-        assert!(delete_target(&elsewhere.to_string_lossy(), true, &roots).is_ok());
+        assert!(delete_target(&elsewhere.to_string_lossy(), true).is_ok());
         // 既不在记录里也不在下载目录内：拒绝。
-        assert!(delete_target(&elsewhere.to_string_lossy(), false, &roots).is_err());
+        assert!(delete_target(&elsewhere.to_string_lossy(), false).is_err());
         // 记录路径也要形状合法，UNC 一律拒绝。
-        assert!(delete_target(r"\\server\share\b.mp3", true, &roots).is_err());
+        assert!(delete_target(r"\\server\share\b.mp3", true).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { refreshSession, saveSession } from '@/platform/session';
 import { useMessage } from 'naive-ui';
 import { onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -86,7 +87,8 @@ const timerIsQr = (key: string) => {
       // 登录成功
       if (data.code === 803) {
         qrStatus.value = 'confirmed';
-        localStorage.setItem('token', data.cookie);
+        if (data.cookie) await saveSession(data.cookie);
+        await refreshSession();
         const user = await getUserDetail();
         const successMsg = t('login.message.loginSuccess');
         message.success(successMsg);

@@ -228,6 +228,7 @@
 </template>
 
 <script setup lang="ts">
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 
@@ -695,8 +696,7 @@ watch(
 // 后台策略下会被销毁，那时歌词窗就冻住。这里订阅 audio:event，初次查询 audio_status，
 // 把 positionSecs 当作唯一时间基准；主窗口只推歌词文本与歌曲信息（内核里没有歌词）。
 // 内核停播时冻结已有位置；非 Tauri 环境沿用主窗口推送的时间。
-const tauriInternals: any = (window as any).__TAURI_INTERNALS__;
-const canPollKernel = !!(tauriInternals && typeof tauriInternals.invoke === 'function');
+const canPollKernel = isTauri();
 
 /** 用内核秒数算当前歌词行。
  *
@@ -748,7 +748,7 @@ const applyKernelStatus = (status: any) => {
 
 const pollKernelStatus = async () => {
   try {
-    const status = await tauriInternals.invoke('audio_status');
+    const status = await invoke('audio_status');
     // 先订阅再查快照，补齐订阅之前的状态。
     if (status) applyKernelStatus(status);
   } catch {
@@ -888,7 +888,7 @@ const selfLoadLyric = async (song: any) => {
 const pollKernelSong = async () => {
   if (!canPollKernel) return;
   try {
-    const state = await tauriInternals.invoke('ipc_invoke', {
+    const state = await invoke<{ song?: SongResult; rendererAvailable?: boolean }>('lyric_invoke', {
       channel: 'lyric:state',
       args: []
     });

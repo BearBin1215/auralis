@@ -1,11 +1,11 @@
 /**
- * AMP-PATCH: 按 Tauri 兼容层（src-tauri/assets/preload_shim.js）的实际形状重写桥接类型。
+ * AMP-PATCH: 按 Tauri 兼容层（src/renderer/platform/bridge.ts）的实际形状重写桥接类型。
  * 上游原本依赖 src/preload/index.d.ts 里的 Electron 类型；主进程移除后那份声明不再存在，
- * 这里提供同名全局声明，并给未逐条实现的接口留索引签名，等对应里程碑再收紧。
+ * 这里只声明已经实现的接口，未知接口在编译和运行时都会报错。
  */
 import type { LocalMusicMeta } from './localMusic';
 
-/** Electron ipcRenderer 的兼容实现（由注入脚本提供） */
+/** Electron ipcRenderer 的兼容实现（由前端公开 SDK 桥提供） */
 export interface IpcRendererLike {
   send: (channel: string, ...args: any[]) => void;
   sendSync: (channel: string, ...args: any[]) => any;
@@ -23,11 +23,13 @@ export interface ElectronLike {
   webFrame: { setZoomFactor: (zl: number) => void; setZoomLevel: (zl: number) => void };
 }
 
-/** 上游渲染层用到的具名接口；其余通道走索引签名 */
+/** 已实现的具名接口，其余业务通道通过 invoke 调用。 */
 export interface IElectronAPI {
-  [key: string]: any;
+
+  invoke: (channel: string, ...args: any[]) => Promise<any>;
 
   // 窗口
+  unmaximize: () => Promise<any>;
   minimize: () => void;
   maximize: () => void;
   isMaximized: () => Promise<boolean>;
@@ -68,29 +70,7 @@ export interface IElectronAPI {
   importLxMusicScript: () => Promise<{ name: string; content: string } | null>;
   importMusicSourcePlugin: () => Promise<any>;
   fetchMusicSourcePlugin: (url: string) => Promise<any>;
-  lxMusicHttpRequest: (request: any) => Promise<any>;
-  lxMusicHttpCancel: (requestId: string) => void;
   getSearchSuggestions: (keyword: string) => Promise<any>;
-
-  // 下载
-  downloadAdd: (task: any) => Promise<any>;
-  downloadAddBatch: (tasks: any[]) => Promise<any>;
-  downloadPause: (taskId: string) => Promise<any>;
-  downloadResume: (taskId: string) => Promise<any>;
-  downloadCancel: (taskId: string) => Promise<any>;
-  downloadCancelAll: () => Promise<any>;
-  downloadGetQueue: () => Promise<any>;
-  downloadSetConcurrency: (n: number) => void;
-  downloadGetCompleted: () => Promise<any>;
-  downloadDeleteCompleted: (filePath: string) => Promise<any>;
-  downloadClearCompleted: () => Promise<any>;
-  getEmbeddedLyrics: (filePath: string) => Promise<any>;
-  downloadProvideUrl: (taskId: string, url: string) => Promise<any>;
-  onDownloadProgress: (cb: (data: any) => void) => void;
-  onDownloadStateChange: (cb: (data: any) => void) => void;
-  onDownloadBatchComplete: (cb: (data: any) => void) => void;
-  onDownloadRequestUrl: (cb: (data: any) => void) => void;
-  removeDownloadListeners: () => void;
 
   // 本地音乐
   scanLocalMusic: (folderPath: string) => Promise<{ files: string[]; count: number }>;
@@ -99,12 +79,7 @@ export interface IElectronAPI {
   ) => Promise<{ files: { path: string; modifiedTime: number }[]; count: number }>;
   parseLocalMusicMetadata: (filePaths: string[]) => Promise<LocalMusicMeta[]>;
 
-  // WebDAV
-  webdavGetConfig: () => Promise<any>;
-  webdavSaveConfig: (config: any) => Promise<void>;
-  webdavTest: () => Promise<any>;
-  webdavUpload: (content: string) => Promise<any>;
-  webdavDownload: () => Promise<any>;
+
 }
 
 declare global {
@@ -116,14 +91,14 @@ declare global {
     __AMP_BOOTSTRAP__?: {
       set: Record<string, any>;
       shortcuts: Record<string, any>;
-      ports: { api: number; assets: number };
+      authenticated: boolean;
       version: string;
       platform: string;
       isDev: boolean;
       appDataDir: string;
     };
-    /** 注入脚本自报的运行时信息 */
-    __AMP_SHIM__?: { version: string; isDev: boolean; ports: Record<string, number> };
+    /** 公开 SDK 桥自报的运行时信息 */
+    __AMP_SHIM__?: { version: string; isDev: boolean; configPath: string };
     /** naive-ui 在 window 上挂的消息/对话框实例（上游写法） */
     $message?: any;
     $dialog?: any;

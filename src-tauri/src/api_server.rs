@@ -1,15 +1,9 @@
-//! 本地 NCM API 服务：把 Rust 版网易云接口以 HTTP 暴露给渲染层。
-//!
-//! 上游渲染层约定 `baseURL = http://127.0.0.1:<musicApiPort>`，本模块负责：
-//! 1. 端口探活（被占用就顺延，最多试 10 个；全都不行返回 0，不拖垮应用启动）；
-//! 2. 只监听回环地址；
-//! 3. CORS：允许任意来源且不带凭据（渲染层登录态走 query 里的 cookie）；
-//! 4. 在 Tauri 的异步运行时里起 axum 服务；
-//! 5. 覆盖少数在 Rust 版实现里不可用的接口（见下）。
+//! 内部网易云 API：复用上游 Axum 路由，在进程内分发，不启动 HTTP 监听。
+//! 页面通过受限 Tauri 命令请求，登录凭据和代理由原生端补齐。
 
 use std::collections::HashMap;
-use std::net::TcpListener;
 use std::sync::Arc;
+use tauri::Manager;
 
 use axum::extract::{Extension, RawQuery};
 use axum::http::StatusCode;
@@ -19,124 +13,228 @@ use axum::{Json, Router};
 use ncm_api_rs::server::ServerConfig;
 use ncm_api_rs::{create_client, ApiClient, Query};
 use serde_json::{json, Value};
-use tower_http::cors::{Any, CorsLayer};
 
-/// 只监听回环地址，来源不做限制（本地服务，认证靠 query 里的 cookie）。
-const CORS_ORIGIN: Option<&str> = None;
-
-/// 配置里缺端口时的默认值（与历史行为一致）。
-const DEFAULT_API_PORT: u16 = 30488;
-
-const MAX_PORT_TRIES: u16 = 10;
-
-/// 端口回绕区间的下界：1024 以下是系统保留端口，不去碰。
-const MIN_CANDIDATE_PORT: u16 = 1024;
-
-/// 算从 `preferred` 起第 `offset` 个候选端口，超过 65535 后回绕到 1024。
-///
-/// 抽成纯函数是为了单测能覆盖「preferred 接近 65535」的溢出场景：
-/// 直接写 `preferred + offset` 在 debug 构建会 panic，用 `saturating_add`
-/// 又会让 65535 反复试同一个端口、其余候选全被浪费。
-fn candidate_port(preferred: u16, offset: u16) -> u16 {
-    let start = preferred.max(MIN_CANDIDATE_PORT);
-    // 区间长度 = 65535 - 1024 + 1；用 u32 累加，最后取模回绕，u16 不会溢出。
-    let span = u32::from(u16::MAX - MIN_CANDIDATE_PORT) + 1;
-    let steps = u32::from(start - MIN_CANDIDATE_PORT) + u32::from(offset);
-    (u32::from(MIN_CANDIDATE_PORT) + steps % span) as u16
+pub struct ApiService {
+    router: Router,
 }
 
-/// 启动 API 服务，返回实际监听端口。
-///
-/// 端口全部不可用时返回 `Ok(0)`：本地 API 只是在线曲库/登录/下载取地址的辅助服务，
-/// 它起不来不应该阻止应用启动（调用方把 0 当作「本次没有本地 API」处理）。
-pub fn start(config: &Value) -> Result<u16, String> {
-    let preferred = config
-        .pointer("/set/musicApiPort")
-        .and_then(Value::as_u64)
-        .map(|value| value.clamp(u64::from(MIN_CANDIDATE_PORT), u64::from(u16::MAX)) as u16)
-        .unwrap_or(DEFAULT_API_PORT);
-
-    let Some((listener, port)) = bind_available(preferred) else {
-        return Ok(0);
-    };
-
-    let server_config = ServerConfig {
-        host: "127.0.0.1".to_string(),
-        port,
-        // ncm-api-rs 的 CORS 实现不能在开启 credentials 的同时允许任意请求头，
-        // 渲染层也不需要浏览器 cookie，所以用「允许任意来源 + 不带凭据」。
-        cors_origin: CORS_ORIGIN.map(str::to_string),
+fn router() -> Router {
+    let client = Arc::new(create_client(None));
+    let config = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        cors_origin: None,
         rate_limit: 0,
         rate_limit_window: 60,
     };
-
-    let client = Arc::new(create_client(None));
-    let upstream = ncm_api_rs::server::build_app_with_config((*client).clone(), &server_config);
-
-    // 上游 app 自带 CORS 层，外层覆盖路由必须自己加一份，否则浏览器会拒绝
-    // （实测症状：/song/url/v1 在渲染层报 Network Error，curl 正常）。
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
-    let app = Router::new()
-        .route("/song/url/v1", get(song_url_v1).layer(cors.clone()))
-        // 扫码登录三个接口：Rust 版返回结构与渲染层期望的 Node 版不一致，这里补齐
-        .route("/login/qr/key", get(login_qr_key).layer(cors.clone()))
-        .route("/login/qr/create", get(login_qr_create).layer(cors.clone()))
-        .route("/login/qr/check", get(login_qr_check).layer(cors))
-        .fallback_service(upstream)
-        .layer(Extension(client));
-
-    tauri::async_runtime::spawn(async move {
-        let listener = match tokio::net::TcpListener::from_std(listener) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("[api] 监听器转换失败: {e}");
-                return;
-            }
-        };
-        println!("[api] listening on http://127.0.0.1:{port}");
-        if let Err(e) = axum::serve(listener, app).await {
-            eprintln!("[api] 服务退出: {e}");
-        }
-    });
-
-    Ok(port)
+    Router::new()
+        .route("/song/url/v1", get(song_url_v1))
+        .route("/login/qr/key", get(login_qr_key))
+        .route("/login/qr/create", get(login_qr_create))
+        .route("/login/qr/check", get(login_qr_check))
+        .fallback_service(ncm_api_rs::server::build_app_with_config(
+            (*client).clone(),
+            &config,
+        ))
+        .layer(Extension(client))
 }
 
-/// 从期望端口开始找第一个可绑定的端口。
-///
-/// 全部候选都不可用时返回 `None`（由 `start` 转成 `Ok(0)`），不会再往上抛 Err。
-fn bind_available(preferred: u16) -> Option<(TcpListener, u16)> {
-    let first = candidate_port(preferred, 0);
-    let mut last_error = None;
-    for offset in 0..MAX_PORT_TRIES {
-        let port = candidate_port(preferred, offset);
-        match TcpListener::bind(("127.0.0.1", port)) {
-            Ok(listener) => match listener.set_nonblocking(true) {
-                Ok(()) => {
-                    if offset > 0 {
-                        println!("[api] 端口 {first} 被占用，改用 {port}");
-                    }
-                    return Some((listener, port));
-                }
-                // 单个端口设置失败也继续试下一个，别让启动直接失败。
-                Err(err) => {
-                    last_error = Some(format!("端口 {port} 设置非阻塞失败: {err}"));
-                }
-            },
-            Err(err) => {
-                last_error = Some(format!("端口 {port} 绑定失败: {err}"));
+pub fn init(app: &tauri::AppHandle) {
+    app.manage(ApiService { router: router() });
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiRequest {
+    path: String,
+    #[serde(default = "get_method")]
+    method: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    data: Value,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+fn get_method() -> String {
+    "GET".into()
+}
+
+fn validate_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
+    {
+        return Err("只允许应用内网易云 API 路径".into());
+    }
+    Ok(())
+}
+
+fn scalar(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        _ => value.to_string(),
+    }
+}
+
+pub async fn request(app: &tauri::AppHandle, request: ApiRequest) -> Result<Value, String> {
+    use tauri::Manager;
+    use tower::ServiceExt;
+    validate_path(&request.path)?;
+    let mut params = HashMap::<String, String>::new();
+    for value in [&request.params, &request.data] {
+        if let Some(fields) = value.as_object() {
+            for (key, value) in fields {
+                params.insert(key.clone(), scalar(value));
             }
         }
     }
-    eprintln!(
-        "[api] 从 {first} 起连续 {MAX_PORT_TRIES} 个端口都不可用: {}；本地 API 不启动，应用继续运行（在线曲库/登录/下载取地址会失败）",
-        last_error.as_deref().unwrap_or("未知原因")
-    );
-    None
+    // 页面只能提交业务参数，登录态和代理始终由原生服务补齐。
+    params.remove("cookie");
+    params.remove("proxy");
+    if let Some(cookie) = crate::session::cookie(app) {
+        params.insert("cookie".into(), cookie);
+    }
+    let config = app.state::<crate::AppState>().config_copy();
+    if config
+        .pointer("/set/proxyConfig/enable")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        if let (Some(protocol), Some(host), Some(port)) = (
+            config
+                .pointer("/set/proxyConfig/protocol")
+                .and_then(Value::as_str),
+            config
+                .pointer("/set/proxyConfig/host")
+                .and_then(Value::as_str),
+            config
+                .pointer("/set/proxyConfig/port")
+                .and_then(Value::as_u64),
+        ) {
+            if matches!(protocol, "http" | "https") {
+                params.insert("proxy".into(), format!("{protocol}://{host}:{port}"));
+            }
+        }
+    }
+    if config.pointer("/set/enableRealIP").and_then(Value::as_bool) == Some(true) {
+        if let Some(ip) = config.pointer("/set/realIP").and_then(Value::as_str) {
+            params.insert("realIP".into(), ip.into());
+        }
+    }
+    let method = request.method.to_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
+        return Err("不支持的请求方法".into());
+    }
+    let encoded = serde_urlencoded::to_string(params).map_err(|_| "API 参数编码失败")?;
+    let builder = axum::http::Request::builder().method(method.as_str());
+    let http_request = if method == "GET" {
+        builder
+            .uri(format!("{}?{encoded}", request.path))
+            .body(axum::body::Body::empty())
+    } else {
+        builder
+            .uri(&request.path)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(encoded))
+    }
+    .map_err(|_| "API 请求构造失败")?;
+    let router = app.state::<ApiService>().router.clone();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_millis(request.timeout_ms.unwrap_or(15_000).clamp(500, 120_000)),
+        router.oneshot(http_request),
+    )
+    .await
+    .map_err(|_| "网易云 API 请求超时")?
+    .map_err(|_| "网易云 API 请求失败")?;
+    let status = response.status().as_u16();
+    let login_cookie = response
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split(';').next())
+        .filter(|value| value.contains('='))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|_| "API 响应过大或读取失败")?;
+    let mut body: Value = serde_json::from_slice(&bytes).map_err(|_| "API 响应格式错误")?;
+    if matches!(
+        request.path.as_str(),
+        "/login/qr/check" | "/login/cellphone"
+    ) {
+        if let Some(cookie) = body
+            .get("cookie")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .or_else(|| (!login_cookie.is_empty()).then_some(login_cookie.as_str()))
+            .filter(|_| matches!(body.get("code").and_then(Value::as_i64), Some(200 | 803)))
+        {
+            let save_app = app.clone();
+            let cookie = cookie.to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                save_app
+                    .state::<crate::session::Session>()
+                    .set(Some(cookie))
+            })
+            .await
+            .map_err(|_| "保存登录状态失败")??;
+            crate::ipc_util::emit_all(app, "session:changed", true);
+        }
+    }
+    if let Some(body) = body.as_object_mut() {
+        body.remove("cookie");
+    }
+    if request.path == "/logout" {
+        let save_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            save_app.state::<crate::session::Session>().set(None)
+        })
+        .await
+        .map_err(|_| "清除登录状态失败")??;
+        crate::ipc_util::emit_all(app, "session:changed", false);
+    }
+    Ok(json!({ "status": status, "data": body }))
+}
+
+pub fn request_blocking(
+    app: &tauri::AppHandle,
+    path: &str,
+    params: Value,
+) -> Result<Value, String> {
+    tauri::async_runtime::block_on(request(
+        app,
+        ApiRequest {
+            path: path.into(),
+            method: "GET".into(),
+            params,
+            data: Value::Null,
+            timeout_ms: Some(8000),
+        },
+    ))
+    .map(|value| value["data"].clone())
+}
+
+#[tauri::command]
+pub async fn ncm_request(app: tauri::AppHandle, request: ApiRequest) -> Result<Value, String> {
+    self::request(&app, request).await
+}
+
+#[tauri::command]
+pub async fn lyric_ncm_request(
+    app: tauri::AppHandle,
+    request: ApiRequest,
+) -> Result<Value, String> {
+    if !matches!(request.path.as_str(), "/lyric" | "/lyric/new")
+        || !request.method.eq_ignore_ascii_case("GET")
+    {
+        return Err("歌词窗口只能读取歌词接口".into());
+    }
+    self::request(&app, request).await
 }
 
 /// 音质等级换算成 v0 接口需要的码率。
@@ -164,6 +262,8 @@ fn query_from(raw: &Option<String>) -> Query {
     if let Some(cookie) = params.get("cookie") {
         query.cookie = Some(cookie.clone());
     }
+    query.proxy = params.get("proxy").cloned();
+    query.real_ip = params.get("realIP").cloned();
     query
 }
 
@@ -307,6 +407,8 @@ async fn song_url_v1(
         query.cookie = Some(cookie.clone());
     }
 
+    query.proxy = params.get("proxy").cloned();
+    query.real_ip = params.get("realIP").cloned();
     match client.song_url(&query).await {
         Ok(mut resp) => {
             if let Some(items) = resp.body.get_mut("data").and_then(Value::as_array_mut) {
@@ -332,23 +434,20 @@ async fn song_url_v1(
 
 #[cfg(test)]
 mod tests {
-    use super::candidate_port;
-
-    /// 常规路径：从配置端口开始逐个顺延。
+    use super::*;
     #[test]
-    fn candidate_ports_increment_from_preferred() {
-        assert_eq!(candidate_port(30488, 0), 30488);
-        assert_eq!(candidate_port(30488, 9), 30497);
-    }
-
-    /// 接近 u16 上限时必须回绕，不能 panic、也不能反复试同一个端口。
-    #[test]
-    fn candidate_ports_wrap_near_u16_max() {
-        assert_eq!(candidate_port(65535, 0), 65535);
-        assert_eq!(candidate_port(65535, 1), 1024);
-        assert_eq!(candidate_port(65535, 2), 1025);
-        // 配置里填了 0 或低端口（历史上 `as u16` 会截断），也只从 1024 起试。
-        assert_eq!(candidate_port(0, 0), 1024);
-        assert_eq!(candidate_port(80, 5), 1029);
+    fn rejects_external_urls_and_path_traversal() {
+        for path in [
+            "https://example.com",
+            "//example.com",
+            "/../secret",
+            "/song?cookie=secret",
+            "/song#x",
+            "/%2e%2e",
+        ] {
+            assert!(validate_path(path).is_err());
+        }
+        assert!(validate_path("/song/url/v1").is_ok());
+        assert!(validate_path("/personal_fm").is_ok());
     }
 }

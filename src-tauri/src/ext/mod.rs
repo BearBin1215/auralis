@@ -3,7 +3,7 @@
 //!
 //! 通道处理入口固定在 [`handle_send`] / [`handle_invoke`]，由 `main.rs` 的兜底分支调用。
 //! 子模块按功能拆分：
-//!   - `http_proxy`：`lx-music-http-request` / `lx-music-http-cancel`（独立线程 + 事件回填）；
+//!   - `http_proxy`：脚本 HTTP 请求；`lx_runtime`：无页面权限的原生脚本执行器；
 //!   - `plugins`：`import-custom-api-plugin` / `import-lx-music-script` /
 //!     `import-music-source-plugin` / `fetch-music-source-plugin`；
 //!   - `login_window`：`open-login` + `send-cookies`；
@@ -14,8 +14,10 @@
 //!
 //! 「外挂音源解析」（`unblock-music`）不在本模块：它由另一个功能域负责。
 
-mod http_proxy;
+pub mod http_proxy;
 mod login_window;
+mod lx_crypto;
+pub mod lx_runtime;
 mod plugins;
 pub mod remote;
 pub mod system;
@@ -56,11 +58,6 @@ pub fn handle_invoke(
     }
 
     let value = match channel {
-        // 落雪音乐脚本的 HTTP 出口。立即返回 ack，真正响应走
-        // `ipc:lx-music-http-response` 事件（原因见 http_proxy 模块头注释）。
-        "lx-music-http-request" => http_proxy::handle_request(app, args),
-        "lx-music-http-cancel" => http_proxy::handle_cancel(args),
-
         // 音源插件 / 脚本导入。
         "import-custom-api-plugin" => plugins::handle_import_custom_api(app, state),
         "import-lx-music-script" => plugins::handle_import_lx_script(app, state),

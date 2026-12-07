@@ -9,10 +9,9 @@
 //   pnpm tauri dev
 //   node scripts/audio-adapter-test.mjs
 //
-// 参数环境变量：CDP_PORT（默认 9333）、AMP_API_PORT（默认 30488）。
+// 参数环境变量：CDP_PORT（默认 9333）。
 
 const CDP_PORT = Number(process.env.CDP_PORT || 9333);
-const API_PORT = Number(process.env.AMP_API_PORT || 30488);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -76,18 +75,8 @@ async function evaluate(cdp, expression) {
   return result.result.value;
 }
 
-async function pickSongUrl() {
-  const search = await fetch(
-    `http://127.0.0.1:${API_PORT}/search?keywords=${encodeURIComponent('周杰伦')}&limit=1`
-  ).then((r) => r.json());
-  const id = search?.result?.songs?.[0]?.id ?? search?.songs?.[0]?.id;
-  if (!id) throw new Error('搜索没取到歌曲');
-  const urlRes = await fetch(
-    `http://127.0.0.1:${API_PORT}/song/url/v1?id=${id}&level=exhigh`
-  ).then((r) => r.json());
-  const url = urlRes?.data?.[0]?.url;
-  if (!url) throw new Error('没取到播放地址');
-  return { id, url };
+async function pickSongUrl(cdp) {
+  return evaluate(cdp, "(async () => { const api = async (path, params) => (await window.__TAURI_INTERNALS__.invoke('ncm_request', {request:{path,params}})).data; const search = await api('/search', {keywords:'周杰伦',limit:1}); const id=search?.result?.songs?.[0]?.id ?? search?.songs?.[0]?.id; if (!id) throw Error('搜索没取到歌曲'); const result=await api('/song/url/v1',{id,level:'exhigh'}); const url=result?.data?.[0]?.url; if (!url) throw Error('没取到播放地址'); return {id,url}; })()");
 }
 
 function report(name, ok, detail) {
@@ -100,7 +89,7 @@ async function main() {
   const cdp = await connect(page.webSocketDebuggerUrl);
   await cdp.send('Runtime.enable', {});
 
-  const { id, url } = await pickSongUrl();
+  const { id, url } = await pickSongUrl(cdp);
   console.log(`曲目 id=${id}`);
 
   // 1. 在页面里拿到真实模块实例（与 app 用的是同一个单例）

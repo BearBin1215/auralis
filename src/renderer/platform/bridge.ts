@@ -1,11 +1,16 @@
+// AMP-PATCH: 保留上游调用形状，底层只使用 Tauri 公开 SDK。
+import { invoke as tauriInvoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+
 /*
  * AMP Tauri 预加载兼容层
  *
- * 由 Rust 在页面脚本之前注入（WebviewWindowBuilder::initialization_script）。
+ * 作为首个前端模块加载，事件与命令使用公开 SDK。
  * 目标：让上游 AlgerMusicPlayer 的渲染层代码在不改动调用点的前提下跑在 Tauri 里。
  *
  * 约定：
- *  - window.__AMP_BOOTSTRAP__ 由 Rust 注入，含 set/shortcuts/ports/version 等。
+ *  - window.__AMP_BOOTSTRAP__ 由 Rust 注入，含配置、登录标记与播放快照。
  *  - 所有 Electron IPC 通道名保持不变，统一转成 Tauri 命令/事件：
  *      ipcRenderer.send(channel, ...args)  -> invoke('ipc_send', { channel, args })
  *      ipcRenderer.invoke(channel, ...args) -> invoke('ipc_invoke', { channel, args })
@@ -15,13 +20,15 @@
 (function () {
   'use strict';
 
-  if (window.__AMP_SHIM__) return;
+  if ((window as any).__AMP_SHIM__) return;
 
-  const boot = window.__AMP_BOOTSTRAP__ || {};
-  const T = window.__TAURI_INTERNALS__;
-  const hasTauri = !!(T && typeof T.invoke === 'function');
-  const currentWindowLabel =
-    (T && T.metadata && T.metadata.currentWindow && T.metadata.currentWindow.label) || 'main';
+  const boot = (window as any).__AMP_BOOTSTRAP__ || {};
+  const hasTauri = isTauri();
+  if (!hasTauri) return;
+  const currentWindow = getCurrentWindow();
+  const currentWindowLabel = currentWindow.label;
+  const sendCommand = currentWindowLabel === 'lyric' ? 'lyric_send' : 'ipc_send';
+  const invokeCommand = currentWindowLabel === 'lyric' ? 'lyric_invoke' : 'ipc_invoke';
 
   // 下面会把 console.error 换成「同时上报 Rust」的版本；先留一份原生的，
   // 给 shim 自己的 IPC 失败日志用，避免日志→上报→失败→再打日志的死循环。
@@ -37,7 +44,7 @@
   const SECRET_PATTERN =
     /((?:MUSIC_U|__csrf|token|cookie|access_token|api[_-]?key)\s*[=:]\s*)([^&"'\s]{4,})/gi;
 
-  function redact(value) {
+  function redact(value): any {
     if (value === null || value === undefined) return value;
     let text;
     if (typeof value === 'string') {
@@ -55,7 +62,7 @@
   }
 
   /** 把错误压成一行可读文本（已脱敏），日志与抛出的 Error 共用。 */
-  function describeError(err) {
+  function describeError(err: any) {
     if (err === null || err === undefined) return '未知错误';
     let raw = err;
     if (typeof err === 'object') {
@@ -75,19 +82,12 @@
   /* 基础调用                                                            */
   /* ------------------------------------------------------------------ */
 
-  /** 原始 Tauri invoke：不吞错，由调用方决定怎么处理。 */
-  function rawInvoke(cmd, args) {
-    if (!hasTauri) return Promise.resolve(null);
-    return T.invoke(cmd, args === undefined ? {} : args);
-  }
-
   /**
    * 内部基础调用（事件注册 / shim 自检上报等）：失败只记日志、返回 null。
    * 这些调用没有业务方在等结果，抛出去只会变成一堆 unhandledrejection。
    */
-  function invoke(cmd, args) {
-    if (!hasTauri) return Promise.resolve(null);
-    return rawInvoke(cmd, args).catch((err) => {
+  function invoke(cmd, args: any = undefined): Promise<any> {
+    return tauriInvoke(cmd, args).catch((err) => {
       nativeConsoleError('[amp-shim] invoke 失败:', cmd, describeError(err));
       return null;
     });
@@ -98,8 +98,7 @@
    * 所以失败只记一条脱敏日志（至少不要静默吞掉）。
    */
   function send(channel, ...args) {
-    if (!hasTauri) return;
-    rawInvoke('ipc_send', { channel: channel, args: args }).catch((err) => {
+    tauriInvoke(sendCommand, { channel, args }).catch((err) => {
       nativeConsoleError('[amp-shim] send 失败:', channel, describeError(err));
     });
   }
@@ -110,8 +109,7 @@
    * 以前失败返回 null 让这些 catch 全成了死代码。
    */
   function invokeChannel(channel, ...args) {
-    if (!hasTauri) return Promise.resolve(null);
-    return rawInvoke('ipc_invoke', { channel: channel, args: args }).catch((err) => {
+    return tauriInvoke(invokeCommand, { channel: channel, args: args }).catch((err) => {
       const message = describeError(err);
       // 留一条脱敏日志方便排障，再把错误抛给业务方。
       console.warn('[amp-shim] 通道调用失败:', channel, message);
@@ -123,65 +121,38 @@
   /* 事件：Electron ipcRenderer.on -> Tauri 事件 `ipc:<channel>`         */
   /* ------------------------------------------------------------------ */
 
-  const channelListeners = new Map(); // channel -> Set<callback>
-  const channelRegistrations = new Map(); // channel -> pending or active registration
+  const channelListeners = new Map<string, Set<(...args: any[]) => void>>();
+  const channelRegistrations = new Map<string, { cancelled: boolean; ready?: Promise<void>; unlisten?: () => void }>();
 
   function disposeRegistration(channel, registration) {
     registration.cancelled = true;
     if (channelRegistrations.get(channel) === registration) channelRegistrations.delete(channel);
-    if (registration.eventId !== undefined) {
-      window.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener('ipc:' + channel, registration.eventId);
-      void invoke('plugin:event|unlisten', { event: 'ipc:' + channel, eventId: registration.eventId });
-    }
-    T.unregisterCallback?.(registration.handlerId);
+    registration.unlisten?.();
   }
 
   function ensureEventChannel(channel) {
-    if (!hasTauri || channelRegistrations.has(channel)) return;
-    const registration = { cancelled: false };
+    if (channelRegistrations.has(channel)) return;
+    const registration: { cancelled: boolean; ready?: Promise<void>; unlisten?: () => void } = { cancelled: false };
     channelRegistrations.set(channel, registration);
-    let handlerId = null;
-    try {
-      handlerId = T.transformCallback(function (evt) {
-        if (registration.cancelled) return;
-        const payload = evt && Object.prototype.hasOwnProperty.call(evt, 'payload') ? evt.payload : evt;
-        const set = channelListeners.get(channel);
-        if (!set) return;
-        set.forEach((cb) => {
-          try {
-            // Electron 的监听器签名是 (event, ...args)，上游代码普遍写成 (_, value)，
-            // 所以这里补一个空事件对象再传 payload。
-            cb({}, payload);
-          } catch (err) {
-            console.error('[amp-shim] listener error:', channel, err);
-          }
-        });
-      }, false);
-    } catch (err) {
-      channelRegistrations.delete(channel);
-      console.warn('[amp-shim] transformCallback 不可用:', err);
-      return;
-    }
-
-    registration.handlerId = handlerId;
-    registration.ready = rawInvoke('plugin:event|listen', {
-      event: 'ipc:' + channel,
-      target: { kind: 'WebviewWindow', label: currentWindowLabel },
-      handler: handlerId
-    })
-      .then((eventId) => {
-        registration.eventId = eventId;
-        if (registration.cancelled) disposeRegistration(channel, registration);
+    registration.ready = listen('ipc:' + channel, (event) => {
+      if (registration.cancelled) return;
+      channelListeners.get(channel)?.forEach((callback) => {
+        try { callback({}, event.payload); } catch (error) { console.error('[amp-bridge] listener', channel, error); }
+      });
+    }, { target: { kind: 'WebviewWindow', label: currentWindowLabel } })
+      .then((unlisten) => {
+        registration.unlisten = unlisten;
+        if (registration.cancelled) unlisten();
       })
-      .catch((err) => {
+      .catch((error) => {
         disposeRegistration(channel, registration);
-        console.warn('[amp-shim] listen failed:', channel, describeError(err));
+        console.warn('[amp-bridge] listen failed:', channel, describeError(error));
       });
   }
 
   function onChannel(channel, callback) {
     if (!channelListeners.has(channel)) channelListeners.set(channel, new Set());
-    channelListeners.get(channel).add(callback);
+    channelListeners.get(channel)!.add(callback);
     ensureEventChannel(channel);
     return () => removeChannelListener(channel, callback);
   }
@@ -207,6 +178,9 @@
     channelListeners.clear();
     channelRegistrations.forEach((registration, name) => disposeRegistration(name, registration));
   }
+
+  onChannel('settings:changed', (_event, settings) => { boot.set = settings; });
+  onChannel('session:changed', (_event, authenticated) => { boot.authenticated = !!authenticated; });
 
   /* ------------------------------------------------------------------ */
   /* 同步读取配置（Electron 的 sendSync 替代）                            */
@@ -247,7 +221,7 @@
    * 表现为点了没反应；而 Tauri 里也不应该为外链再开一个 Tauri 窗口。
    * 返回 null 与原生 window.open 被拦截时的行为一致（调用点都没用返回值）。
    */
-  function ampOpenExternal(url) {
+  function ampOpenExternal(url: any) {
     const raw = typeof url === 'string' ? url : url && url.href ? String(url.href) : '';
     const href = raw.trim();
 
@@ -295,7 +269,7 @@
     close: () => send('close-window'),
     quitApp: () => send('quit-app'),
     restart: () => invokeChannel('restart'),
-    dragStart: () => invoke('plugin:window|start_dragging', { label: currentWindowLabel }),
+    dragStart: () => currentWindow?.startDragging(),
     miniTray: () => send('mini-tray'),
     miniWindow: () => send('mini-window'),
     restore: () => send('restore-window'),
@@ -307,7 +281,7 @@
   /* window.api（上游 preload 暴露的具名接口）                            */
   /* ------------------------------------------------------------------ */
 
-  const apiImpl = {
+  const apiImpl: Record<string, any> = {
     ...win,
     // 上游 preload 里的通用 IPC 透传（带通道白名单），这里直接转给 Rust。
     invoke: (channel, ...args) => invokeChannel(channel, ...args),
@@ -332,21 +306,15 @@
     importLxMusicScript: () => invokeChannel('import-lx-music-script'),
     importMusicSourcePlugin: () => invokeChannel('import-music-source-plugin'),
     fetchMusicSourcePlugin: (url) => invokeChannel('fetch-music-source-plugin', url),
-    lxMusicHttpRequest: (req) => invokeChannel('lx-music-http-request', req),
-    lxMusicHttpCancel: (requestId) => invokeChannel('lx-music-http-cancel', requestId),
     scanLocalMusic: (folder) => invokeChannel('scan-local-music', folder),
     scanLocalMusicWithStats: (folder) => invokeChannel('scan-local-music-with-stats', folder),
     parseLocalMusicMetadata: (paths) => invokeChannel('parse-local-music-metadata', paths)
   };
 
-  // 尚未逐条实现的接口统一走通用通道，返回 null，便于后续按里程碑补齐。
   const api = new Proxy(apiImpl, {
     get(target, prop) {
-      if (typeof prop !== 'string') return target[prop];
-      if (prop in target) return target[prop];
-      if (prop.startsWith('on') && prop.length > 2) return () => () => {};
-      if (prop.startsWith('remove')) return () => {};
-      return (...args) => invoke('ipc_invoke', { channel: 'api:' + prop, args: args });
+      if (typeof prop === 'string' && prop in target) return target[prop];
+      throw new Error('未实现的原生接口: ' + String(prop));
     }
   });
 
@@ -382,19 +350,18 @@
   Object.defineProperty(window, 'ipcRenderer', { value: ipcRenderer, writable: false, configurable: true });
   Object.defineProperty(window, 'api', { value: api, writable: false, configurable: true });
 
-  window.__AMP_SHIM__ = {
+  (window as any).__AMP_SHIM__ = {
     version: boot.version || '0.0.0',
     isDev: !!boot.isDev,
-    ports: boot.ports || {},
     configPath: boot.appDataDir || ''
   };
 
-  console.info('[amp-shim] ready', window.__AMP_SHIM__);
+  console.info('[amp-bridge] ready', (window as any).__AMP_SHIM__);
   // 给 Rust 侧一个端到端信号：页面脚本已执行且 invoke 通道可用。
   void invoke('shim_ready', {
     payload: {
-      version: window.__AMP_SHIM__.version,
-      isDev: window.__AMP_SHIM__.isDev,
+      version: (window as any).__AMP_SHIM__.version,
+      isDev: (window as any).__AMP_SHIM__.isDev,
       hasTauri: hasTauri,
       href: location.href
     }
@@ -408,7 +375,7 @@
   const MAX_REPORTS = 20;
 
   // 脱敏工具在文件开头统一定义（invoke / send 的失败日志与这里共用同一套规则）。
-  function reportError(kind, message, extra) {
+  function reportError(kind, message, extra: any = undefined) {
     if (reported >= MAX_REPORTS) return;
     reported += 1;
     void invoke('ui_error', {
@@ -466,7 +433,7 @@
         }
       });
     } catch (err) {
-      reportError('probe', err && err.message);
+      reportError('probe', err instanceof Error ? err.message : String(err));
     }
   }
 

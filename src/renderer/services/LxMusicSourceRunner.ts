@@ -3,16 +3,14 @@
  *
  * 核心职责：
  * 1. 解析脚本元信息
- * 2. 在 Worker 隔离环境执行用户脚本
+ * 2. 桌面端在原生 QuickJS、浏览器预览在 Worker 中隔离执行用户脚本
  * 3. 模拟 globalThis.lx API
- * 4. 处理初始化和音乐解析请求
+ * 4. 验证脚本初始化并读取支持的音源
  */
 
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import type {
   LxInitedData,
-  LxLyricResult,
-  LxMusicInfo,
-  LxQuality,
   LxScriptInfo,
   LxSourceConfig,
   LxSourceKey
@@ -22,12 +20,6 @@ type WorkerInitializeMessage = {
   type: 'initialize';
   script: string;
   scriptInfo: LxScriptInfo;
-};
-
-type WorkerInvokeMessage = {
-  type: 'invoke-request';
-  callId: string;
-  payload: any;
 };
 
 type WorkerHttpResponseMessage = {
@@ -40,7 +32,6 @@ type WorkerHttpResponseMessage = {
 
 type RunnerToWorkerMessage =
   | WorkerInitializeMessage
-  | WorkerInvokeMessage
   | WorkerHttpResponseMessage;
 
 type WorkerInitializedMessage = {
@@ -50,18 +41,6 @@ type WorkerInitializedMessage = {
 
 type WorkerScriptErrorMessage = {
   type: 'script-error';
-  message: string;
-};
-
-type WorkerInvokeResultMessage = {
-  type: 'invoke-result';
-  callId: string;
-  result: any;
-};
-
-type WorkerInvokeErrorMessage = {
-  type: 'invoke-error';
-  callId: string;
   message: string;
 };
 
@@ -81,16 +60,8 @@ type WorkerLogMessage = {
 type WorkerToRunnerMessage =
   | WorkerInitializedMessage
   | WorkerScriptErrorMessage
-  | WorkerInvokeResultMessage
-  | WorkerInvokeErrorMessage
   | WorkerHttpRequestMessage
   | WorkerLogMessage;
-
-type PendingInvocation = {
-  resolve: (value: any) => void;
-  reject: (error: Error) => void;
-  timeoutId: number;
-};
 
 /**
  * 解析脚本头部注释中的元信息
@@ -141,44 +112,24 @@ export const parseScriptInfo = (script: string): LxScriptInfo => {
 
 /**
  * 落雪音源脚本执行器
- * 通过 Worker 隔离用户脚本执行，避免主线程直接执行动态脚本
+ * AMP-PATCH: 桌面端调用原生运行时，浏览器预览使用 Worker。
  */
 export class LxMusicSourceRunner {
   private script: string;
   private scriptInfo: LxScriptInfo;
   private sources: Partial<Record<LxSourceKey, LxSourceConfig>> = {};
-  private initialized = false;
   private initPromise: Promise<LxInitedData> | null = null;
 
   private worker: Worker | null = null;
-  private pendingInvocations = new Map<string, PendingInvocation>();
   private pendingHttpCancels = new Map<string, () => void>();
-  /** 主进程 HTTP 事件桥是否已挂上 */
-  private httpBridgeReady = false;
-  /** requestId -> 等待主进程响应的回调（Rust 侧写完响应后发 lx-music-http-response） */
-  private httpResponseWaiters = new Map<
-    string,
-    (err: Error | null, response: any, body: any) => void
-  >();
-  private callSequence = 0;
 
   private initResolver: ((data: LxInitedData) => void) | null = null;
   private initRejecter: ((error: Error) => void) | null = null;
   private initTimeoutId: number | null = null;
 
-  // 临时存储最后一次 HTTP 请求返回的音乐 URL（用于脚本返回 undefined 时的后备）
-  private lastMusicUrl: string | null = null;
-
   constructor(script: string) {
     this.script = script;
     this.scriptInfo = parseScriptInfo(script);
-  }
-
-  /**
-   * 获取脚本信息
-   */
-  getScriptInfo(): LxScriptInfo {
-    return this.scriptInfo;
   }
 
   /**
@@ -204,7 +155,6 @@ export class LxMusicSourceRunner {
       const message = event.message || '脚本 Worker 运行错误';
       console.error('[LxMusicRunner] Worker error:', message);
       this.rejectInitialization(new Error(message));
-      this.rejectAllInvocations(new Error(message));
     };
 
     this.worker = worker;
@@ -235,30 +185,6 @@ export class LxMusicSourceRunner {
     this.clearInitState();
   }
 
-  private rejectAllInvocations(error: Error) {
-    this.pendingInvocations.forEach((pending) => {
-      clearTimeout(pending.timeoutId);
-      pending.reject(error);
-    });
-    this.pendingInvocations.clear();
-  }
-
-  private settleInvocationResult(callId: string, result: any) {
-    const pending = this.pendingInvocations.get(callId);
-    if (!pending) return;
-    clearTimeout(pending.timeoutId);
-    this.pendingInvocations.delete(callId);
-    pending.resolve(result);
-  }
-
-  private settleInvocationError(callId: string, message: string) {
-    const pending = this.pendingInvocations.get(callId);
-    if (!pending) return;
-    clearTimeout(pending.timeoutId);
-    this.pendingInvocations.delete(callId);
-    pending.reject(new Error(message));
-  }
-
   private postToWorker(message: RunnerToWorkerMessage) {
     const worker = this.ensureWorker();
     worker.postMessage(message);
@@ -268,7 +194,6 @@ export class LxMusicSourceRunner {
     switch (message.type) {
       case 'initialized':
         this.sources = message.data.sources;
-        this.initialized = true;
         console.log('[LxMusicRunner] 初始化成功:', message.data.sources);
         this.resolveInitialization(message.data);
         break;
@@ -280,14 +205,6 @@ export class LxMusicSourceRunner {
 
       case 'http-request':
         this.handleWorkerHttpRequest(message);
-        break;
-
-      case 'invoke-result':
-        this.settleInvocationResult(message.callId, message.result);
-        break;
-
-      case 'invoke-error':
-        this.settleInvocationError(message.callId, message.message);
         break;
 
       case 'log':
@@ -314,10 +231,6 @@ export class LxMusicSourceRunner {
       (error: Error | null, response: any, body: any) => {
         this.pendingHttpCancels.delete(message.requestId);
 
-        if (body && typeof body.url === 'string') {
-          this.lastMusicUrl = body.url;
-        }
-
         this.postToWorker({
           type: 'http-response',
           requestId: message.requestId,
@@ -331,44 +244,19 @@ export class LxMusicSourceRunner {
     this.pendingHttpCancels.set(message.requestId, cancel);
   }
 
-  private async invokeRequest(payload: any, timeoutMs = 20000): Promise<any> {
-    if (!this.initialized) {
-      throw new Error('脚本尚未初始化');
-    }
-
-    const callId = `call_${Date.now()}_${this.callSequence++}`;
-    return await new Promise((resolve, reject) => {
-      const timeoutId = window.setTimeout(() => {
-        this.pendingInvocations.delete(callId);
-        reject(new Error('脚本请求超时'));
-      }, timeoutMs);
-
-      this.pendingInvocations.set(callId, {
-        resolve,
-        reject,
-        timeoutId
-      });
-
-      this.postToWorker({
-        type: 'invoke-request',
-        callId,
-        payload
-      });
-    });
-  }
-
   /**
    * 初始化执行器
    */
   async initialize(): Promise<LxInitedData> {
-    if (this.initPromise) return this.initPromise;
-    if (this.initialized) {
-      return {
-        openDevTools: false,
-        sources: this.sources
-      };
+    if (isTauri()) {
+      if (this.initPromise) return this.initPromise;
+      this.initPromise = invoke<LxInitedData>('lx_execute', { script: this.script, payload: null }).then((data) => {
+        this.sources = data.sources;
+        return data;
+      }).catch((error) => { this.initPromise = null; throw error; });
+      return this.initPromise;
     }
-
+    if (this.initPromise) return this.initPromise;
     this.initPromise = new Promise<LxInitedData>((resolve, reject) => {
       this.initResolver = resolve;
       this.initRejecter = reject;
@@ -387,95 +275,15 @@ export class LxMusicSourceRunner {
   }
 
   /**
-   * 挂上主进程 HTTP 响应的事件桥。
-   *
-   * Rust 的 ipc_invoke 是同步命令、跑在主线程上，一次网络请求（脚本默认 30 秒超时）
-   * 会把界面和事件循环一起卡住，取消命令也排不上队；
-   * 所以主进程侧改成「立即返回 accepted，真正的响应通过 lx-music-http-response 事件回填」，
-   * 这里按 requestId 把事件派发回原来的回调。
-   */
-  private ensureHttpBridge() {
-    if (this.httpBridgeReady) return;
-    this.httpBridgeReady = true;
-    const ipc = window.electron?.ipcRenderer;
-    if (!ipc || typeof ipc.on !== 'function') return;
-    ipc.on('lx-music-http-response', (_event: any, payload: any) => {
-      const requestId = payload?.requestId;
-      if (typeof requestId !== 'string') return;
-      const waiter = this.httpResponseWaiters.get(requestId);
-      if (!waiter) return;
-      if (payload?.error) {
-        waiter(new Error(String(payload.error)), null, null);
-        return;
-      }
-      waiter(null, payload?.response ?? null, payload?.body ?? payload?.response?.body ?? null);
-    });
-  }
-
-  /**
-   * 处理 HTTP 请求（优先使用主进程，绕过 CORS 限制）
+   * 浏览器预览的 Worker 使用 fetch；桌面脚本在原生运行时发起请求。
    */
   private handleHttpRequest(
     url: string,
     options: any,
     callback: (err: Error | null, resp: any, body: any) => void
   ): () => void {
-    console.log(`[LxMusicRunner] HTTP 请求: ${options.method || 'GET'} ${url}`);
 
     const timeout = options.timeout || 30000;
-    const requestId = `lx_http_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-
-    const hasMainProcessHttp = typeof window.api?.lxMusicHttpRequest === 'function';
-    const ipc = window.electron?.ipcRenderer;
-
-    if (hasMainProcessHttp && ipc && typeof ipc.on === 'function') {
-      this.ensureHttpBridge();
-
-      let settled = false;
-      let timer: number | null = null;
-      const finish = (err: Error | null, response: any, body: any) => {
-        if (settled) return;
-        settled = true;
-        if (timer !== null) window.clearTimeout(timer);
-        this.httpResponseWaiters.delete(requestId);
-        callback(err, response, body);
-      };
-      this.httpResponseWaiters.set(requestId, finish);
-
-      // 主进程自己有超时；这里再兜一层，防止事件丢失后脚本请求永远挂着。
-      timer = window.setTimeout(
-        () => finish(new Error('网络请求超时'), null, null),
-        timeout + 5000
-      );
-
-      window.api
-        .lxMusicHttpRequest({
-          url,
-          options: {
-            ...options,
-            timeout
-          },
-          requestId
-        })
-        .then((ack: any) => {
-          // 兼容「直接返回完整响应」的实现（以后主进程若改回阻塞式也能用）。
-          if (ack && typeof ack === 'object' && typeof ack.statusCode === 'number') {
-            finish(null, ack, ack.body ?? null);
-            return;
-          }
-          // 主进程只回 accepted:true，响应等事件；其他情况当失败处理。
-          if (!ack || ack.accepted !== true) {
-            finish(new Error(ack?.error || '主进程 HTTP 通道不可用'), null, null);
-          }
-        })
-        .catch((error: Error) => finish(error, null, null));
-
-      return () => {
-        void window.api?.lxMusicHttpCancel?.(requestId);
-        finish(new Error('请求已取消'), null, null);
-      };
-    }
-
     const controller = new AbortController();
     const fetchOptions: RequestInit = {
       method: options.method || 'GET',
@@ -546,137 +354,6 @@ export class LxMusicSourceRunner {
   }
 
   /**
-   * 获取音乐 URL
-   */
-  async getMusicUrl(
-    source: LxSourceKey,
-    musicInfo: LxMusicInfo,
-    quality: LxQuality
-  ): Promise<string> {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-
-    const sourceConfig = this.sources[source];
-    if (!sourceConfig) {
-      throw new Error(`脚本不支持音源: ${source}`);
-    }
-
-    if (!sourceConfig.actions.includes('musicUrl')) {
-      throw new Error(`音源 ${source} 不支持获取音乐 URL`);
-    }
-
-    let targetQuality = quality;
-    if (!sourceConfig.qualitys.includes(quality)) {
-      const qualityPriority: LxQuality[] = ['flac24bit', 'flac', '320k', '128k'];
-      for (const q of qualityPriority) {
-        if (sourceConfig.qualitys.includes(q)) {
-          targetQuality = q;
-          break;
-        }
-      }
-    }
-
-    try {
-      const result = await this.invokeRequest({
-        source,
-        action: 'musicUrl',
-        info: {
-          type: targetQuality,
-          musicInfo
-        }
-      });
-
-      let url: string | undefined;
-      if (typeof result === 'string') {
-        url = result;
-      } else if (result && typeof result === 'object') {
-        url = result.url || result.data || result;
-      }
-
-      if (typeof url !== 'string' || !url) {
-        if (this.lastMusicUrl) {
-          url = this.lastMusicUrl;
-          this.lastMusicUrl = null;
-        } else {
-          throw new Error(result?.message || result?.msg || '获取音乐 URL 失败');
-        }
-      }
-
-      return url;
-    } catch (error) {
-      console.error('[LxMusicRunner] 获取音乐 URL 失败:', error);
-      throw error;
-    }
-  }
-
-  /**
-   * 获取歌词
-   */
-  async getLyric(source: LxSourceKey, musicInfo: LxMusicInfo): Promise<LxLyricResult | null> {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-
-    const sourceConfig = this.sources[source];
-    if (!sourceConfig || !sourceConfig.actions.includes('lyric')) {
-      return null;
-    }
-
-    try {
-      const result = await this.invokeRequest({
-        source,
-        action: 'lyric',
-        info: {
-          type: null,
-          musicInfo
-        }
-      });
-
-      return result as LxLyricResult;
-    } catch (error) {
-      console.error('[LxMusicRunner] 获取歌词失败:', error);
-      return null;
-    }
-  }
-
-  /**
-   * 获取封面图
-   */
-  async getPic(source: LxSourceKey, musicInfo: LxMusicInfo): Promise<string | null> {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-
-    const sourceConfig = this.sources[source];
-    if (!sourceConfig || !sourceConfig.actions.includes('pic')) {
-      return null;
-    }
-
-    try {
-      const result = await this.invokeRequest({
-        source,
-        action: 'pic',
-        info: {
-          type: null,
-          musicInfo
-        }
-      });
-      return typeof result === 'string' ? result : null;
-    } catch (error) {
-      console.error('[LxMusicRunner] 获取封面失败:', error);
-      return null;
-    }
-  }
-
-  /**
-   * 检查是否已初始化
-   */
-  isInitialized(): boolean {
-    return this.initialized;
-  }
-
-  /**
    * 销毁执行器
    */
   dispose() {
@@ -689,7 +366,6 @@ export class LxMusicSourceRunner {
     });
     this.pendingHttpCancels.clear();
 
-    this.rejectAllInvocations(new Error('执行器已销毁'));
     this.clearInitState();
 
     if (this.worker) {
@@ -697,22 +373,13 @@ export class LxMusicSourceRunner {
       this.worker = null;
     }
 
-    this.initialized = false;
     this.initPromise = null;
     this.sources = {};
-    this.lastMusicUrl = null;
   }
 }
 
 // 全局单例
 let runnerInstance: LxMusicSourceRunner | null = null;
-
-/**
- * 获取落雪音源执行器实例
- */
-export const getLxMusicRunner = (): LxMusicSourceRunner | null => {
-  return runnerInstance;
-};
 
 /**
  * 设置落雪音源执行器实例

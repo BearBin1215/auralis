@@ -907,6 +907,10 @@ pub fn switch_directory(app: &AppHandle, state: &AppState, args: &Value) -> Valu
         return switch_result(false, &current, 0, 0);
     }
     let target = PathBuf::from(&directory);
+    if let Err(error) = super::permissions::ensure(app, &target) {
+        eprintln!("[cache] 目标目录未获授权: {error}");
+        return switch_result(false, &current, 0, 0);
+    }
     if target == current.directory {
         return switch_result(true, &current, 0, 0);
     }

@@ -1,3 +1,4 @@
+import { hasSession } from '@/platform/session';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
@@ -53,7 +54,7 @@ export const useUserStore = defineStore('user', () => {
       collectedAlbumIds.value.clear();
       playList.value = [];
       albumList.value = [];
-      clearLoginStatus();
+      await clearLoginStatus();
       // 刷新
       window.location.reload();
     } catch (error) {
@@ -64,7 +65,7 @@ export const useUserStore = defineStore('user', () => {
       collectedAlbumIds.value.clear();
       playList.value = [];
       albumList.value = [];
-      clearLoginStatus();
+      await clearLoginStatus();
       window.location.reload();
     }
   };
@@ -96,7 +97,7 @@ export const useUserStore = defineStore('user', () => {
 
   // 初始化专辑列表
   const initializeAlbumList = async () => {
-    if (!user.value || !localStorage.getItem('token')) {
+    if (!user.value || !hasSession()) {
       albumList.value = [];
       return;
     }
@@ -113,7 +114,7 @@ export const useUserStore = defineStore('user', () => {
 
   // 初始化收藏的专辑ID列表
   const initializeCollectedAlbums = async () => {
-    if (!user.value || !localStorage.getItem('token')) {
+    if (!user.value || !hasSession()) {
       collectedAlbumIds.value.clear();
       return;
     }
@@ -157,7 +158,7 @@ export const useUserStore = defineStore('user', () => {
     if (savedUser) {
       user.value = savedUser;
       // 如果用户已登录，获取收藏列表
-      if (localStorage.getItem('token')) {
+      if (hasSession()) {
         try {
           // 并行加载歌单、专辑和收藏ID列表
           await Promise.all([

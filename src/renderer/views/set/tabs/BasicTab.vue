@@ -112,7 +112,7 @@
           {{ currentToken ? t('settings.basic.tokenSet') : t('settings.basic.tokenNotSet') }}
         </div>
         <div v-if="currentToken" class="text-xs text-gray-400 mb-2 font-mono break-all">
-          {{ currentToken.substring(0, 50) }}...
+          已保存在系统加密存储中
         </div>
       </template>
       <template #action>
@@ -186,17 +186,17 @@
 
     <cookie-settings-modal
       v-model:show="showTokenModal"
-      :initial-value="currentToken"
+      initial-value=""
       @save="handleTokenSave"
     />
   </setting-section>
 </template>
 
 <script setup lang="ts">
+import { hasSession, refreshSession, saveSession, validateSession } from '@/platform/session';
 import { computed, h, inject, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
-import { getUserDetail } from '@/api/login';
 import LanguageSwitcher from '@/components/LanguageSwitcher.vue';
 import CookieSettingsModal from '@/components/settings/CookieSettingsModal.vue';
 import { useSettingsStore } from '@/store/modules/settings';
@@ -287,48 +287,27 @@ watch(
 );
 
 const showTokenModal = ref(false);
-const currentToken = ref(localStorage.getItem('token') || '');
+const currentToken = ref(hasSession());
 
 const handleTokenSave = async (token: string) => {
   try {
-    const originalToken = localStorage.getItem('token');
-    localStorage.setItem('token', token);
-
-    const user = await getUserDetail();
-    if (user.data && user.data.profile) {
-      userStore.setUser(user.data.profile);
-      currentToken.value = token;
-      message.success(t('settings.cookie.message.saveSuccess'));
-      setTimeout(() => window.location.reload(), 1000);
-    } else {
-      if (originalToken) localStorage.setItem('token', originalToken);
-      else localStorage.removeItem('token');
-      message.error(t('settings.cookie.message.saveError'));
-    }
-  } catch {
-    const originalToken = localStorage.getItem('token');
-    if (originalToken) localStorage.setItem('token', originalToken);
-    else localStorage.removeItem('token');
-    message.error(t('settings.cookie.message.saveError'));
-  }
+    // 验证候选凭据，确认成功后才替换已保存的会话。
+    const result = await validateSession(token);
+    userStore.setUser(result.profile);
+    currentToken.value = await refreshSession();
+    message.success(t('settings.cookie.message.saveSuccess'));
+    setTimeout(() => window.location.reload(), 1000);
+  } catch { message.error(t('settings.cookie.message.saveError')); }
 };
 
-const clearToken = () => {
-  localStorage.removeItem('token');
+const clearToken = async () => {
+  await saveSession(null);
   localStorage.removeItem('user');
-  currentToken.value = '';
+  currentToken.value = false;
   userStore.user = null;
   message.success(t('settings.basic.clearToken') + '成功');
   setTimeout(() => window.location.reload(), 1000);
 };
-
-watch(
-  () => localStorage.getItem('token'),
-  (newToken) => {
-    currentToken.value = newToken || '';
-  },
-  { immediate: true }
-);
 
 onMounted(() => {
   if (window.electron) {

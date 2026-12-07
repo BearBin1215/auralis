@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod api_server;
 mod audio;
 mod bootstrap;
@@ -7,6 +8,7 @@ mod desktop;
 mod ext;
 mod ipc_util;
 mod media;
+mod session;
 mod source;
 mod webview_ext;
 
@@ -25,8 +27,7 @@ pub(crate) const MAIN_LABEL: &str = "main";
 
 /// 进程级状态：配置的内存镜像 + 落盘路径 + 桌面外壳用到的运行时状态。
 ///
-/// 渲染层沿用上游 Electron 的 store 语义（`set-store-value` / `get-store-value`），
-/// 这里保持同一份 JSON。
+/// 页面通过 settings_update 提交设置差量，其余原生状态由对应模块更新。
 pub(crate) struct AppState {
     pub config: Mutex<Value>,
     pub config_path: PathBuf,
@@ -44,25 +45,26 @@ pub(crate) struct AppState {
     pub pre_mini: Mutex<Option<desktop::window::WindowState>>,
     /// 窗口状态落盘节流。
     pub last_window_save: Mutex<Instant>,
-    pub api_port: u16,
     pub app_data_dir: String,
 }
 
 impl AppState {
+    pub fn try_mutate_config(&self, mutate: impl FnOnce(&mut Value)) -> Result<Value, String> {
+        let mut config = self.config.lock().map_err(|_| "配置锁异常")?;
+        let mut next = config.clone();
+        mutate(&mut next);
+        bootstrap::write_atomic(&self.config_path, &next)?;
+        *config = next;
+        Ok(config.clone())
+    }
     pub fn config_copy(&self) -> Value {
         self.config.lock().map(|c| c.clone()).unwrap_or(Value::Null)
     }
 
     /// 改内存里的配置并立刻写盘。
     pub fn mutate_config(&self, mutate: impl FnOnce(&mut Value)) {
-        let Ok(mut config) = self.config.lock() else {
-            eprintln!("[config] 锁异常");
-            return;
-        };
-        mutate(&mut config);
-        // 持锁直到写入磁盘完成，避免较旧的快照排在新快照之后写入。
-        if let Err(err) = bootstrap::write_atomic(&self.config_path, &config) {
-            eprintln!("[config] 写入失败: {err}");
+        if let Err(error) = self.try_mutate_config(mutate) {
+            eprintln!("[config] 保存失败: {error}");
         }
     }
 
@@ -71,20 +73,33 @@ impl AppState {
     }
 }
 
+/// 窗口事件只提交配置字段，写盘在同一工作队列中按顺序执行。
+pub(crate) fn save_native_config(app: &tauri::AppHandle, key: &str, value: Value) {
+    type SaveJob = (tauri::AppHandle, String, Value);
+    static SAVES: std::sync::OnceLock<std::sync::mpsc::Sender<SaveJob>> =
+        std::sync::OnceLock::new();
+    let sender = SAVES.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SaveJob>();
+        std::thread::Builder::new()
+            .name("amp-config".into())
+            .spawn(move || {
+                while let Ok((app, key, value)) = rx.recv() {
+                    app.state::<AppState>()
+                        .mutate_config(|config| config[key] = value);
+                }
+            })
+            .expect("配置线程启动失败");
+        tx
+    });
+    if sender.send((app.clone(), key.into(), value)).is_err() {
+        eprintln!("[config] 配置线程已退出");
+    }
+}
+
 fn value_at<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.')
         .filter(|s| !s.is_empty())
         .try_fold(root, |cur, key| cur.get(key))
-}
-
-fn set_store_value(state: &AppState, key: &str, value: Value) {
-    state.mutate_config(|config| {
-        if key == "set" {
-            patch_settings(config, value);
-        } else {
-            config[key] = value;
-        }
-    });
 }
 
 fn patch_settings(config: &mut Value, patch: Value) {
@@ -96,6 +111,53 @@ fn patch_settings(config: &mut Value, patch: Value) {
             config["set"][key] = value.clone();
         }
     }
+}
+
+fn update_settings(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    value: Value,
+) -> Result<Value, String> {
+    media::permissions::validate_settings(app, &value)?;
+    let config = state.try_mutate_config(|config| patch_settings(config, value))?;
+    let settings = config.get("set").cloned().unwrap_or_else(|| json!({}));
+    ipc_util::emit_all(app, "settings:changed", settings.clone());
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn settings_update(app: tauri::AppHandle, patch: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_settings(&app, &app.state::<AppState>(), patch)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn lyric_send(
+    window: tauri::WebviewWindow,
+    channel: String,
+    args: Option<Value>,
+) -> Result<(), String> {
+    access::check("lyric", &channel, true)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ipc_send_blocking(window, app.state::<AppState>(), channel, args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn lyric_invoke(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    channel: String,
+    args: Option<Value>,
+) -> Result<Value, String> {
+    access::check("lyric", &channel, false)?;
+    ipc_invoke(window, state, channel, args).await
 }
 
 fn renderer_snapshot(app: &tauri::AppHandle, state: &AppState) -> Value {
@@ -110,9 +172,10 @@ fn renderer_snapshot(app: &tauri::AppHandle, state: &AppState) -> Value {
 
 /// 排障开关：AMP_DEBUG_IPC=1 时开放 debug-* 通道。
 fn debug_ipc_enabled() -> bool {
-    std::env::var("AMP_DEBUG_IPC")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    cfg!(debug_assertions)
+        && std::env::var("AMP_DEBUG_IPC")
+            .map(|v| v == "1")
+            .unwrap_or(false)
 }
 
 /* ------------------------------------------------------------------ */
@@ -170,10 +233,6 @@ pub(crate) fn open_external_url(raw: &str) -> Result<(), String> {
 /* 搜索建议：代理本地 NCM API 的 /search/suggest                        */
 /* ------------------------------------------------------------------ */
 
-/// 搜索建议的请求超时。本地 API 正常几十毫秒返回，留 6 秒上限，
-/// 网络异常时尽快 reject，别让 invoke 挂太久把搜索框卡住。
-const SEARCH_SUGGEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
-
 /// 代理本地 NCM API 的 `/search/suggest`。
 ///
 /// 形状对齐：上游 Electron preload 的 `getSearchSuggestions` 返回酷狗形状
@@ -181,38 +240,17 @@ const SEARCH_SUGGEST_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// `responseData.data` 数组里的 `keyword` 字段；网易云原生响应是
 /// `{ result: { allMatch: [{ keyword }] } }`，所以这里重新包一层 `data`。
 /// 网络失败返回 Err，让渲染层 `try { await ... } catch` 的兜底真正生效。
-fn search_suggestions(api_port: u16, keywords: &str) -> Result<Value, String> {
+fn search_suggestions(app: &tauri::AppHandle, keywords: &str) -> Result<Value, String> {
     let keyword = keywords.trim();
     if keyword.is_empty() {
         return Ok(json!({ "data": [] }));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(SEARCH_SUGGEST_TIMEOUT)
-        .build()
-        .map_err(|err| format!("搜索建议 HTTP 客户端创建失败: {err}"))?;
-
-    // 参数按渲染层期望传：keywords 是搜索词，type=web 对应网易云网页版建议接口
-    //（ncm-api-rs 里 type=mobile 会走 keyword 类型，返回结构不同）。
-    let url = format!(
-        "http://127.0.0.1:{}/search/suggest?keywords={}&type=web",
-        api_port,
-        urlencoding::encode(keyword)
-    );
-    let response = client
-        .get(&url)
-        .send()
-        .map_err(|err| format!("搜索建议请求失败: {err}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "搜索建议请求失败: HTTP {}",
-            response.status().as_u16()
-        ));
-    }
-    let body: Value = response
-        .json()
-        .map_err(|err| format!("搜索建议响应解析失败: {err}"))?;
+    let body = api_server::request_blocking(
+        app,
+        "/search/suggest",
+        json!({"keywords": keyword, "type": "web"}),
+    )?;
 
     Ok(json!({ "data": extract_suggestions(&body) }))
 }
@@ -414,22 +452,28 @@ fn apply_disk_cache_config(state: &AppState, next: &Value) {
 }
 
 #[tauri::command]
-fn ipc_send(
+async fn ipc_send(
+    window: tauri::WebviewWindow,
+    channel: String,
+    args: Option<Value>,
+) -> Result<(), String> {
+    access::check(window.label(), &channel, true)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ipc_send_blocking(window, app.state::<AppState>(), channel, args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn ipc_send_blocking(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     channel: String,
     args: Option<Value>,
-) {
+) -> Result<(), String> {
     let args = args.unwrap_or(Value::Null);
     match channel.as_str() {
-        "set-store-value" => {
-            let arr = args.as_array().cloned().unwrap_or_default();
-            if let (Some(key), Some(value)) = (arr.first(), arr.get(1)) {
-                if let Some(key) = key.as_str() {
-                    set_store_value(&state, key, value.clone());
-                }
-            }
-        }
         "minimize-window" => {
             let _ = window.minimize();
         }
@@ -495,6 +539,7 @@ fn ipc_send(
             }
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -504,6 +549,7 @@ async fn ipc_invoke(
     channel: String,
     args: Option<Value>,
 ) -> Result<Value, String> {
+    access::check(window.label(), &channel, false)?;
     let args = args.unwrap_or(Value::Null);
     let value = match channel.as_str() {
         "renderer:state" | "renderer:ready" => {
@@ -531,14 +577,23 @@ async fn ipc_invoke(
                     webview_ext::set_renderer_ready(false);
                     renderer_snapshot(&app, &state)
                 };
-                // 接管期间暂存的后台动作与变更，随这次回复一并交给渲染层。
-                snapshot["pendingActions"] = desktop::queue::take_pending_actions();
+                // 收藏与历史变更随播放快照交给渲染层。
                 snapshot["favorites"] = desktop::favorite::take_changes(&app);
                 snapshot["history"] = desktop::play_history::take(&app);
                 Ok(snapshot)
             })
             .await
             .map_err(|error| error.to_string())??
+        }
+        "queue:step" => {
+            desktop::queue::play_relative(
+                window.app_handle(),
+                ipc_util::at(&args, 0)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1)
+                    .clamp(-1, 1) as i32,
+            );
+            Value::Null
         }
         "queue:sync" => {
             desktop::queue::handle_sync(ipc_util::at(&args, 0).unwrap_or(&Value::Null));
@@ -646,8 +701,20 @@ async fn ipc_invoke(
             disk_cache_config(&config)
         }
         "set-disk-cache-config" => {
+            if let Some(directory) = ipc_util::at(&args, 0)
+                .and_then(|value| value.get("directory"))
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+            {
+                media::permissions::ensure(window.app_handle(), std::path::Path::new(directory))?;
+            }
             if let Some(next) = args.as_array().and_then(|a| a.first()).cloned() {
-                apply_disk_cache_config(&state, &next);
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    apply_disk_cache_config(&app.state::<AppState>(), &next);
+                })
+                .await
+                .map_err(|error| error.to_string())?;
             }
             Value::Null
         }
@@ -698,11 +765,9 @@ async fn ipc_invoke(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let api_port = state.api_port;
-            match tauri::async_runtime::spawn_blocking(move || {
-                search_suggestions(api_port, &keywords)
-            })
-            .await
+            let app = window.app_handle().clone();
+            match tauri::async_runtime::spawn_blocking(move || search_suggestions(&app, &keywords))
+                .await
             {
                 Ok(Ok(value)) => value,
                 Ok(Err(err)) => {
@@ -730,13 +795,13 @@ async fn ipc_invoke(
                     .or_else(|| media::handle_invoke(&app, state.inner(), &channel, &args))
                     .or_else(|| ext::handle_invoke(&app, state.inner(), &channel, &args))
                     .or_else(|| source::handle_invoke(&app, state.inner(), &channel, &args))
-                    .unwrap_or_else(|| {
+                    .ok_or_else(|| {
                         log_unknown(&state, "invoke", &channel);
-                        Value::Null
+                        format!("未实现的通道: {channel}")
                     })
             })
             .await
-            .unwrap_or(Value::Null)
+            .map_err(|error| error.to_string())??
         }
     };
     Ok(value)
@@ -784,9 +849,9 @@ fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
     let bootstrap = json!({
         "set": config.get("set").cloned().unwrap_or_else(|| json!({})),
         "shortcuts": config.get("shortcuts").cloned().unwrap_or_else(|| json!({})),
-        "ports": { "api": state.api_port, "assets": 0 },
         "version": app.package_info().version.to_string(),
         "platform": std::env::consts::OS,
+        "authenticated": session::cookie(app).is_some(),
         "isDev": cfg!(debug_assertions),
         "appDataDir": state.app_data_dir,
         // 窗口被销毁重建时，渲染层据此接上仍在播放的内核状态。
@@ -798,9 +863,8 @@ fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
     });
 
     format!(
-        "window.__AMP_BOOTSTRAP__ = {};\n{}",
-        serde_json::to_string(&bootstrap).unwrap_or_else(|_| "{}".into()),
-        include_str!("../assets/preload_shim.js")
+        "window.__AMP_BOOTSTRAP__ = {};",
+        serde_json::to_string(&bootstrap).unwrap_or_else(|_| "{}".into())
     )
 }
 
@@ -814,6 +878,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             ipc_send,
             ipc_invoke,
+            settings_update,
+            api_server::ncm_request,
+            api_server::lyric_ncm_request,
+            session::session_set,
+            session::session_status,
+            session::session_validate,
+            ext::lx_runtime::lx_execute,
+            desktop::queue::resolve_track,
+            lyric_send,
+            lyric_invoke,
             shim_ready,
             ui_probe,
             ui_error,
@@ -835,35 +909,17 @@ fn main() {
     let app = builder
         .setup(|app| {
             let handle = app.handle().clone();
-            let (mut config, config_path) = bootstrap::load(&handle)?;
+            let (config, config_path) = bootstrap::load(&handle)?;
             let app_data_dir = handle
                 .path()
                 .app_data_dir()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
+            app.manage(media::permissions::DirectoryGrants::load(&handle, &config)?);
 
-            // 起本地 NCM API 服务；端口被占用时顺延并写回配置。
             apply_webview_flags(&config);
-            let api_port = api_server::start(&config)?;
-            if api_port == 0 {
-                // 端口全被占用：本地 API 本次不可用，但应用必须能启动。
-                // 不能把 0 写回配置（否则下次从 1024 开始试、渲染层的 baseURL 会变成 :0），
-                // 界面上的在线接口会各自报网络错误，本地文件播放不受影响。
-                eprintln!(
-                    "[amp] 本地 API 未启动（端口均不可用），在线曲库/登录/下载取地址本次不可用"
-                );
-            } else {
-                let saved_port = config
-                    .pointer("/set/musicApiPort")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u16;
-                if api_port != saved_port {
-                    config["set"]["musicApiPort"] = json!(api_port);
-                    if let Err(e) = bootstrap::write_atomic(&config_path, &config) {
-                        eprintln!("[config] 回写端口失败: {e}");
-                    }
-                }
-            }
+            api_server::init(&handle);
+            app.manage(session::Session::load(&handle)?);
 
             app.manage(AppState {
                 config: Mutex::new(config),
@@ -875,7 +931,6 @@ fn main() {
                 mini_mode: AtomicBool::new(false),
                 pre_mini: Mutex::new(None),
                 last_window_save: Mutex::new(Instant::now() - std::time::Duration::from_secs(1)),
-                api_port,
                 app_data_dir,
             });
 
@@ -883,10 +938,10 @@ fn main() {
             let audio_engine = std::sync::Arc::new(AudioEngine::start(handle.clone()));
             app.manage(audio_engine.clone());
 
-            // 一首歌自然播完时，如果界面进程已被销毁，由后台队列自己往下播（托盘状态连续播放）。
+            // 自然播完统一由原生队列推进，页面生命周期不影响调度。
             let end_hook_handle = handle.clone();
-            audio::engine::set_end_hook(move || {
-                desktop::queue::handle_track_end(&end_hook_handle);
+            audio::engine::set_end_hook(move |revision| {
+                desktop::queue::handle_track_end(&end_hook_handle, revision);
             });
 
             // 后台睡眠定时：界面销毁/挂起后到点暂停内核（渲染层通过 sleep-timer:sync 同步）。
@@ -907,11 +962,7 @@ fn main() {
             source::init(&handle);
             desktop::window::create_main_window(&handle)?;
 
-            println!(
-                "[amp] config={} api_port={}",
-                config_path.display(),
-                api_port
-            );
+            println!("[amp] config={}", config_path.display());
 
             // 排障用：AMP_SMTC_DEBUG=1 时定期打印系统媒体会话，确认 SMTC 是否上屏。
             if std::env::var("AMP_SMTC_DEBUG")
@@ -934,7 +985,8 @@ fn main() {
                 .unwrap_or(false)
             {
                 let engine = audio_engine.clone();
-                std::thread::spawn(move || audio::selftest::run(engine, api_port));
+                let selftest_handle = handle.clone();
+                std::thread::spawn(move || audio::selftest::run(engine, selftest_handle));
             }
 
             // 性能实验用：AMP_PERF_HIDE_SECS=5 启动 5 秒后隐藏窗口；
@@ -1005,7 +1057,6 @@ mod sync_tests {
             mini_mode: AtomicBool::new(false),
             pre_mini: Mutex::default(),
             last_window_save: Mutex::new(Instant::now()),
-            api_port: 0,
             app_data_dir: String::new(),
         });
         let writers: Vec<_> = (0..8)

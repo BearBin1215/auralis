@@ -70,11 +70,11 @@ async function connect(target) {
   };
   const ipc = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_send', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_send' : 'ipc_send'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
   const invokeChannel = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_invoke', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_invoke' : 'ipc_invoke'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
   const invoke = (command, args) =>
     ev(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args || {})})`);
@@ -122,9 +122,6 @@ async function main() {
   const main = await attach(isMain);
   if (!main) throw new Error('主窗口页面没找到');
 
-  const apiPort = await main.ev(
-    `(() => { const set = window.electron.ipcRenderer.sendSync('get-store-value', 'set'); return set && set.musicApiPort; })()`
-  );
 
   await main.ev(`(() => {
     const pinia = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia;
@@ -133,13 +130,13 @@ async function main() {
   })()`);
 
   const songs = await main.ev(`(async () => {
-    const api = 'http://127.0.0.1:${apiPort}';
-    const search = await fetch(api + '/search?keywords=' + encodeURIComponent('周杰伦') + '&type=1&limit=20').then(r => r.json());
+    const api = async (path, params) => (await window.__TAURI_INTERNALS__.invoke('ncm_request', {request:{path,params}})).data;
+    const search = await api('/search', {keywords:'周杰伦',type:1,limit:20});
     const list = (search.result && search.result.songs) || [];
     const picked = [];
     for (const song of list) {
       if (picked.length >= 2) break;
-      const urlRes = await fetch(api + '/song/url/v1?id=' + song.id + '&level=standard').then(r => r.json()).catch(() => null);
+      const urlRes = await api('/song/url/v1', {id:song.id,level:'standard'}).catch(() => null);
       if (!(urlRes && urlRes.data && urlRes.data[0] && urlRes.data[0].url)) continue;
       picked.push(song);
     }

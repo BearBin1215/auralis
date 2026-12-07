@@ -4,7 +4,7 @@
 //! 界面被销毁/挂起后，`dispatch_action` 原来直接跳过这个动作，托盘「收藏」和快捷键
 //! 都像没反应一样。
 //!
-//! 这里维护一份镜像：渲染层通过 `favorite:sync` 同步 `{ids, cookie}`；界面不在时
+//! 这里维护一份镜像：渲染层通过 `favorite:sync` 同步 `{ids}`；界面不在时
 //! 由 Rust 翻转当前歌曲的收藏、调本地 API `/like`，并把变更登记到
 //! `background-favorites.json`。界面重建/下次启动时用 `favorite:take-changes`
 //! 取回这些变更，合并进渲染层收藏列表，避免被旧的 localStorage 覆盖。
@@ -12,22 +12,18 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::AppState;
 
-/// `/like` 请求的超时（本地 API，正常几十毫秒）。
-const API_TIMEOUT: Duration = Duration::from_secs(8);
 /// 待合并变更的落盘文件名（放在应用数据目录）。
 const PENDING_FILE: &str = "background-favorites.json";
 
 #[derive(Default)]
 struct FavoriteState {
     ids: HashSet<String>,
-    cookie: Option<String>,
 }
 
 static STATE: OnceLock<Mutex<FavoriteState>> = OnceLock::new();
@@ -44,7 +40,7 @@ fn file_lock() -> &'static Mutex<()> {
 
 /// 渲染层 `favorite:sync` 的入口。
 ///
-/// payload：`{ ids: Array<string|number>, cookie?: string }`。
+/// payload：`{ ids: Array<string|number> }`。
 pub fn handle_sync(payload: &Value) {
     let ids: HashSet<String> = payload
         .get("ids")
@@ -59,14 +55,8 @@ pub fn handle_sync(payload: &Value) {
                 .collect()
         })
         .unwrap_or_default();
-    let cookie = payload
-        .get("cookie")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string);
     if let Ok(mut state) = slot().lock() {
         state.ids = ids;
-        state.cookie = cookie;
     }
 }
 
@@ -93,18 +83,17 @@ pub fn toggle(app: &AppHandle) {
         return;
     }
 
-    let (favorited, cookie) = {
+    let favorited = {
         let Ok(mut state) = slot().lock() else {
             eprintln!("[favorite] 状态锁异常");
             return;
         };
-        let favorited = if state.ids.remove(&id) {
+        if state.ids.remove(&id) {
             false
         } else {
             state.ids.insert(id.clone());
             true
-        };
-        (favorited, state.cookie.clone())
+        }
     };
 
     persist_change(app, &id, favorited);
@@ -126,11 +115,11 @@ pub fn toggle(app: &AppHandle) {
         if favorited { "收藏" } else { "取消收藏" }
     );
 
-    if let Some(cookie) = cookie {
-        let api_port = state.api_port;
+    if crate::session::cookie(app).is_some() {
+        let app = app.clone();
         let spawned = std::thread::Builder::new()
             .name("amp-favorite-like".into())
-            .spawn(move || call_like(api_port, &id, favorited, &cookie));
+            .spawn(move || call_like(&app, &id, favorited));
         if let Err(err) = spawned {
             eprintln!("[favorite] 收藏请求线程启动失败: {err}");
         }
@@ -190,62 +179,13 @@ fn numeric_id(song: &Value) -> Option<String> {
     }
 }
 
-/// 调本地 API `/like?id=..&like=..&cookie=..`；失败只记日志，不打扰播放。
-fn call_like(api_port: u16, id: &str, favorited: bool, cookie: &str) {
-    if api_port == 0 {
-        println!("[favorite] 本地 API 本次未启用，跳过云端同步");
-        return;
-    }
-    let url = format!(
-        "http://127.0.0.1:{api_port}/like?id={id}&like={favorited}&cookie={}",
-        urlencoding::encode(cookie)
-    );
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(API_TIMEOUT)
-        .build()
+/// 通过原生会话同步云端收藏；失败只记日志，不打扰播放。
+fn call_like(app: &AppHandle, id: &str, favorited: bool) {
+    if let Err(error) =
+        crate::api_server::request_blocking(app, "/like", json!({"id": id, "like": favorited}))
     {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("[favorite] 创建 HTTP 客户端失败: {err}");
-            return;
-        }
-    };
-    match client.get(&url).send() {
-        Ok(response) => {
-            let status = response.status();
-            let body: Value = response.json().unwrap_or(Value::Null);
-            let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
-            if status.is_success() && code == 200 {
-                println!("[favorite] 云端收藏状态已同步 id={id} favorite={favorited}");
-            } else {
-                eprintln!("[favorite] 云端收藏同步失败 id={id}（HTTP {status}, code={code}）");
-            }
-        }
-        Err(err) => {
-            // reqwest 的错误文本会带完整 URL（含 cookie），落日志前抹掉 query。
-            eprintln!(
-                "[favorite] 收藏请求失败: {}",
-                redact_url_secrets(&err.to_string())
-            );
-        }
+        eprintln!("[favorite] 云端收藏同步失败: {error}");
     }
-}
-
-/// 把字符串里 URL query 部分抹掉再进日志（cookie 在 query 里）。
-fn redact_url_secrets(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find('?') {
-        result.push_str(&rest[..pos + 1]);
-        rest = &rest[pos + 1..];
-        let end = rest
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}'))
-            .unwrap_or(rest.len());
-        result.push_str("<redacted>");
-        rest = &rest[end..];
-    }
-    result.push_str(rest);
-    result
 }
 
 #[cfg(test)]
@@ -259,15 +199,5 @@ mod tests {
         assert_eq!(numeric_id(&json!({ "id": "a986bcd2" })), None);
         assert_eq!(numeric_id(&json!({ "id": "bvid--123" })), None);
         assert_eq!(numeric_id(&json!({})), None);
-    }
-
-    /// 收藏请求失败时，错误文本里的 query（含 cookie）不能进日志。
-    #[test]
-    fn redact_strips_query_from_error_text() {
-        let raw = "error sending request for url (http://127.0.0.1:30498/like?id=1&like=true&cookie=MUSIC_U%3Dabc): timed out";
-        let redacted = redact_url_secrets(raw);
-        assert!(!redacted.contains("MUSIC_U"), "cookie 没被抹掉: {redacted}");
-        assert!(redacted.contains("<redacted>"));
-        assert!(redacted.contains("timed out"));
     }
 }

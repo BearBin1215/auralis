@@ -77,6 +77,7 @@
 </template>
 
 <script lang="ts" setup>
+import { refreshSession, saveSession } from '@/platform/session';
 import { useMessage } from 'naive-ui';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
@@ -132,7 +133,8 @@ const loginPhone = async () => {
     if (data.code === 200) {
       message.success(t('login.message.loginSuccess'));
       userStore.setUser(data.profile);
-      localStorage.setItem('token', data.cookie);
+      if (data.cookie) await saveSession(data.cookie);
+      await refreshSession();
       setTimeout(() => {
         router.push('/user');
       }, 1000);
@@ -160,13 +162,6 @@ const handleLoginSuccess = (userProfile: any, loginType: string) => {
 
   // 设置登录类型到 userStore 和 localStorage
   userStore.setLoginType(loginType as any);
-
-  // 设置其他相关状态
-  const token = loginType !== 'uid' ? localStorage.getItem('token') : undefined;
-
-  if (token) {
-    localStorage.setItem('token', token);
-  }
 
   if (loginType === 'uid') {
     localStorage.setItem('uidLogin', 'true');

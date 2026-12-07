@@ -1,3 +1,4 @@
+import { isTauri } from '@tauri-apps/api/core';
 import { cloneDeep } from 'lodash';
 import { createDiscreteApi } from 'naive-ui';
 import { computed, type ComputedRef, onUnmounted, ref, watch } from 'vue';
@@ -31,7 +32,7 @@ export const initMusicHook = (store: ReturnType<typeof usePlayerStore>) => {
   setupMusicWatchers();
   setupCorrectionTimeWatcher();
   setupPlayStateWatcher();
-  // AMP-PATCH: 先注册监听再接管快照，窗口恢复时不会漏掉紧接着发生的播完事件。
+  // AMP-PATCH: 接管内核快照前先注册播放状态监听。
   setupAudioListeners();
 };
 
@@ -62,9 +63,7 @@ export const musicDB = await useIndexedDB(
   [
     { name: 'music', keyPath: 'id' },
     { name: 'music_lyric', keyPath: 'id' },
-    { name: 'api_cache', keyPath: 'id' },
-    { name: 'music_url_cache', keyPath: 'id' },
-    { name: 'music_failed_cache', keyPath: 'id' }
+    { name: 'api_cache', keyPath: 'id' }
   ],
   3
 );
@@ -270,7 +269,7 @@ const setupAudioListeners = () => {
         if (newIndex !== nowIndex.value) {
           nowIndex.value = newIndex;
           currentLrcProgress.value = 0; // 换行时重置进度
-          if (isElectron && !windowData.__TAURI_INTERNALS__ && isLyricWindowOpen.value) {
+          if (isElectron && !isTauri() && isLyricWindowOpen.value) {
             sendLyricToWin();
           }
         }
@@ -286,7 +285,7 @@ const setupAudioListeners = () => {
 
         // === 节流发送轻量歌词进度更新（每 ~200ms / 约每 4 个 tick）===
         lyricThrottleCounter++;
-        if (isElectron && !windowData.__TAURI_INTERNALS__ && isLyricWindowOpen.value && lyricThrottleCounter % 4 === 0) {
+        if (isElectron && !isTauri() && isLyricWindowOpen.value && lyricThrottleCounter % 4 === 0) {
           try {
             window.api.sendLyric(
               JSON.stringify({
@@ -369,7 +368,7 @@ const setupAudioListeners = () => {
           const newIndex = getLrcIndex(nowTime.value);
           if (newIndex !== nowIndex.value) {
             nowIndex.value = newIndex;
-            if (isElectron && !windowData.__TAURI_INTERNALS__ && isLyricWindowOpen.value) {
+            if (isElectron && !isTauri() && isLyricWindowOpen.value) {
               sendLyricToWin();
             }
           }
@@ -403,7 +402,7 @@ const setupAudioListeners = () => {
   // 监听播放
   audioService.on('play', () => {
     getPlayerStore().setPlayMusic(true);
-    if (isElectron && !windowData.__TAURI_INTERNALS__) {
+    if (isElectron && !isTauri()) {
       window.api.sendSong(cloneDeep(getPlayerStore().playMusic));
     }
     // 启动进度更新
@@ -415,88 +414,12 @@ const setupAudioListeners = () => {
     console.log('音频暂停事件触发');
     getPlayerStore().setPlayMusic(false);
     clearInterval();
-    if (isElectron && !windowData.__TAURI_INTERNALS__ && isLyricWindowOpen.value) {
+    if (isElectron && !isTauri() && isLyricWindowOpen.value) {
       sendLyricToWin();
     }
   });
 
-  const replayMusic = async (retryCount: number = 0) => {
-    const MAX_REPLAY_RETRIES = 3;
-    try {
-      // 如果当前有音频实例，先停止并销毁
-      const currentSound = audioService.getCurrentSound();
-      if (currentSound) {
-        currentSound.stop();
-        currentSound.unload();
-      }
-      sound.value = null;
-
-      // 重新播放当前歌曲
-      if (getPlayerStore().playMusicUrl && playMusic.value) {
-        const newSound = await audioService.play(getPlayerStore().playMusicUrl, playMusic.value);
-        sound.value = newSound as AmpSound;
-        setupAudioListeners();
-      } else {
-        console.error('单曲循环：无可用 URL 或歌曲数据');
-        getPlayerStore().nextPlay();
-      }
-    } catch (error) {
-      console.error('单曲循环重播失败:', error);
-      if (retryCount < MAX_REPLAY_RETRIES) {
-        console.log(`单曲循环重试 ${retryCount + 1}/${MAX_REPLAY_RETRIES}`);
-        setTimeout(() => replayMusic(retryCount + 1), 1000 * (retryCount + 1));
-      } else {
-        console.error('单曲循环重试次数用尽，切换下一首');
-        getPlayerStore().nextPlay();
-      }
-    }
-  };
-
-  // 监听结束
-  audioService.on('end', async () => {
-    console.log('音频播放结束事件触发');
-    clearInterval();
-
-    if (getPlayerStore().playMode === 1) {
-      // 单曲循环模式
-      await replayMusic();
-    } else if (getPlayerStore().isFmPlaying) {
-      // 私人FM模式：自动获取下一首
-      try {
-        const { getPersonalFM } = await import('@/api/home');
-        const res = await getPersonalFM();
-        const songs = res.data?.data;
-        if (Array.isArray(songs) && songs.length > 0) {
-          const song = songs[0];
-          const fmSong = {
-            id: song.id,
-            name: song.name,
-            picUrl: song.al?.picUrl || song.album?.picUrl,
-            ar: song.artists || song.ar,
-            al: song.al || song.album,
-            source: 'netease' as const,
-            song,
-            ...song,
-            playLoading: false
-          } as any;
-          const { usePlaylistStore } = await import('@/store/modules/playlist');
-          const playlistStore = usePlaylistStore();
-          playlistStore.setPlayList([fmSong], false, false);
-          getPlayerStore().isFmPlaying = true; // setPlayList 会清除，需重设
-          await getPlayerStore().handlePlayMusic(fmSong, true);
-        } else {
-          getPlayerStore().setIsPlay(false);
-        }
-      } catch (error) {
-        console.error('FM自动播放下一首失败:', error);
-        getPlayerStore().setIsPlay(false);
-      }
-    } else {
-      // 顺序播放、列表循环、随机播放模式都使用统一的nextPlay方法
-      const { usePlaylistStore } = await import('@/store/modules/playlist');
-      await usePlaylistStore().continueBackgroundStep(1);
-    }
-  });
+  // AMP-PATCH: 重播、FM 续播与自然结束统一由原生队列推进。
 
   audioService.on('previoustrack', () => {
     getPlayerStore().prevPlay();
@@ -768,7 +691,7 @@ let lyricSyncInterval: any = null;
 
 // 开始歌词同步
 const startLyricSync = () => {
-  if (windowData.__TAURI_INTERNALS__) return;
+  if (isTauri()) return;
   // 清除已有的定时器
   if (lyricSyncInterval) {
     clearInterval(lyricSyncInterval);
@@ -846,7 +769,7 @@ const setupPlayStateWatcher = () => {
     () => getPlayerStore().play,
     (isPlaying) => {
       // 如果歌词窗口打开，根据播放状态控制同步
-      if (isElectron && !windowData.__TAURI_INTERNALS__ && isLyricWindowOpen.value) {
+      if (isElectron && !isTauri() && isLyricWindowOpen.value) {
         if (isPlaying) {
           startLyricSync();
         } else {
@@ -869,31 +792,6 @@ onUnmounted(() => {
 
 // 导出歌词解析函数供外部使用
 export { parseLyricsString };
-
-// 添加播放控制命令监听
-if (isElectron && !isLyricWindow.value) {
-  windowData.electron.ipcRenderer.on('lyric-control-back', (_, command: string) => {
-    switch (command) {
-      case 'playpause':
-        if (getPlayerStore().playMusic?.id) {
-          void getPlayerStore().setPlay({ ...getPlayerStore().playMusic });
-        }
-        break;
-      case 'prev':
-        getPlayerStore().prevPlay();
-        break;
-      case 'next':
-        getPlayerStore().nextPlay();
-        break;
-      case 'close':
-        isLyricWindowOpen.value = false; // 确保状态更新
-        break;
-      default:
-        console.log('Unknown command:', command);
-        break;
-    }
-  });
-}
 
 // 歌词窗事件：注册在模块级而不是 initAudioListeners 里。
 // 原因：initAudioListeners 只在「挂载时已经有歌曲」才被调用；托盘在没有歌曲时也能打开

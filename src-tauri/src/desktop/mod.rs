@@ -3,6 +3,7 @@ pub mod lyric;
 pub mod play_history;
 pub mod playback;
 pub mod queue;
+mod resolver;
 pub mod shortcuts;
 pub mod sleep_timer;
 pub mod smtc;
@@ -11,26 +12,23 @@ pub mod window;
 
 use std::sync::Arc;
 
-use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::audio::AudioEngine;
 
-/// 把桌面动作（托盘菜单 / 系统媒体键 / 全局快捷键 / 歌词窗控制按钮）分发给渲染层。
-///
-/// 渲染层不可用时没有接收者：`destroy` 策略下 WebView 已销毁，`suspend` 策略下
-/// 窗口还在但 JS 被冻结（emit 过去没人接，托盘就会「点了没反应」）。两种情况都走
-/// 内核直控：播放/暂停直接操作内核，上一首/下一首用 [`queue`] 里镜像的播放队列推进
-/// 并自己解析播放地址，音量直接改内核，其余动作丢弃。
+/// 桌面切歌与播放控制直接操作原生队列/内核；收藏与音量沿用界面 store，后台由 Rust 处理。
 pub fn dispatch_action(app: &AppHandle, action: &str) {
-    // 注意不能只判窗口是否存在：suspend 模式保留窗口但挂起渲染，必须一起看挂起标志。
-    if crate::webview_ext::renderer_available(app) {
-        if let Err(err) = app.emit_to(crate::MAIN_LABEL, "ipc:global-shortcut", json!(action)) {
-            eprintln!("[desktop] 发送快捷键动作失败: {err}");
-        }
+    // 收藏集合和音量滑块由现有 store 更新；切歌始终交给原生队列。
+    if matches!(action, "toggleFavorite" | "volumeUp" | "volumeDown")
+        && crate::webview_ext::renderer_available(app)
+    {
+        let _ = app.emit_to(
+            crate::MAIN_LABEL,
+            "ipc:global-shortcut",
+            serde_json::json!(action),
+        );
         return;
     }
-
     match action {
         "togglePlay" => toggle_kernel_playback(app),
         "toggleWindow" => window::toggle_main_window(app),
@@ -39,7 +37,7 @@ pub fn dispatch_action(app: &AppHandle, action: &str) {
         "prevPlay" | "previoustrack" => queue::play_relative(app, -1),
         "volumeUp" => step_kernel_volume(app, VOLUME_STEP),
         "volumeDown" => step_kernel_volume(app, -VOLUME_STEP),
-        // 收藏依赖渲染层登录态与「是否已收藏」判断；界面不在时由 Rust 维护镜像集合
+        // 界面不在时由 Rust 维护收藏镜像集合，凭据从原生会话读取
         // （渲染层通过 favorite:sync 同步），并直接调本地 API /like。
         "toggleFavorite" => favorite::toggle(app),
         other => println!("[desktop] 界面不在，忽略动作 {other}"),

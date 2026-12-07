@@ -120,6 +120,7 @@ export const parseLyricDocument = (data: any): LoadedLyric => {
  * 与主窗口 `getMusicLrc` 的 IndexedDB 缓存互不影响；命中磁盘缓存就不会重复请求。
  */
 export const fetchLyricDocument = async (id: number): Promise<any> => {
+  if (!Number.isFinite(id) || id <= 0) return {};
   let lyricData: any = null;
 
   if (isElectron) {

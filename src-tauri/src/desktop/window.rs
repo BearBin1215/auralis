@@ -123,7 +123,7 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 ///  - dev 构建的 vite 源 `http://127.0.0.1:1420`（只在 debug 构建里放行，
 ///    打包后不该出现这个源）；
 ///  - `about:`（wry 内部的空白页导航）。
-fn navigation_allowed(url: &tauri::Url) -> bool {
+pub(crate) fn navigation_allowed(url: &tauri::Url) -> bool {
     let host = url.host_str().unwrap_or("");
     match url.scheme() {
         "tauri" => host == "localhost",
@@ -463,9 +463,7 @@ fn save_state(app: &AppHandle, window: &WebviewWindow, force: bool) {
     let Some(next) = capture_state(app, window) else {
         return;
     };
-    state.mutate_config(|config| {
-        config["windowState"] = json!(next);
-    });
+    crate::save_native_config(app, "windowState", json!(next));
 }
 
 fn monitor_contains(app: &AppHandle, x: f64, y: f64) -> bool {

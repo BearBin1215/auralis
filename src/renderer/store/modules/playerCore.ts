@@ -1,3 +1,4 @@
+import { isTauri } from '@tauri-apps/api/core';
 import { cloneDeep } from 'lodash';
 import { createDiscreteApi } from 'naive-ui';
 import { defineStore } from 'pinia';
@@ -61,7 +62,7 @@ export const usePlayerCoreStore = defineStore(
       isPlay.value = value;
       play.value = value;
       // AMP-PATCH: Tauri 的托盘播放态由内核维护，不再把渲染层状态回传给原生覆盖。
-      if (!(window as any).__TAURI_INTERNALS__) window.electron?.ipcRenderer.send('update-play-state', value);
+      if (!isTauri()) window.electron?.ipcRenderer.send('update-play-state', value);
     };
 
     /**

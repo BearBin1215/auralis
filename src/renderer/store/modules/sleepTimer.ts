@@ -1,3 +1,4 @@
+import { isTauri } from '@tauri-apps/api/core';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
@@ -27,7 +28,7 @@ export interface SleepTimerInfo {
  * 负责：定时关闭功能
  */
 export const useSleepTimerStore = defineStore('sleepTimer', () => {
-  const nativeTimer = !!(window as any).__TAURI_INTERNALS__;
+  const nativeTimer = isTauri();
   // ==================== 状态 ====================
   const sleepTimer = ref<SleepTimerInfo>(
     getLocalStorageItem('sleepTimer', {

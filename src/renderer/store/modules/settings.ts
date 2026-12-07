@@ -1,6 +1,7 @@
 import { cloneDeep, isArray, isEqual, mergeWith } from 'lodash';
 import { defineStore } from 'pinia';
 import { ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 
 // AMP-PATCH: 默认配置从主进程目录搬到 @shared（前后端共用一份）
 import setDataDefault from '@shared/set.json';
@@ -36,12 +37,22 @@ export const useSettingsStore = defineStore('settings', () => {
   // 先声明 setData ref 但不初始化
   const setData = ref<any>({});
   let savedData: Record<string, unknown> = {};
+  let saving = Promise.resolve();
+  const pendingKeys = new Map<string, number>();
+  const applySavedSettings = (settings: Record<string, unknown>) => {
+    for (const [key, value] of Object.entries(settings || {})) {
+      if (!pendingKeys.has(key) && isEqual(setData.value[key], savedData[key])) {
+        setData.value[key] = cloneDeep(value);
+        savedData[key] = cloneDeep(value);
+      }
+    }
+  };
 
   // 先定义 setSetData 函数
   const setSetData = (data: any) => {
     // AMP-PATCH: 设置页可能传来整份设置，只提交实际改动的字段。
     const patch = Object.fromEntries(Object.entries(data).filter(([key, value]) =>
-      !isEqual(savedData[key], value)));
+      key !== 'localMusicDirs' && !isEqual(savedData[key], value)));
     if (Object.keys(patch).length === 0) return;
     // 合并现有设置和新设置
     const mergedData = {
@@ -51,12 +62,33 @@ export const useSettingsStore = defineStore('settings', () => {
 
     if (isElectron) {
       // AMP-PATCH: 只提交本次变更，保留 Rust 新记下的曲库目录等字段。
-      window.electron.ipcRenderer.send('set-store-value', 'set', cloneDeep(patch));
+      const submitted = cloneDeep(patch);
+      for (const key of Object.keys(submitted)) pendingKeys.set(key, (pendingKeys.get(key) || 0) + 1);
+      saving = saving.then(async () => {
+        let settings: Record<string, unknown> | undefined;
+        try {
+          settings = await invoke('settings_update', { patch: submitted });
+        } catch (error) {
+          // 保留待重试差量，且不影响后续排队的保存。
+          for (const [key, value] of Object.entries(submitted)) {
+            if (isEqual(savedData[key], value)) delete savedData[key];
+          }
+          console.error('保存设置失败:', error);
+        } finally {
+          for (const key of Object.keys(submitted)) {
+            const count = (pendingKeys.get(key) || 1) - 1;
+            if (count) pendingKeys.set(key, count);
+            else pendingKeys.delete(key);
+          }
+        }
+        if (settings) applySavedSettings(settings);
+      });
     } else {
       localStorage.setItem('appSettings', JSON.stringify(cloneDeep(mergedData)));
     }
     setData.value = cloneDeep(mergedData);
     savedData = cloneDeep(mergedData);
+    return saving;
   };
 
   // 初始化时先从存储中读取设置
@@ -85,6 +117,12 @@ export const useSettingsStore = defineStore('settings', () => {
   // 初始化 setData
   setData.value = getInitialSettings();
   savedData = cloneDeep(setData.value);
+  if (isElectron) {
+    window.electron.ipcRenderer.on('settings:changed', (_event, settings) => {
+      // 只更新本地没有待提交修改的字段。
+      applySavedSettings(settings);
+    });
+  }
 
   /**
    * 保存导入的自定义API插件

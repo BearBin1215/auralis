@@ -12,6 +12,7 @@
 </template>
 
 <script setup lang="ts">
+import { isTauri } from '@tauri-apps/api/core';
 import { cloneDeep } from 'lodash';
 import { darkTheme, lightTheme } from 'naive-ui';
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
@@ -21,7 +22,6 @@ import { useRouter } from 'vue-router';
 import DisclaimerModal from '@/components/common/DisclaimerModal.vue';
 import { usePlayerStore } from '@/store/modules/player';
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
-import { usePlaylistStore } from '@/store/modules/playlist';
 import { useSettingsStore } from '@/store/modules/settings';
 import { useSleepTimerStore } from '@/store/modules/sleepTimer';
 import { useUserStore } from '@/store/modules/user';
@@ -43,7 +43,7 @@ const playerStore = usePlayerStore();
 const playerCoreStore = usePlayerCoreStore();
 const userStore = useUserStore();
 const router = useRouter();
-const rendererRestoring = ref(!!(window as any).__TAURI_INTERNALS__ && !isLyricWindow.value);
+const rendererRestoring = ref(isTauri() && !isLyricWindow.value);
 
 // 监听语言变化
 watch(
@@ -144,8 +144,9 @@ useAppShortcuts();
 
 // AMP-PATCH: 建窗快照只供首屏使用；接管前重新读取一份完整快照，监听与状态恢复完成后再交回控制权。
 let restoring: Promise<void> | null = null;
+let reconcileAgain = false;
 const reconcileRenderer = (resume = false): Promise<void> => {
-  if (restoring) return restoring;
+  if (restoring) { reconcileAgain = true; return restoring; }
   restoring = (async () => {
     rendererRestoring.value = true;
     const ipc = window.electron.ipcRenderer as any;
@@ -155,10 +156,8 @@ const reconcileRenderer = (resume = false): Promise<void> => {
     await audioService.kernelListenerReady;
     await ipc.ready?.();
     let first = true;
-    const pendingActions: Array<{ kind: string; delta?: number }> = [];
     for (;;) {
       const snapshot = await ipc.invoke('renderer:state');
-      pendingActions.push(...snapshot.pendingActions);
       Object.assign((window as any).__AMP_BOOTSTRAP__, snapshot);
       Object.assign(settingsStore.setData, snapshot.set);
       await applyBackgroundFavorites(snapshot.favorites);
@@ -170,7 +169,6 @@ const reconcileRenderer = (resume = false): Promise<void> => {
       first = false;
       const result = await ipc.invoke('renderer:ready', snapshot.audio?.revision);
       if (result.ready) {
-        pendingActions.push(...result.pendingActions);
         await applyBackgroundFavorites(result.favorites);
         await applyBackgroundHistory(result.history);
         sleepTimer.applyKernelSleepTimer(result.sleepTimer);
@@ -181,15 +179,20 @@ const reconcileRenderer = (resume = false): Promise<void> => {
     pauseQueueMirror(false);
     pauseFavoriteMirror(false);
     rendererRestoring.value = false;
-    for (const action of pendingActions) {
-      if (action.kind === 'end') await audioService.continueTrackEnd();
-      else await usePlaylistStore().continueBackgroundStep(action.delta || 1);
+  })().finally(() => {
+    restoring = null;
+    if (reconcileAgain) {
+      reconcileAgain = false;
+      void reconcileRenderer(true).catch((error) => console.error('同步播放状态失败:', error));
     }
-  })().finally(() => { restoring = null; });
+  });
   return restoring;
 };
 
-if (isElectron && !isLyricWindow.value && (window as any).__TAURI_INTERNALS__) {
+if (isElectron && !isLyricWindow.value && isTauri()) {
+  window.electron.ipcRenderer.on('queue:changed', () => {
+    void reconcileRenderer(true).catch((error) => console.error('同步原生队列失败:', error));
+  });
   window.electron.ipcRenderer.on('renderer-resume', () => {
     void reconcileRenderer(true).catch((error) => console.error('恢复播放状态失败:', error));
   });
@@ -220,7 +223,7 @@ onMounted(async () => {
   // 队列镜像：界面被后台策略销毁后，托盘/媒体键的上一首、下一首靠它。
   // 收藏镜像：后台托盘的收藏动作由 Rust 处理，界面重建时先合并变更再同步回去。
   if (isElectron) {
-    if ((window as any).__TAURI_INTERNALS__) {
+    if (isTauri()) {
       await reconcileRenderer();
     } else {
       await applyBackgroundFavorites();
@@ -256,7 +259,7 @@ onMounted(async () => {
     // 使用 nextTick 确保 DOM 更新后再初始化
     await nextTick();
     initAudioListeners();
-    if (isElectron && !(window as any).__TAURI_INTERNALS__) {
+    if (isElectron && !isTauri()) {
       window.api.sendSong(cloneDeep(playerStore.playMusic));
     }
   }

@@ -179,8 +179,6 @@ pub fn handle_send(app: &AppHandle, _state: &AppState, channel: &str, args: &Val
         "lyric-drag-move" => drag_move(app, args),
         "lyric-drag-end" => drag_end(app),
         "control-back" => control_back(app, args),
-        // 保留旧的 send 调用；主窗口改用带回复的 invoke 通道。
-        "queue:sync" => queue::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null)),
         // 后台定时关闭的镜像：界面不在时由 Rust 到点暂停内核。
         "sleep-timer:sync" => {
             sleep_timer::handle_sync(app, ipc_util::at(args, 0).unwrap_or(&Value::Null))
@@ -438,10 +436,6 @@ fn control_back(app: &AppHandle, args: &Value) {
     let Some(command) = ipc_util::str_at(args, 0) else {
         return;
     };
-    if crate::webview_ext::renderer_available(app) {
-        ipc_util::emit_to(app, MAIN_LABEL, "lyric-control-back", json!(command));
-        return;
-    }
     // 界面销毁后由 Rust 接管：上一首/下一首走 queue 的后台队列推进。
     match command {
         "playpause" => super::dispatch_action(app, "togglePlay"),
@@ -486,6 +480,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .resizable(true)
     .visible(false)
     .initialization_script(&script)
+    .on_navigation(super::window::navigation_allowed)
     .on_page_load(|window, payload| {
         println!("[page-load] {} {}", window.label(), payload.url());
         // 页面加载完成再显示：透明窗先显示容易闪一下底色。
@@ -564,10 +559,7 @@ fn save_bounds(app: &AppHandle, window: &WebviewWindow, force: bool) {
     let Some(next) = capture_bounds(app, window) else {
         return;
     };
-    let state = app.state::<AppState>();
-    state.mutate_config(|config| {
-        config["lyricWindowBounds"] = json!(next);
-    });
+    crate::save_native_config(app, "lyricWindowBounds", json!(next));
 }
 
 /// 取窗口的逻辑坐标与尺寸（DIP，与上游 electron-store 一致）。

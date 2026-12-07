@@ -7,12 +7,6 @@ type WorkerInitMessage = {
   scriptInfo: LxScriptInfo;
 };
 
-type WorkerInvokeMessage = {
-  type: 'invoke-request';
-  callId: string;
-  payload: any;
-};
-
 type WorkerHttpResponseMessage = {
   type: 'http-response';
   requestId: string;
@@ -21,7 +15,7 @@ type WorkerHttpResponseMessage = {
   error?: string;
 };
 
-type WorkerHostMessage = WorkerInitMessage | WorkerInvokeMessage | WorkerHttpResponseMessage;
+type WorkerHostMessage = WorkerInitMessage | WorkerHttpResponseMessage;
 
 type HostInitializedMessage = {
   type: 'initialized';
@@ -30,18 +24,6 @@ type HostInitializedMessage = {
 
 type HostScriptErrorMessage = {
   type: 'script-error';
-  message: string;
-};
-
-type HostInvokeResultMessage = {
-  type: 'invoke-result';
-  callId: string;
-  result: any;
-};
-
-type HostInvokeErrorMessage = {
-  type: 'invoke-error';
-  callId: string;
   message: string;
 };
 
@@ -61,12 +43,9 @@ type HostLogMessage = {
 type HostWorkerMessage =
   | HostInitializedMessage
   | HostScriptErrorMessage
-  | HostInvokeResultMessage
-  | HostInvokeErrorMessage
   | HostHttpRequestMessage
   | HostLogMessage;
 
-let requestHandler: ((data: any) => Promise<any>) | null = null;
 let initialized = false;
 let requestCounter = 0;
 
@@ -123,11 +102,8 @@ const createLxApi = (scriptInfo: LxScriptInfo) => {
       request: 'request',
       updateAlert: 'updateAlert'
     },
-    on: (eventName: string, handler: (data: any) => Promise<any>) => {
-      if (eventName === 'request') {
-        requestHandler = handler;
-      }
-    },
+    // AMP-PATCH: 浏览器预览只验证初始化，播放解析由远程 API 处理。
+    on: () => {},
     send: (eventName: string, data: any) => {
       if (eventName === 'inited') {
         initialized = true;
@@ -239,7 +215,6 @@ const createLxApi = (scriptInfo: LxScriptInfo) => {
 };
 
 const resetWorkerState = () => {
-  requestHandler = null;
   initialized = false;
   pendingHttpCallbacks.clear();
   requestCounter = 0;
@@ -273,32 +248,6 @@ const initializeScript = async (script: string, scriptInfo: LxScriptInfo) => {
   }
 };
 
-const resolveInvocation = async (callId: string, payload: any) => {
-  if (!requestHandler) {
-    postToHost({
-      type: 'invoke-error',
-      callId,
-      message: '脚本未注册请求处理器'
-    });
-    return;
-  }
-
-  try {
-    const result = await requestHandler(payload);
-    postToHost({
-      type: 'invoke-result',
-      callId,
-      result
-    });
-  } catch (error) {
-    postToHost({
-      type: 'invoke-error',
-      callId,
-      message: error instanceof Error ? error.message : String(error)
-    });
-  }
-};
-
 self.onmessage = async (event: MessageEvent<WorkerHostMessage>) => {
   const message = event.data;
 
@@ -312,10 +261,6 @@ self.onmessage = async (event: MessageEvent<WorkerHostMessage>) => {
           message: error instanceof Error ? error.message : String(error)
         });
       }
-      break;
-
-    case 'invoke-request':
-      await resolveInvocation(message.callId, message.payload);
       break;
 
     case 'http-response': {

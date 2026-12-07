@@ -4,12 +4,8 @@
 //! `https://music.163.com/#/login/`（独立 session），页面加载完每 500 ms 轮询
 //! session 里的 `MUSIC_U` cookie，拿到就拼成 `MUSIC_U=xxx;` 通过 `send-cookies`
 //! 事件发给主窗口，然后销毁登录窗口。
-//! 渲染层 `CookieLogin.vue` 监听 `send-cookies`，把收到的字符串当 token 存进
-//! localStorage，再用它调用户信息接口。
-//!
-//! Tauri 这边用 label = `login` 的 WebviewWindow + `WebviewWindow::cookies()` 轮询，
-//! 不需要往页面注入脚本读 document.cookie。
-//! 安全约束：cookie 值只通过事件交给渲染层，不写日志、不落盘；日志里最多出现长度。
+//! Tauri 用独立登录窗口读取 MUSIC_U，交给 Session 加密保存。
+//! 主窗口只收到登录成功标记，远程登录窗口没有本地命令权限。
 
 use std::time::{Duration, Instant};
 
@@ -128,15 +124,15 @@ fn poll_cookie(app: AppHandle) {
 
         // 与上游一致：只把 MUSIC_U 拼成 cookie 串；值本身不进日志。
         let cookie = format!("MUSIC_U={value};");
-        println!(
-            "[login] 已获取 MUSIC_U（长度 {}），通知渲染层",
-            cookie.len()
-        );
+        if let Err(error) = app.state::<crate::session::Session>().set(Some(cookie)) {
+            eprintln!("[login] 保存凭据失败: {error}");
+            return;
+        }
         ipc_util::emit_to(
             &app,
             ipc_util::main_label(),
             "send-cookies",
-            Value::String(cookie),
+            Value::Bool(true),
         );
 
         // 关掉登录窗口：上游用 destroy，不用 close（避免页面 beforeunload 拦一下）。

@@ -21,22 +21,23 @@ function shim() {
   const callbacks = new Map();
   const listens = [];
   const unlistens = [];
-  const window = {
-    __TAURI_INTERNALS__: {
-      metadata: { currentWindow: { label: 'lyric' } },
-      transformCallback: (callback) => { callbacks.set(++nextId, callback); return nextId; },
-      unregisterCallback: (id) => callbacks.delete(id),
-      invoke: (command, args) => {
-        if (command === 'plugin:event|listen') return new Promise((resolve, reject) => listens.push({ args, resolve, reject }));
-        if (command === 'plugin:event|unlisten') unlistens.push(args);
-        return Promise.resolve(null);
-      }
-    },
-    addEventListener() {}
+  const window = { __AMP_BOOTSTRAP__: { set: {} }, addEventListener() {} };
+  const deps = {
+    '@tauri-apps/api/core': { isTauri: () => true, invoke: async () => null },
+    '@tauri-apps/api/window': { getCurrentWindow: () => ({ label: 'lyric' }) },
+    '@tauri-apps/api/event': { listen: (event, callback, options) => {
+      const id = ++nextId; callbacks.set(id, callback);
+      return new Promise((resolve, reject) => listens.push({ args: { event, target: options.target, handler: id },
+        resolve: (eventId) => resolve(() => { callbacks.delete(id); if (eventId !== 0) unlistens.push({ eventId }); }),
+        reject: (error) => { callbacks.delete(id); reject(error); } }));
+    } }
   };
-  runInNewContext(read('src-tauri/assets/preload_shim.js'), { window, console: quiet,
+  runInNewContext(compile(read('src/renderer/platform/bridge.ts')), { exports: {},
+    require: (name) => deps[name], window, console: quiet,
     location: { href: 'http://tauri.localhost/#/lyric' }, navigator: {},
     document: { readyState: 'loading', addEventListener() {} }, setTimeout() {}, URL });
+  // 配置和登录状态是常驻订阅，不参与每个业务通道的资源计数。
+  for (const entry of listens.splice(0)) { entry.resolve(0); callbacks.delete(entry.args.handler); }
   return { ipc: window.electron.ipcRenderer, callbacks, listens, unlistens };
 }
 
@@ -86,7 +87,7 @@ test('注册失败清理资源，之后允许重新订阅', async () => {
 test('Tauri 定时器只发送最终设置，不创建前端计时器；后台完成后按快照清除', async () => {
   const calls = [];
   const handlers = new Map();
-  const deps = { pinia: { defineStore }, vue: { computed, ref },
+  const deps = { pinia: { defineStore }, vue: { computed, ref }, '@tauri-apps/api/core': { isTauri: () => true },
     '@/../i18n/renderer': { default: {} },
     '@/utils/playerUtils': { getLocalStorageItem: (_, fallback) => fallback } };
   const exports = {};
@@ -109,29 +110,67 @@ test('Tauri 定时器只发送最终设置，不创建前端计时器；后台�
   assert.equal(calls.length, 1, '接收原生状态不应回传');
 });
 
-test('设置初始化不回写整份配置，原地修改嵌套字段也能提交差量', () => {
+function settingsFixture(invokeOverride) {
   const calls = [];
+  const handlers = new Map();
   const exports = {};
   const deps = { lodash, pinia: { defineStore }, vue: { ref, watch },
+    '@tauri-apps/api/core': { invoke: async (command, args) => { calls.push(JSON.parse(JSON.stringify([command, args]))); return invokeOverride?.(command, args); } },
     '@shared/set.json': { default: { language: 'en', proxyConfig: { enabled: false } } },
     '@/router/home': { default: [] }, '@/store/modules/menu': { useMenuStore: () => ({ setMenus() {} }) }, '@/utils': { isElectron: true },
     '@/utils/theme': { getCurrentTheme: () => 'dark' },
     '../../../shared/appUpdate': { createDefaultAppUpdateState: () => ({}) } };
   runInNewContext(compile(read('src/renderer/store/modules/settings.ts')), { exports,
-    require: (name) => deps[name], localStorage: {}, navigator: { userAgent: '' },
+    require: (name) => deps[name], console: quiet, localStorage: {}, navigator: { userAgent: '' },
     document: { documentElement: { classList: { add() {}, remove() {} } } },
     window: { innerWidth: 1200, addEventListener() {}, electron: { ipcRenderer: {
       sendSync: () => ({ language: 'en', proxyConfig: { enabled: false } }),
-      send: (...args) => calls.push(JSON.parse(JSON.stringify(args)))
+      on: (name, handler) => handlers.set(name, handler), send: (...args) => calls.push(JSON.parse(JSON.stringify(args)))
     } } } });
   const store = exports.useSettingsStore(createPinia());
+  return { store, calls, emit: (settings) => handlers.get('settings:changed')({}, settings) };
+}
+
+test('设置初始化不回写整份配置，原地修改嵌套字段也能提交差量', async () => {
+  const { store, calls } = settingsFixture();
   assert.equal(calls.length, 0);
   store.setData.proxyConfig.enabled = true;
   store.setSetData(store.setData);
+  await settle();
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], ['set-store-value', 'set', { proxyConfig: { enabled: true } }]);
+  assert.deepEqual(calls[0], ['settings_update', { patch: { proxyConfig: { enabled: true } } }]);
   store.setSetData(store.setData);
+  await settle();
   assert.equal(calls.length, 1);
+});
+
+test('设置保存的旧回复和事件不能覆盖更新的待提交值，失败后允许重试', async () => {
+  const pending = [];
+  const { store, calls, emit } = settingsFixture((_command, args) => new Promise((resolve, reject) => pending.push({ ...args, resolve, reject })));
+  store.setSetData({ language: 'zh-CN' });
+  store.setSetData({ language: 'ja' });
+  await settle();
+  emit({ language: 'zh-CN', localMusicDirs: ['D:/Music'] });
+  assert.equal(store.setData.language, 'ja');
+  assert.deepEqual(Array.from(store.setData.localMusicDirs), ['D:/Music']);
+  pending[0].resolve({ language: 'zh-CN' });
+  await settle();
+  assert.equal(store.setData.language, 'ja');
+  pending[1].reject(new Error('disk full'));
+  await settle();
+  store.setSetData({ language: 'ja' });
+  await settle();
+  assert.equal(calls.length, 3);
+  pending[2].resolve({ language: 'ja' });
+  await settle();
+  assert.equal(store.setData.language, 'ja');
+});
+
+test('曲库目录由原生维护，设置页整份保存不能提交目录授权', async () => {
+  const {store,calls} = settingsFixture();
+  await store.setSetData({ language:'ja', localMusicDirs:['C:/'] });
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0][1].patch,{language:'ja'});
 });
 
 test('歌词窗旧翻译完成后不能覆盖主窗口已推送的新歌曲', async () => {
@@ -176,7 +215,7 @@ async function lyricKernelSync() {
     exports.rate = () => kernelRate;
   `), { exports, dynamicData, currentIndex, canPollKernel: true,
     staticData: ref({ lrcTimeArray: [0, 10, 20, 30], allTime: 100 }),
-    tauriInternals: { invoke: async () => status },
+    invoke: async () => status,
     listen: async (_, callback) => { listener = callback; return () => {}; } });
   await exports.start();
   return {
@@ -223,7 +262,7 @@ test('歌词窗保留输出恢复中的有效位置，错误事件只停止动�
   assert.deepEqual(lyric.state(), recovering);
 });
 
-test('队列索引与音源变化只发送轻量更新，首次失败后仍重发歌曲列表', async (t) => {
+test('队列索引只发送轻量更新，音源设置不重复镜像，首次失败后重发列表', async (t) => {
   const calls = [];
   let fail = true;
   let flush;
@@ -232,6 +271,7 @@ test('队列索引与音源变化只发送轻量更新，首次失败后仍重�
   const settings = reactive({ setData: { enabledMusicSources: ['kuwo'] } });
   const deps = { lodash: { throttle: (callback) => { flush = callback; callback.cancel = () => {}; return callback; } },
     vue: { watch }, '@/utils': { isElectron: true },
+    './SongSourceConfigManager': { SongSourceConfigManager: { getConfig: () => null } },
     '@/utils/playerUtils': { isLocalPlaybackUrl: () => false },
     '@/store/modules/playlist': { usePlaylistStore: () => playlist },
     '@/store/modules/playerCore': { usePlayerCoreStore: () => player },
@@ -239,7 +279,7 @@ test('队列索引与音源变化只发送轻量更新，首次失败后仍重�
     '@/store/modules/user': { useUserStore: () => reactive({ user: null }) } };
   const exports = {};
   runInNewContext(compile(read('src/renderer/services/queueMirror.ts')), { exports, console: quiet,
-    require: (name) => deps[name], localStorage: { getItem: () => null },
+    require: (name) => deps[name], console: quiet, localStorage: { getItem: () => null },
     document: { addEventListener() {} }, window: { addEventListener() {}, electron: { ipcRenderer: {
       invoke: async (_, payload) => { calls.push(JSON.parse(JSON.stringify(payload)));
         if (fail) { fail = false; throw new Error('failed'); } } } } } });
@@ -258,5 +298,6 @@ test('队列索引与音源变化只发送轻量更新，首次失败后仍重�
   assert.equal(calls.at(-1).songs, undefined);
   settings.setData.enabledMusicSources = ['migu'];
   await settle();
-  assert.deepEqual(calls.at(-1).sources, ['migu']);
+  assert.equal(calls.at(-1).sources, undefined);
+  assert.equal(calls.at(-1).level, undefined);
 });

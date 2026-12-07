@@ -1,3 +1,35 @@
 fn main() {
-    tauri_build::build()
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "ipc_send",
+            "ipc_invoke",
+            "settings_update",
+            "ncm_request",
+            "session_set",
+            "resolve_track",
+            "session_status",
+            "session_validate",
+            "lx_execute",
+            "lyric_send",
+            "lyric_invoke",
+            "lyric_ncm_request",
+            "shim_ready",
+            "ui_probe",
+            "ui_error",
+            "audio_probe",
+            "audio_play",
+            "audio_pause",
+            "audio_resume",
+            "audio_stop",
+            "audio_seek",
+            "audio_set_volume",
+            "audio_set_rate",
+            "audio_set_eq",
+            "audio_devices",
+            "audio_set_device",
+            "audio_status",
+            "smtc_debug",
+        ]),
+    ))
+    .expect("生成 Tauri 权限失败");
 }

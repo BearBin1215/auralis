@@ -1,3 +1,4 @@
+import { hasSession, saveSession } from '@/platform/session';
 /**
  * 登录状态管理工具
  *
@@ -18,7 +19,7 @@ export interface LoginInfo {
  * @returns 登录信息对象
  */
 export function checkLoginStatus(): LoginInfo {
-  const token = localStorage.getItem('token');
+  const token = hasSession();
   const userData = localStorage.getItem('user');
   const loginType = localStorage.getItem('loginType') as LoginInfo['loginType'];
   const uidLogin = localStorage.getItem('uidLogin');
@@ -78,8 +79,8 @@ export function hasPermission(requireAuth: boolean = false): boolean {
 /**
  * 清除登录状态
  */
-export function clearLoginStatus(): void {
-  localStorage.removeItem('token');
+export async function clearLoginStatus(): Promise<void> {
+  await saveSession(null);
   localStorage.removeItem('user');
   localStorage.removeItem('loginType');
   localStorage.removeItem('uidLogin');
@@ -94,7 +95,7 @@ export function setLoginStatus(loginType: LoginInfo['loginType'], token?: string
   localStorage.setItem('loginType', loginType || '');
 
   if (token) {
-    localStorage.setItem('token', token);
+    void saveSession(token);
   }
 
   if (loginType === 'uid') {

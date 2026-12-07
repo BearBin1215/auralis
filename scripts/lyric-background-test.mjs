@@ -80,11 +80,11 @@ async function connect(target) {
 
   const ipc = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_send', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_send' : 'ipc_send'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
   const invoke = (channel, ...args) =>
     ev(
-      `window.__TAURI_INTERNALS__.invoke('ipc_invoke', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
+      `window.__TAURI_INTERNALS__.invoke('${String(target.url).includes('#/lyric') ? 'lyric_invoke' : 'ipc_invoke'}', { channel: ${JSON.stringify(channel)}, args: ${JSON.stringify(args)} })`
     );
 
   return { ev, ipc, invoke, send, close: () => ws.close(), url: target.url };
@@ -116,22 +116,18 @@ async function main() {
   if (!main) throw new Error('主窗口页面没找到（127.0.0.1:1420）');
 
   // 1. 选两首「能取到播放地址 + 有歌词」的真实歌曲，交给渲染层正常播放。
-  const apiPort = await main.ev(
-    `(() => { const set = window.electron.ipcRenderer.sendSync('get-store-value', 'set'); return set && set.musicApiPort; })()`
-  );
-  console.log('本地 API 端口:', apiPort);
 
   const songs = await main.ev(`(async () => {
-    const api = 'http://127.0.0.1:${apiPort}';
-    const search = await fetch(api + '/search?keywords=' + encodeURIComponent('周杰伦') + '&type=1&limit=20').then(r => r.json());
+    const api = async (path, params) => (await window.__TAURI_INTERNALS__.invoke('ncm_request', {request:{path,params}})).data;
+    const search = await api('/search', {keywords:'周杰伦',type:1,limit:20});
     const list = (search.result && search.result.songs) || [];
     const picked = [];
     for (const song of list) {
       if (picked.length >= 2) break;
-      const urlRes = await fetch(api + '/song/url/v1?id=' + song.id + '&level=standard').then(r => r.json()).catch(() => null);
+      const urlRes = await api('/song/url/v1', {id:song.id,level:'standard'}).catch(() => null);
       const url = urlRes && urlRes.data && urlRes.data[0] && urlRes.data[0].url;
       if (!url) continue;
-      const lyric = await fetch(api + '/lyric/new?id=' + song.id).then(r => r.json()).catch(() => null);
+      const lyric = await api('/lyric/new', {id:song.id}).catch(() => null);
       const hasLyric = !!(lyric && ((lyric.lrc && lyric.lrc.lyric) || (lyric.yrc && lyric.yrc.lyric)));
       if (!hasLyric) continue;
       picked.push(song);
@@ -224,7 +220,7 @@ async function main() {
   }, 25000);
   const afterNext = await lyric.ev(`(async () => {
     const status = await window.__TAURI_INTERNALS__.invoke('audio_status');
-    const state = await window.__TAURI_INTERNALS__.invoke('ipc_invoke', { channel: 'lyric:state', args: [] });
+    const state = await window.__TAURI_INTERNALS__.invoke('lyric_invoke', { channel: 'lyric:state', args: [] });
     return {
       playing: status && status.playing,
       positionSecs: status && status.positionSecs,

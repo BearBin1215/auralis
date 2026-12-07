@@ -31,11 +31,13 @@
 | rodio 0.21 | 音频输出 | MIT OR Apache-2.0 |
 | symphonia 0.5 | 音频解码（mp3/flac/m4a 等） | MPL-2.0 |
 | cpal 0.16 | 系统音频设备枚举与输出 | Apache-2.0 |
-| ncm-api-rs 0.1 | 内嵌本地网易云 API 服务 | WTFPL |
+| ncm-api-rs 0.1 | 进程内网易云 API | WTFPL |
 | lofty 0.22 | 音频标签与内嵌封面读取 | MIT OR Apache-2.0 |
 | reqwest 0.12 | HTTP 客户端 | MIT OR Apache-2.0 |
 | tokio 1.54 | 异步运行时 | MIT |
-| axum 0.8、tower-http 0.6 | 本地 API 服务 | MIT |
+| axum 0.8、tower 0.5、tower-http 0.6 | 进程内 API 路由与其依赖 | MIT |
+| rquickjs 0.8 / QuickJS | 原生 LX 脚本运行时 | MIT |
+| md-5、aes、cbc、ecb、cfb-mode、ctr、ofb、rsa、flate2 | LX 加密、解密与压缩兼容 | MIT OR Apache-2.0 |
 | serde 1、serde_json 1 | 序列化 | MIT OR Apache-2.0 |
 | `windows`、`windows-core`、`windows-future` | Win32 / SMTC / WebView2 绑定 | MIT OR Apache-2.0 |
 | `webview2-com` | WebView2 COM 接口绑定 | MIT |

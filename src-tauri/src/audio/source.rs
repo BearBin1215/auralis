@@ -197,8 +197,16 @@ impl SourceReader {
         raw_address: &str,
         allow_write: bool,
     ) -> Result<Self, String> {
-        let SourceSpec::Http(url) = classify_source(raw_address)? else {
-            return Self::open(raw_address);
+        let url = match classify_source(raw_address)? {
+            SourceSpec::Http(url) => url,
+            SourceSpec::Local { path, raw } => {
+                let chosen = pick_local_file(&path, &raw)?;
+                crate::media::permissions::ensure(app, &chosen).or_else(|error| {
+                    crate::media::download::recorded_download_file(app, &chosen.to_string_lossy())
+                        .ok_or(error)
+                })?;
+                return Self::open_local_file(&chosen);
+            }
         };
         let key = cache::cache_key_for(&url);
 

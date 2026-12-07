@@ -39,14 +39,14 @@ const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// 指定设备只在低频检查时枚举，避免反复激活蓝牙端点。
 const SPECIFIC_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 「一首歌自然播完」的回调：主窗口被销毁时由 Rust 接管队列推进，界面在时渲染层自己处理。
+/// 歌曲结束后将结束时的 revision 交给原生队列，防止旧事件推进已经切换的曲目。
 ///
 /// 用进程级静态量而不是塞进 `AudioEngine`：内核线程在启动时就跑起来了，注册发生在
 /// `setup` 里稍晚一点，回调只需要「有就调用」，不必改内核构造参数。
-static END_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static END_HOOK: OnceLock<Box<dyn Fn(u64) + Send + Sync>> = OnceLock::new();
 
 /// 注册播完回调（只允许注册一次，重复注册会被忽略）。
-pub fn set_end_hook(hook: impl Fn() + Send + Sync + 'static) {
+pub fn set_end_hook(hook: impl Fn(u64) + Send + Sync + 'static) {
     let _ = END_HOOK.set(Box::new(hook));
 }
 
@@ -923,7 +923,7 @@ impl Worker {
         };
         self.sink = None;
         self.url = None;
-        if let Ok(mut snap) = self.snap.lock() {
+        let revision = if let Ok(mut snap) = self.snap.lock() {
             snap.playing = false;
             snap.revision = snap.revision.wrapping_add(1);
             snap.paused = false;
@@ -931,41 +931,31 @@ impl Worker {
             snap.duration_secs = duration;
             snap.url = None;
             snap.recovering_output = false;
-        }
+            snap.revision
+        } else {
+            return;
+        };
 
         match kind {
             StopKind::Finished => {
-                let renderer_owned = crate::webview_ext::renderer_available(&self.app);
-                self.emit(&json!({ "type": "end", "rendererOwned": renderer_owned }));
-                // 界面还在时渲染层自己推进队列；界面销毁时由 END_HOOK（queue 模块）
-                // 接管下一首。hook 内部会判断窗口是否存在，两条路径都调用它。
-                if !renderer_owned {
-                    self.call_end_hook();
-                }
+                self.emit(&json!({ "type": "end" }));
+                self.call_end_hook(revision);
             }
             StopKind::Aborted => {
-                let renderer_owned = crate::webview_ext::renderer_available(&self.app);
-                // 解码错误 / 网络中断也会让 sink 变空。发 end 会让渲染层把整张列表
-                // 一路跳过去，必须发 error，交给渲染层的 error 分支处理。
                 self.emit(&json!({
                     "type": "error",
-                    "rendererOwned": renderer_owned,
                     "message": "播放中断（解码或网络错误）",
                 }));
-                // 界面不在时仍触发 END_HOOK，让后台队列跳过这首坏歌继续往下播；
-                // 界面在时 hook 内发现窗口存在会直接返回，提示交给渲染层 error 分支。
-                if !renderer_owned {
-                    self.call_end_hook();
-                }
+                self.call_end_hook(revision);
             }
         }
         self.dump_status(final_position);
     }
 
     /// 通知「一首歌结束」的回调；没有注册时什么都不做。
-    fn call_end_hook(&self) {
+    fn call_end_hook(&self, revision: u64) {
         if let Some(hook) = END_HOOK.get() {
-            hook();
+            hook(revision);
         }
     }
 
@@ -1180,6 +1170,7 @@ pub async fn audio_play(
         }
         let info = engine.play_configured(&url, start_secs.unwrap_or(0.0), options)?;
         if let Some(track) = track {
+            crate::desktop::queue::note_played(&track);
             let state = app.state::<crate::AppState>();
             if let Ok(mut slot) = state.now_playing.lock() {
                 *slot = Some(track);
@@ -1322,6 +1313,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+    use tauri::Manager;
 
     #[cfg(windows)]
     #[test]
@@ -1486,6 +1478,9 @@ mod tests {
             std::process::id()
         ));
         write_test_wav(&path);
+        app.manage(crate::media::permissions::DirectoryGrants::for_test(
+            path.parent().unwrap().to_path_buf(),
+        ));
         {
             let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             let bytes = 8_000u32 * 2 * 60;

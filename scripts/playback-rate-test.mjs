@@ -45,6 +45,7 @@ function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHo
     vue: { computed, ref },
     'naive-ui': { createDiscreteApi: () => ({ message: { error() {} } }) },
     '@tauri-apps/api/core': {
+      isTauri: () => true,
       invoke: async (command, args) => {
         calls.push({ command, args });
         const intercepted = invokeHook?.(command, args);
@@ -81,6 +82,7 @@ function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHo
     '@/utils/playerUtils': { isLocalPlaybackUrl: (url) => url?.startsWith('local://') },
     './playHistory': { usePlayHistoryStore: () => ({ addMusic() {} }) },
     './settings': { useSettingsStore: () => ({ setData: { autoPlay: true } }) },
+    './queueMirror': { flushQueueMirror: async () => {} },
     './playlist': { usePlaylistStore: () => ({ playList: [] }) }
   };
   const sandbox = {
@@ -277,7 +279,7 @@ test('旧加载晚返回不会暂停或覆盖已开始的新歌，播放参数�
     if (command === 'audio_play' && args.url === 'A') return new Promise((resolve) => { release = resolve; });
   } });
   const old = audioService.play('A', { id: 1 }, false).catch(() => null);
-  for (let i = 0; i < 5; i++) await Promise.resolve();
+  for (let i = 0; i < 30 && !release; i++) await Promise.resolve();
   const sound = await audioService.play('B', { id: 2 }, true);
   release({ durationMs: 1000 });
   await old;
@@ -305,7 +307,7 @@ test('停止会使尚未返回的播放请求失效', async () => {
     if (command === 'audio_play') return new Promise((resolve) => { release = resolve; });
   } });
   const pending = audioService.play('A', { id: 1 }).catch(() => null);
-  for (let i = 0; i < 5; i++) await Promise.resolve();
+  for (let i = 0; i < 30 && !release; i++) await Promise.resolve();
   audioService.stop();
   release({ durationMs: 1000 });
   await pending;
@@ -327,18 +329,14 @@ test('挂起后接管后台新歌曲，同时恢复进度、音量与倍速，�
   assert.equal(calls.length, 0);
 });
 
-test('接管交接期间的前台播完事件延后处理，后台已处理的事件不重复推进', async () => {
+test('自然结束由原生队列推进，接管前后均不再触发前端续播', async () => {
   const { audioService, store, sendKernel } = setup({ kernelRate: 1 });
   await store.initializePlayState();
   let ended = 0;
   audioService.on('end', () => ended++);
   audioService.setRendererActive(false);
-  sendKernel({ type: 'end', rendererOwned: false });
+  sendKernel({ type: 'end' });
   audioService.setRendererActive(true);
+  sendKernel({ type: 'end' });
   assert.equal(ended, 0);
-  audioService.setRendererActive(false);
-  sendKernel({ type: 'end', rendererOwned: true });
-  assert.equal(ended, 0);
-  audioService.setRendererActive(true);
-  assert.equal(ended, 1);
 });

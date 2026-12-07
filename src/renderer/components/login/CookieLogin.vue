@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { refreshSession, saveSession, validateSession } from '@/platform/session';
 import { useMessage } from 'naive-ui';
 import { onBeforeUnmount, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -33,25 +34,19 @@ const loginByToken = async () => {
   }
 
   try {
-    // 直接设置token到localStorage
-    localStorage.setItem('token', token.value.trim());
-
-    // 获取用户信息验证token有效性
-    const user = await getUserDetail();
+    const user = { data: await validateSession(token.value.trim()) };
     if (user.data && user.data.profile) {
       const successMsg = t('login.message.tokenLoginSuccess');
       message.success(successMsg);
       emit('loginSuccess', user.data.profile, 'cookie');
     } else {
-      // token无效，清除localStorage
-      localStorage.removeItem('token');
+      // 新凭据验证失败，保留原登录态
       const errorMsg = t('login.message.tokenInvalid');
       message.error(errorMsg);
       emit('loginError', errorMsg);
     }
   } catch (error) {
-    // token无效，清除localStorage
-    localStorage.removeItem('token');
+    // 新凭据验证失败，保留原登录态
     const errorMsg = t('login.message.tokenInvalid');
     message.error(errorMsg);
     emit('loginError', errorMsg);
@@ -71,10 +66,10 @@ const autoGetCookie = () => {
 };
 
 // 监听Cookie接收
-const handleCookieReceived = async (_event: any, cookieValue: string) => {
+const handleCookieReceived = async (_event: any, _authenticated: boolean) => {
   try {
     // 设置Cookie到localStorage
-    localStorage.setItem('token', cookieValue);
+    await refreshSession();
 
     // 验证Cookie有效性
     const user = await getUserDetail();
@@ -83,13 +78,13 @@ const handleCookieReceived = async (_event: any, cookieValue: string) => {
       message.success(successMsg);
       emit('loginSuccess', user.data.profile, 'cookie');
     } else {
-      localStorage.removeItem('token');
+      await saveSession(null);
       const errorMsg = t('login.message.autoGetCookieFailed');
       message.error(errorMsg);
       emit('loginError', errorMsg);
     }
   } catch (error) {
-    localStorage.removeItem('token');
+    await saveSession(null);
     const errorMsg = t('login.message.autoGetCookieFailed');
     message.error(errorMsg);
     emit('loginError', errorMsg);

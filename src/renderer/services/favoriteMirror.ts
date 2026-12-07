@@ -6,7 +6,7 @@
  * （否则 localStorage 里的旧列表会把后台那次收藏覆盖掉）。
  *
  * 双向约定：
- * - 渲染层 → Rust：`favorite:sync`，带完整 id 列表与登录 cookie；
+ * - 渲染层 → Rust：`favorite:sync`，带完整 id 列表；
  * - Rust → 渲染层：`favorite:take-changes`，取走后台期间的变更并清空。
  */
 import { watch } from 'vue';
@@ -27,15 +27,14 @@ export const pauseFavoriteMirror = (value: boolean) => {
   if (!value && started) syncFavorites();
 };
 
-/** 把当前收藏列表与登录态同步给 Rust。 */
+/** 把当前收藏列表同步给 Rust。 */
 const syncFavorites = () => {
   if (paused) return;
   const electron = (window as any).electron;
   if (!electron?.ipcRenderer) return;
   const store = useFavoriteStore();
   const payload: Record<string, unknown> = { ids: [...store.favoriteList] };
-  const cookie = localStorage.getItem('token') || '';
-  if (cookie) payload.cookie = cookie;
+
   try {
     electron.ipcRenderer.send('favorite:sync', payload);
   } catch (error) {
@@ -43,13 +42,13 @@ const syncFavorites = () => {
   }
 };
 
-/** 启动镜像；收藏列表任何变化都重新同步（登录后 token 变化时由列表刷新带上）。 */
+/** 启动镜像；收藏列表或账号变化时重新同步。 */
 export const initFavoriteMirror = () => {
   if (!isElectron || started) return;
   started = true;
   const store = useFavoriteStore();
   const userStore = useUserStore();
-  // 登录/退出后 cookie 变了也要重发一次，否则后台收藏会带着旧登录态调接口。
+  // 切换账号后同步对应的收藏列表，凭据由原生服务自行读取。
   watch([() => store.favoriteList, () => userStore.user?.userId], syncFavorites, {
     deep: true,
     immediate: true

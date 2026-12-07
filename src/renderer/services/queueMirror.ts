@@ -2,23 +2,21 @@
  * 播放队列镜像（AMP-PATCH）
  *
  * 界面被后台策略销毁后，托盘与系统媒体键的上一首/下一首由 Rust 接管；那边不知道
- * 播放列表，所以这里把「歌曲列表 + 当前索引 + 音质档位 + 登录 cookie」同步过去
+ * 播放列表，所以这里把「歌曲列表 + 当前索引 + 播放模式」同步过去
  * （通道 queue:sync）。Rust 侧存在进程级静态变量里，跟窗口生命周期无关；
  * 界面重建先读取 Rust 快照，再启动镜像；恢复期间暂停发送。
  *
- * 播放模式与私人 FM 标志也要同步：后台播完一首时 Rust 要按和渲染层
- * `MusicHook.ts` 的 `end` 处理一样的语义决定下一首（单曲循环重播、FM 再取一首、
+ * 播放模式与私人 FM 标志也要同步：Rust 据此决定下一首（单曲循环重播、FM 再取一首、
  * 其它按列表推进），只看歌曲列表是判断不出来的。
  *
- * 挂在渲染层 store 的现有状态上（不新建 store），只在队列/当前曲目/音质变化时发。
+ * 挂在渲染层 store 的现有状态上（不新建 store），只在队列、当前曲目或播放模式变化时发送。
  */
 import { throttle } from 'lodash';
+import { SongSourceConfigManager } from './SongSourceConfigManager';
 import { watch } from 'vue';
 
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
 import { usePlaylistStore } from '@/store/modules/playlist';
-import { useSettingsStore } from '@/store/modules/settings';
-import { useUserStore } from '@/store/modules/user';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { isLocalPlaybackUrl } from '@/utils/playerUtils';
@@ -35,6 +33,7 @@ let lastSongs = '';
 let paused = false;
 let pendingFlush: Promise<void> = Promise.resolve();
 let syncNow: (() => Promise<void>) | undefined;
+export const flushQueueMirror = async () => { await syncNow?.(); };
 export const pauseQueueMirror = (value: boolean) => {
   paused = value;
   if (!value) void syncNow?.();
@@ -48,6 +47,8 @@ export const pauseQueueMirror = (value: boolean) => {
  */
 const exportSong = (song: SongResult): Record<string, unknown> => {
   const copy: Record<string, unknown> = { ...song };
+  const sources = SongSourceConfigManager.getConfig(song.id)?.sources;
+  if (sources?.length) copy.enabledSources = sources;
   for (const key of HEAVY_FIELDS) {
     delete copy[key];
   }
@@ -69,8 +70,7 @@ const exportSong = (song: SongResult): Record<string, unknown> => {
 /** 取队列快照并发送；内容没变就不重复发。 */
 const flush = async (
   playlist: ReturnType<typeof usePlaylistStore>,
-  playerCore: ReturnType<typeof usePlayerCoreStore>,
-  settings: ReturnType<typeof useSettingsStore>
+  playerCore: ReturnType<typeof usePlayerCoreStore>
 ) => {
   if (paused) return;
   const songs = (playlist.playList || []).map(exportSong);
@@ -86,22 +86,16 @@ const flush = async (
   if (songs.length === 0) index = 0;
   else index = Math.max(0, Math.min(index, songs.length - 1));
 
-  const cookie = localStorage.getItem('token') || '';
   const payload: Record<string, unknown> = {
     songs,
     index,
-    level: settings.setData?.musicQuality || 'higher',
+    currentSongId: currentId ?? null,
     // 播放模式：0 列表循环 / 1 单曲循环 / 2 随机 / 3 心动（取值见 usePlayMode.ts）。
     // 后台播完时 Rust 靠它决定重播、随机还是顺序推进。
     mode: Number(playlist.playMode) || 0,
     // 私人 FM 的队列只有 1 首，播完不是「重播」而是「再取一首」，必须显式告诉 Rust。
-    isFm: playerCore.isFmPlaying === true,
-    // 启用的外挂音源：官方接口拿不到地址时，Rust 按这个名单兜底解析（空数组＝全关）。
-    sources: settings.setData?.enabledMusicSources || []
+    isFm: playerCore.isFmPlaying === true
   };
-  // 没登录就不带 cookie 字段（空串对 Rust 没意义）。
-  if (cookie) payload.cookie = cookie;
-
   const serializedSongs = JSON.stringify(songs);
   const serialized = JSON.stringify(payload);
   if (serialized === lastSerialized) return;
@@ -126,17 +120,15 @@ export const initQueueMirror = () => {
 
   const playlist = usePlaylistStore();
   const playerCore = usePlayerCoreStore();
-  const settings = useSettingsStore();
-  const user = useUserStore();
 
   // trailing 节流而非 debounce：连续切歌时至少每 400ms 同步一次，不会被无限推迟。
   const sync = () => {
-    pendingFlush = pendingFlush.then(() => flush(playlist, playerCore, settings));
+    pendingFlush = pendingFlush.then(() => flush(playlist, playerCore));
     return pendingFlush;
   };
   syncNow = sync;
   const schedule = throttle(sync, SYNC_DELAY_MS, {
-    leading: false
+    leading: true
   });
 
   watch(
@@ -146,16 +138,12 @@ export const initQueueMirror = () => {
       () => playlist.playList,
       () => playlist.playListIndex,
       () => playerCore.playMusic?.id,
-      () => settings.setData?.musicQuality,
       // 这两个值变了也要立刻同步：托盘/后台播完的决策完全靠它们。
       () => playlist.playMode,
-      () => playerCore.isFmPlaying,
-      () => JSON.stringify(settings.setData?.enabledMusicSources),
-      () => user.user?.userId,
-      () => user.loginType
+      () => playerCore.isFmPlaying
     ],
     schedule,
-    { immediate: true }
+    { immediate: true, flush: 'sync' }
   );
 
   const flushPending = () => {

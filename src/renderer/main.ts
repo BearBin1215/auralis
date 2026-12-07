@@ -1,3 +1,4 @@
+import './platform/bridge';
 import './index.css';
 import '@/assets/css/mobile.css';
 import 'animate.css';
@@ -9,9 +10,11 @@ import i18n from '@/../i18n/renderer';
 import router from '@/router';
 import pinia from '@/store';
 
-import App from './App.vue';
+import { migrateSession } from './platform/session';
 import directives from './directive';
 
+await migrateSession().catch((error) => console.error('迁移登录状态失败，原凭据保留以便重试:', error));
+const { default: App } = await import('./App.vue');
 const app = createApp(App);
 
 Object.keys(directives).forEach((key: string) => {

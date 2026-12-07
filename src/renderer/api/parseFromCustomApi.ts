@@ -3,7 +3,12 @@ import { get } from 'lodash';
 
 import { useSettingsStore } from '@/store';
 
-import type { ParsedMusicResult } from './gdmusic';
+interface ParsedMusicResult {
+  data: {
+    data: { url: string; br: number; size: number; md5: string; platform: string; gain: number };
+    params: { id: number; type: string };
+  };
+}
 
 /**
  * 定义自定义API JSON插件的结构
