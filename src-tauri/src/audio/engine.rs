@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -66,6 +66,7 @@ pub struct PlayInfo {
 
 #[derive(Debug, Clone, Default)]
 struct Snapshot {
+    revision: u64,
     playing: bool,
     paused: bool,
     position_secs: f64,
@@ -85,7 +86,12 @@ enum Cmd {
     Play {
         url: String,
         start_secs: f64,
+        options: Option<PlayOptions>,
         reply: Sender<Result<PlayInfo, String>>,
+    },
+    ClaimRenderer {
+        revision: u64,
+        reply: Sender<Result<bool, String>>,
     },
     Pause(Sender<Result<(), String>>),
     Resume(Sender<Result<(), String>>),
@@ -105,6 +111,16 @@ enum Cmd {
     },
     /// 排障命令：在默认设备上重建输出流。
     RestartOutput(Sender<Result<(), String>>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayOptions {
+    pub paused: bool,
+    pub volume: f32,
+    pub rate: f32,
+    pub eq_enabled: bool,
+    pub eq_gains: Vec<f32>,
 }
 
 /// 渲染层持有的内核句柄。
@@ -182,14 +198,31 @@ impl AudioEngine {
     }
 
     pub fn play(&self, url: &str, start_secs: f64) -> Result<PlayInfo, String> {
+        self.play_configured(url, start_secs, None)
+    }
+
+    fn play_configured(
+        &self,
+        url: &str,
+        start_secs: f64,
+        options: Option<PlayOptions>,
+    ) -> Result<PlayInfo, String> {
         let url = url.to_string();
         self.request(
             move |reply| Cmd::Play {
                 url,
                 start_secs,
+                options,
                 reply,
             },
             Duration::from_secs(30),
+        )
+    }
+
+    pub fn claim_renderer(&self, revision: u64) -> Result<bool, String> {
+        self.request(
+            |reply| Cmd::ClaimRenderer { revision, reply },
+            Duration::from_secs(5),
         )
     }
 
@@ -257,6 +290,7 @@ impl AudioEngine {
     pub fn status(&self) -> Value {
         let snap = self.snap.lock().map(|s| s.clone()).unwrap_or_default();
         json!({
+            "revision": snap.revision,
             "playing": snap.playing,
             "paused": snap.paused,
             "positionSecs": snap.position_secs,
@@ -348,10 +382,40 @@ impl Worker {
             Cmd::Play {
                 url,
                 start_secs,
+                options,
                 reply,
             } => {
-                let result = self.play(&url, start_secs);
+                let result = if let Some(options) = options {
+                    self.volume = options.volume.clamp(0.0, 1.0);
+                    self.rate = if options.rate.is_finite() && options.rate > 0.0 {
+                        options.rate
+                    } else {
+                        1.0
+                    };
+                    self.eq
+                        .set(EqParams::from_slice(options.eq_enabled, &options.eq_gains));
+                    if let Ok(mut snap) = self.snap.lock() {
+                        snap.volume = Some(self.volume);
+                    }
+                    self.stop_playback();
+                    let result = self.open_chain(&url, start_secs.max(0.0), options.paused);
+                    self.emit_state();
+                    result
+                } else {
+                    self.play(&url, start_secs)
+                };
                 let _ = reply.send(result);
+            }
+            Cmd::ClaimRenderer { revision, reply } => {
+                let matches = self
+                    .snap
+                    .lock()
+                    .map(|snap| snap.revision == revision)
+                    .unwrap_or(false);
+                if matches {
+                    crate::webview_ext::set_renderer_ready(true);
+                }
+                let _ = reply.send(Ok(matches));
             }
             Cmd::Pause(reply) => {
                 let result = self.pause();
@@ -374,6 +438,7 @@ impl Worker {
                 if let Some(sink) = &self.sink {
                     sink.set_volume(volume);
                 }
+                self.emit_state();
             }
             Cmd::SetRate { rate, reply } => {
                 let result = self.set_rate(rate);
@@ -539,9 +604,11 @@ impl Worker {
         if let Ok(mut snap) = self.snap.lock() {
             // 停播后保留音量和输出设备设置，供下次播放与窗口重建沿用。
             let volume = snap.volume;
+            let revision = snap.revision.wrapping_add(1);
             let device_id = snap.device_id.take();
             let device_name = snap.device_name.take();
             *snap = Snapshot {
+                revision,
                 rate: self.rate,
                 volume,
                 device_id,
@@ -835,6 +902,7 @@ impl Worker {
                 "positionSecs": position,
                 "durationSecs": duration,
                 "playing": true,
+                "rate": self.rate,
             }));
             self.dump_status(position);
         }
@@ -857,6 +925,7 @@ impl Worker {
         self.url = None;
         if let Ok(mut snap) = self.snap.lock() {
             snap.playing = false;
+            snap.revision = snap.revision.wrapping_add(1);
             snap.paused = false;
             snap.position_secs = final_position;
             snap.duration_secs = duration;
@@ -866,21 +935,28 @@ impl Worker {
 
         match kind {
             StopKind::Finished => {
-                self.emit(&json!({ "type": "end" }));
+                let renderer_owned = crate::webview_ext::renderer_available(&self.app);
+                self.emit(&json!({ "type": "end", "rendererOwned": renderer_owned }));
                 // 界面还在时渲染层自己推进队列；界面销毁时由 END_HOOK（queue 模块）
                 // 接管下一首。hook 内部会判断窗口是否存在，两条路径都调用它。
-                self.call_end_hook();
+                if !renderer_owned {
+                    self.call_end_hook();
+                }
             }
             StopKind::Aborted => {
+                let renderer_owned = crate::webview_ext::renderer_available(&self.app);
                 // 解码错误 / 网络中断也会让 sink 变空。发 end 会让渲染层把整张列表
                 // 一路跳过去，必须发 error，交给渲染层的 error 分支处理。
                 self.emit(&json!({
                     "type": "error",
+                    "rendererOwned": renderer_owned,
                     "message": "播放中断（解码或网络错误）",
                 }));
                 // 界面不在时仍触发 END_HOOK，让后台队列跳过这首坏歌继续往下播；
                 // 界面在时 hook 内发现窗口存在会直接返回，提示交给渲染层 error 分支。
-                self.call_end_hook();
+                if !renderer_owned {
+                    self.call_end_hook();
+                }
             }
         }
         self.dump_status(final_position);
@@ -896,6 +972,9 @@ impl Worker {
     fn emit_state(&mut self) {
         let position = self.position_secs();
         self.update_snapshot(position);
+        if let Ok(mut snap) = self.snap.lock() {
+            snap.revision = snap.revision.wrapping_add(1);
+        }
         self.dump_status(position);
         if let Some(state) = self.app.try_state::<crate::AppState>() {
             let playing = self.sink.is_some() && !self.paused && !self.recovering_output;
@@ -915,6 +994,7 @@ impl Worker {
         }
         self.emit(&json!({
             "type": "state",
+            "rate": self.rate,
             "playing": self.sink.is_some() && !self.paused && !self.recovering_output,
             "paused": self.paused,
             "recoveringOutput": self.recovering_output,
@@ -1084,15 +1164,29 @@ fn probe_reader(reader: SourceReader) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn audio_play(
+    app: AppHandle,
     state: State<'_, Arc<AudioEngine>>,
     url: String,
     start_secs: Option<f64>,
+    options: Option<PlayOptions>,
+    track: Option<Value>,
 ) -> Result<Value, String> {
     let engine = state.inner().clone();
+    let generation = crate::desktop::playback::invalidate();
     tauri::async_runtime::spawn_blocking(move || {
-        engine
-            .play(&url, start_secs.unwrap_or(0.0))
-            .map(|info| serde_json::to_value(info).unwrap_or(Value::Null))
+        let _commit = crate::desktop::playback::lock()?;
+        if generation != crate::desktop::playback::generation() {
+            return Err("播放请求已失效".into());
+        }
+        let info = engine.play_configured(&url, start_secs.unwrap_or(0.0), options)?;
+        if let Some(track) = track {
+            let state = app.state::<crate::AppState>();
+            if let Ok(mut slot) = state.now_playing.lock() {
+                *slot = Some(track);
+            }
+            crate::desktop::tray::refresh(&app);
+        }
+        Ok(serde_json::to_value(info).unwrap_or(Value::Null))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1119,8 +1213,18 @@ pub async fn audio_resume(state: State<'_, Arc<AudioEngine>>) -> Result<Value, S
 
 #[tauri::command]
 pub async fn audio_stop(state: State<'_, Arc<AudioEngine>>) -> Result<(), String> {
-    state.inner().stop();
-    Ok(())
+    let generation = crate::desktop::playback::invalidate();
+    let engine = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _commit = crate::desktop::playback::lock()?;
+        if generation != crate::desktop::playback::generation() {
+            return Ok(());
+        }
+        engine.stop();
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1218,6 +1322,25 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    #[cfg(windows)]
+    #[test]
+    fn renderer_claim_rejects_snapshot_after_playback_finished() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::generate_context!())
+            .unwrap();
+        let (mut worker, _samples) = test_worker(app.handle(), 1.0, false);
+        let stale_revision = worker.snap.lock().unwrap().revision;
+        worker.finish_playback(StopKind::Finished, 10.0);
+        let (reply, result) = std::sync::mpsc::channel();
+        worker.handle(super::Cmd::ClaimRenderer {
+            revision: stale_revision,
+            reply,
+        });
+        assert!(!result.recv().unwrap().unwrap());
+        assert!(worker.snap.lock().unwrap().url.is_none());
+    }
 
     #[cfg(windows)]
     fn test_worker(

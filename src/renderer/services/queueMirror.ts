@@ -4,7 +4,7 @@
  * 界面被后台策略销毁后，托盘与系统媒体键的上一首/下一首由 Rust 接管；那边不知道
  * 播放列表，所以这里把「歌曲列表 + 当前索引 + 音质档位 + 登录 cookie」同步过去
  * （通道 queue:sync）。Rust 侧存在进程级静态变量里，跟窗口生命周期无关；
- * 界面重建后本模块会立刻重新同步一次，覆盖旧快照。
+ * 界面重建先读取 Rust 快照，再启动镜像；恢复期间暂停发送。
  *
  * 播放模式与私人 FM 标志也要同步：后台播完一首时 Rust 要按和渲染层
  * `MusicHook.ts` 的 `end` 处理一样的语义决定下一首（单曲循环重播、FM 再取一首、
@@ -18,11 +18,12 @@ import { watch } from 'vue';
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
 import { usePlaylistStore } from '@/store/modules/playlist';
 import { useSettingsStore } from '@/store/modules/settings';
+import { useUserStore } from '@/store/modules/user';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { isLocalPlaybackUrl } from '@/utils/playerUtils';
 
-/** 每次切歌都发整个列表，大字段必须先裁掉，否则 IPC 明显拖慢切歌。 */
+/** 后台只需要曲目信息，剔除歌词等大字段。 */
 const HEAVY_FIELDS = ['lyric', 'song', 'backgroundColor', 'primaryColor'] as const;
 
 /** 合并短时间内的多次变化（切歌会同时改索引和当前歌曲）。 */
@@ -30,6 +31,14 @@ const SYNC_DELAY_MS = 400;
 
 let started = false;
 let lastSerialized = '';
+let lastSongs = '';
+let paused = false;
+let pendingFlush: Promise<void> = Promise.resolve();
+let syncNow: (() => Promise<void>) | undefined;
+export const pauseQueueMirror = (value: boolean) => {
+  paused = value;
+  if (!value) void syncNow?.();
+};
 
 /**
  * 保留后台切歌需要的播放地址：本地文件一直带；在线地址只在没过期时带。
@@ -58,11 +67,12 @@ const exportSong = (song: SongResult): Record<string, unknown> => {
 };
 
 /** 取队列快照并发送；内容没变就不重复发。 */
-const flush = (
+const flush = async (
   playlist: ReturnType<typeof usePlaylistStore>,
   playerCore: ReturnType<typeof usePlayerCoreStore>,
   settings: ReturnType<typeof useSettingsStore>
 ) => {
+  if (paused) return;
   const songs = (playlist.playList || []).map(exportSong);
 
   // 当前播放歌曲可能来自播放列表之外的入口（日推点播等），按 id 反查一次，
@@ -92,13 +102,16 @@ const flush = (
   // 没登录就不带 cookie 字段（空串对 Rust 没意义）。
   if (cookie) payload.cookie = cookie;
 
+  const serializedSongs = JSON.stringify(songs);
   const serialized = JSON.stringify(payload);
   if (serialized === lastSerialized) return;
-  lastSerialized = serialized;
+  if (serializedSongs === lastSongs) delete payload.songs;
 
   try {
-    // 与上游调用点一致：走 shim 转成的 ipc_send → Rust 兜底分支 → queue 模块。
-    (window as any).electron?.ipcRenderer?.send('queue:sync', payload);
+    // invoke 回复后才记录已发送内容；索引变化不重传未改变的列表。
+    await (window as any).electron?.ipcRenderer?.invoke('queue:sync', payload);
+    lastSerialized = serialized;
+    lastSongs = serializedSongs;
   } catch (error) {
     console.warn('[queueMirror] 同步队列失败:', error);
   }
@@ -114,9 +127,15 @@ export const initQueueMirror = () => {
   const playlist = usePlaylistStore();
   const playerCore = usePlayerCoreStore();
   const settings = useSettingsStore();
+  const user = useUserStore();
 
   // trailing 节流而非 debounce：连续切歌时至少每 400ms 同步一次，不会被无限推迟。
-  const schedule = throttle(() => flush(playlist, playerCore, settings), SYNC_DELAY_MS, {
+  const sync = () => {
+    pendingFlush = pendingFlush.then(() => flush(playlist, playerCore, settings));
+    return pendingFlush;
+  };
+  syncNow = sync;
+  const schedule = throttle(sync, SYNC_DELAY_MS, {
     leading: false
   });
 
@@ -130,7 +149,10 @@ export const initQueueMirror = () => {
       () => settings.setData?.musicQuality,
       // 这两个值变了也要立刻同步：托盘/后台播完的决策完全靠它们。
       () => playlist.playMode,
-      () => playerCore.isFmPlaying
+      () => playerCore.isFmPlaying,
+      () => JSON.stringify(settings.setData?.enabledMusicSources),
+      () => user.user?.userId,
+      () => user.loginType
     ],
     schedule,
     { immediate: true }
@@ -138,7 +160,7 @@ export const initQueueMirror = () => {
 
   const flushPending = () => {
     schedule.cancel();
-    flush(playlist, playerCore, settings);
+    void sync();
   };
   // 关闭到托盘时可能还有尚未同步的队列变更。
   document.addEventListener('visibilitychange', () => {

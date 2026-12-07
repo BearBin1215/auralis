@@ -4,9 +4,8 @@
 //! 界面被后台策略销毁（`destroy`）后计时器随 WebView 一起没了，`suspend` 下 JS 被
 //! 冻结、也不会到点暂停——表现就是「设了定时关闭，电脑/音箱却放了一整晚」。
 //!
-//! 这里让 Rust 持有一份镜像状态：渲染层每次设置/取消/曲目计数变化时通过
-//! `sleep-timer:sync` 同步过来；界面不在时由本模块负责到点暂停内核。界面可用时
-//! 仍然由渲染层自己暂停，避免两边都动导致 UI 与内核状态对不上。
+//! Rust 统一持有计时与计数状态，渲染层只提交设置、接收状态。窗口恢复时读取内核快照，
+//! 不把 localStorage 里的旧计数或已完成的定时器重新写回来。
 //!
 //! 三种模式与渲染层语义保持一致：
 //! - `time`：线程每 500ms 检查一次到期时间；
@@ -17,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
-use tauri::{AppHandle, Manager};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::audio::AudioEngine;
 use crate::{desktop, AppState};
@@ -37,6 +36,9 @@ enum Kind {
 
 #[derive(Clone, Debug, Default)]
 struct TimerState {
+    revision: u64,
+    initialized: bool,
+    value: f64,
     kind: Kind,
     /// `time` 模式的到期时刻（Unix 毫秒，与渲染层 `Date.now()` 同口径）。
     end_at_ms: u64,
@@ -65,14 +67,37 @@ fn read_state() -> TimerState {
 
 fn clear_state() {
     if let Ok(mut state) = slot().lock() {
-        *state = TimerState::default();
+        *state = TimerState {
+            revision: state.revision.wrapping_add(1),
+            initialized: true,
+            ..TimerState::default()
+        };
     }
 }
 
-/// 渲染层 `sleep-timer:sync` 的入口。
+pub fn snapshot() -> Value {
+    let state = read_state();
+    if !state.initialized {
+        return Value::Null;
+    }
+    json!({
+        "revision": state.revision,
+        "type": match state.kind { Kind::None => "none", Kind::Time => "time", Kind::Songs => "songs", Kind::End => "end" },
+        "value": state.value,
+        "endTime": state.end_at_ms,
+        "remainingSongs": state.remaining_songs,
+    })
+}
+
+fn publish(app: &AppHandle) {
+    let _ = app.emit_to(crate::MAIN_LABEL, "ipc:sleep-timer:state", snapshot());
+}
+
+/// 渲染层 `sleep-timer:sync` 的入口（用户修改设置时提交）。
 ///
-/// payload 形状：`{ type: "none"|"time"|"songs"|"end", endTime?: number, remainingSongs?: number }`。
-pub fn handle_sync(payload: &Value) {
+/// payload 形状：`{ type: "none"|"time"|"songs"|"end", value: number, endTime?: number,
+/// remainingSongs?: number }`。回给渲染层的是 [`snapshot`]。
+pub fn handle_sync(app: &AppHandle, payload: &Value) {
     let kind = match payload
         .get("type")
         .and_then(Value::as_str)
@@ -90,7 +115,7 @@ pub fn handle_sync(payload: &Value) {
         .unwrap_or(0);
 
     // 缺关键字段的模式按「没设」处理，避免用一个空定时器把播放暂停。
-    let state = match kind {
+    let mut state = match kind {
         Kind::Time if end_at_ms > 0 => TimerState {
             kind,
             end_at_ms,
@@ -107,9 +132,13 @@ pub fn handle_sync(payload: &Value) {
         },
         _ => TimerState::default(),
     };
+    state.initialized = true;
+    state.value = payload.get("value").and_then(Value::as_f64).unwrap_or(0.0);
     if let Ok(mut slot) = slot().lock() {
+        state.revision = slot.revision.wrapping_add(1);
         *slot = state;
     }
+    publish(app);
     println!(
         "[sleep-timer] 同步 type={:?} endAt={end_at_ms} remaining={remaining_songs}",
         kind
@@ -139,10 +168,6 @@ fn check_deadline(app: &AppHandle) {
     if state.kind != Kind::Time || state.end_at_ms == 0 {
         return;
     }
-    // 界面可用时由渲染层自己的计时器负责，Rust 不抢。
-    if crate::webview_ext::renderer_available(app) {
-        return;
-    }
     if now_ms() < state.end_at_ms {
         return;
     }
@@ -157,11 +182,24 @@ fn check_deadline(app: &AppHandle) {
                 .unwrap_or(false)
         })
         .unwrap_or(false);
+    {
+        let Ok(mut current) = slot().lock() else {
+            return;
+        };
+        if current.revision != state.revision {
+            return;
+        }
+        *current = TimerState {
+            revision: current.revision.wrapping_add(1),
+            initialized: true,
+            ..TimerState::default()
+        };
+    }
+    publish(app);
+    // 取址或输出恢复期间 playing 可能为 false，到期时同样要取消待播并暂停内核。
+    pause_kernel(app);
     if playing {
-        stop_playback(app, "定时关闭时间到，已暂停播放");
-    } else {
-        // 已经没在放东西：只清状态，不要发一条「已暂停」的提示吓人。
-        clear_state();
+        notify_stopped(app, "定时关闭时间到，已暂停播放");
     }
 }
 
@@ -177,14 +215,24 @@ pub fn on_background_track_changed(app: &AppHandle) {
             return;
         }
         state.remaining_songs -= 1;
+        state.revision = state.revision.wrapping_add(1);
         println!("[sleep-timer] 后台切歌，剩余曲数 {}", state.remaining_songs);
-        (state.remaining_songs, state.remaining_songs <= 0)
+        let remaining = state.remaining_songs;
+        if remaining <= 0 {
+            *state = TimerState {
+                revision: state.revision.wrapping_add(1),
+                initialized: true,
+                ..TimerState::default()
+            };
+        }
+        (remaining, remaining <= 0)
     };
+    publish(app);
     if !should_stop {
         return;
     }
     println!("[sleep-timer] 后台切歌后剩余曲数 {remaining}，停止播放");
-    stop_playback(app, "播放够设定的歌曲数，已暂停播放");
+    pause_and_notify(app, "播放够设定的歌曲数，已暂停播放");
 }
 
 /// 列表放到最后一首时，`end` 模式应停下而不是回绕。
@@ -216,6 +264,18 @@ pub fn blocks_playlist_end(
 ///
 /// 只暂停，不销毁内核里的曲目：重新打开界面仍能看到「暂停中的这首歌」。
 pub fn stop_playback(app: &AppHandle, reason: &str) {
+    clear_state();
+    publish(app);
+    pause_and_notify(app, reason);
+}
+
+fn pause_and_notify(app: &AppHandle, reason: &str) {
+    pause_kernel(app);
+    notify_stopped(app, reason);
+}
+
+fn pause_kernel(app: &AppHandle) {
+    super::playback::invalidate();
     if let Some(engine) = app.try_state::<Arc<AudioEngine>>() {
         if let Err(err) = engine.pause() {
             eprintln!("[sleep-timer] 暂停内核失败: {err}");
@@ -225,8 +285,10 @@ pub fn stop_playback(app: &AppHandle, reason: &str) {
     if let Ok(mut playing) = state.playing.lock() {
         *playing = false;
     }
-    clear_state();
     desktop::tray::refresh(app);
+}
+
+fn notify_stopped(app: &AppHandle, reason: &str) {
     crate::ext::system::notify(app, "定时关闭", reason);
     println!("[sleep-timer] {reason}");
 }

@@ -40,6 +40,7 @@ pub struct WindowState {
 
 /// 创建主窗口并接上关闭/尺寸事件。
 pub fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    crate::webview_ext::set_renderer_ready(false);
     let saved = saved_state(app);
     let width = saved.as_ref().map(|s| s.width).unwrap_or(DEFAULT_WIDTH);
     let height = saved.as_ref().map(|s| s.height).unwrap_or(DEFAULT_HEIGHT);
@@ -155,7 +156,10 @@ fn attach_handlers(app: &AppHandle, window: &WebviewWindow) {
                 save_state(&app_handle, &window, false);
             }
         }
-        WindowEvent::Destroyed => println!("[window] 主窗口已销毁"),
+        WindowEvent::Destroyed => {
+            crate::webview_ext::set_renderer_ready(false);
+            println!("[window] 主窗口已销毁");
+        }
         _ => {}
     });
 }
@@ -168,6 +172,9 @@ pub fn show_main_window(app: &AppHandle) {
         // suspend 策略只隐藏不销毁窗口：show() 之后必须把 WebView2 从挂起里叫回来，
         // 否则用户看到的是一张不响应操作的冻结画面。
         resume_renderer_if_suspended(&window);
+        if !crate::webview_ext::renderer_available(app) {
+            let _ = window.emit("ipc:renderer-resume", ());
+        }
         let _ = window.set_focus();
         return;
     }
@@ -242,13 +249,8 @@ pub fn hide_to_tray(app: &AppHandle) {
                 if window.is_visible().unwrap_or(false) {
                     return;
                 }
+                crate::webview_ext::set_renderer_ready(false);
                 let suspended = crate::webview_ext::try_suspend(&window);
-                if suspended {
-                    // 主线程内调用时 with_webview 是同步执行的；hide_to_tray 这里是从后台
-                    // 线程调用，TrySuspend 只是排队，真正的置位在完成回调里（见
-                    // webview_ext::try_suspend）。这里补一次，保证同步路径也不漏标志。
-                    crate::webview_ext::set_suspended(true);
-                }
                 // 从后台线程调用时这里拿不到最终结果：accepted 只表示 TrySuspend 是否同步执行，
                 // 真正的挂起结果由 webview_ext 里的完成回调打印/置位。
                 println!("[window] 挂起请求已提交 accepted={suspended}");
@@ -265,6 +267,7 @@ pub fn hide_to_tray(app: &AppHandle) {
                 if window.is_visible().unwrap_or(false) {
                     return;
                 }
+                crate::webview_ext::set_renderer_ready(false);
                 if let Err(err) = window.destroy() {
                     eprintln!("[window] 销毁界面失败: {err}");
                     return;

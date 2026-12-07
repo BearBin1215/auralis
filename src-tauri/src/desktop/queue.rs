@@ -101,18 +101,24 @@ fn queue_state() -> &'static Mutex<QueueSnapshot> {
     QUEUE.get_or_init(|| Mutex::new(QueueSnapshot::default()))
 }
 
-/// 渲染层 `queue:sync` 的入口（由 `desktop::lyric::handle_send` 转进来）。
+/// 渲染层 `queue:sync` 的入口。主窗口通过 `ipc_invoke` 调用，旧版 send 调用由
+/// `desktop::lyric::handle_send` 转发。
 ///
 /// payload 形状：`{ songs: [...], index: number, level: string, cookie?: string,
-/// mode?: number, isFm?: boolean }`。
+/// mode?: number, isFm?: boolean }`。缺 `songs` 时按索引做轻量更新，沿用已有列表。
 pub fn handle_sync(payload: &Value) {
-    let next = parse_payload(payload);
-    let count = next.songs.len();
-    let index = next.index;
+    let mut next = parse_payload(payload);
     let Ok(mut slot) = queue_state().lock() else {
         eprintln!("[queue] 队列锁异常");
         return;
     };
+    if payload.get("songs").is_none() {
+        next.songs = std::mem::take(&mut slot.songs);
+        next.index = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        next.index = next.index.min(next.songs.len().saturating_sub(1));
+    }
+    let count = next.songs.len();
+    let index = next.index;
     *slot = next;
     // 同步只在队列/索引变化时发生（渲染层有防抖），留一行日志便于排查后台切歌。
     if count > 0 {
@@ -182,22 +188,22 @@ fn parse_payload(payload: &Value) -> QueueSnapshot {
 
 /// 内核自然播完一首时调用（由 `audio::engine::set_end_hook` 注册）。
 ///
-/// 渲染层能用时什么都不做：它收到 `audio:event` 的 `end` 自己会推进，这里再推就会跳两首。
-/// 渲染层不可用分两种：默认 `destroy` 策略下 WebView 被销毁；`suspend` 策略下窗口
-/// 还在但 JS 被 TrySuspend 冻结（收不到 end，也不会接托盘动作）。两种都要由这里接管，
-/// 所以判断条件是「窗口存在且未挂起」，不能只看窗口是否存在。
+/// 回调运行在音频线程上，不能在这里等 pause/play 的回复，所以只把动作投递到后台队列线程。
+/// 真正的判断在 [`run_end`]：渲染层能用时直接返回（它收到 `audio:event` 的 `end`
+/// 会自己推进，这里再推就会跳两首）。渲染层不可用分两种：默认 `destroy` 策略下
+/// WebView 被销毁；`suspend` 策略下窗口还在，但 JS 被 TrySuspend 冻结（收不到 end，
+/// 也不会接托盘动作）。是否接管由 [`webview_ext::renderer_available`] 决定。
 pub fn handle_track_end(app: &AppHandle) {
-    if webview_ext::renderer_available(app) {
+    enqueue(app, QueueAction::End);
+}
+
+fn run_end(app: &AppHandle, snapshot: &QueueSnapshot, generation: u64, job_id: u64) {
+    let Ok(commit_guard) = super::playback::lock() else {
+        return;
+    };
+    if generation != super::playback::generation() || webview_ext::renderer_available(app) {
         return;
     }
-
-    let snapshot = match queue_state().lock() {
-        Ok(slot) => slot.clone(),
-        Err(_) => {
-            eprintln!("[queue] 队列锁异常");
-            return;
-        }
-    };
     // 「播放列表结束」定时：放到最后一首就停，不再回绕。
     if super::sleep_timer::blocks_playlist_end(
         app,
@@ -206,36 +212,30 @@ pub fn handle_track_end(app: &AppHandle) {
         snapshot.mode,
         snapshot.is_fm,
     ) {
+        finish_job(job_id);
         return;
     }
-    match next_action(
+    let (action, log) = match next_action(
         snapshot.mode,
         snapshot.index,
         snapshot.songs.len(),
         snapshot.is_fm,
     ) {
         NextAction::Stop => {
-            // Stop 有两种来源：队列为空，或顺序播放到了最后一首。托盘状态都要回落，
-            // 否则界面不在时播放已经停了、托盘菜单还显示「暂停」。
-            if snapshot.songs.is_empty() {
-                mark_stopped(app, "渲染层不可用且队列为空，播完即停");
-            } else {
-                mark_stopped(app, "顺序播放已到最后一首，播完即停");
-            }
+            mark_stopped(app, "队列已结束，播完即停");
+            finish_job(job_id);
+            return;
         }
-        NextAction::Replay => {
-            println!("[queue] 渲染层不可用，重播当前曲（单曲循环或单曲队列）");
-            replay_current(app);
-        }
-        NextAction::Step => {
-            println!("[queue] 渲染层不可用，播完顺序切下一首");
-            play_relative(app, 1);
-        }
-        NextAction::FetchFm => {
-            println!("[queue] 渲染层不可用，私人 FM 继续取下一首");
-            play_fm(app);
-        }
-    }
+        NextAction::Replay => (
+            QueueAction::Replay,
+            "渲染层不可用，重播当前曲（单曲循环或单曲队列）",
+        ),
+        NextAction::Step => (QueueAction::Relative(1), "渲染层不可用，播完顺序切下一首"),
+        NextAction::FetchFm => (QueueAction::Fm, "渲染层不可用，私人 FM 继续取下一首"),
+    };
+    drop(commit_guard);
+    println!("[queue] {log}");
+    run_action(app, snapshot, action, generation, job_id);
 }
 
 /// 相对当前索引移动 `delta` 首（循环，越界绕回列表头/尾）。
@@ -332,198 +332,221 @@ fn reusable_play_url(song: &Value) -> Option<String> {
     (expired_at > now).then(|| url.to_string())
 }
 
-/// 后台推进一首：`delta = 1` 下一首，`delta = -1` 上一首。
-///
-/// 解析播放地址是阻塞 HTTP，放到独立线程里做，避免卡住托盘菜单事件和 SMTC 回调线程。
-pub fn play_relative(app: &AppHandle, delta: i32) {
-    let snapshot = match queue_state().lock() {
-        Ok(slot) => slot.clone(),
-        Err(_) => {
-            eprintln!("[queue] 队列锁异常");
-            return;
-        }
+/// 后台动作顺序执行，后一个动作从前一个已提交的索引继续推进。
+#[derive(Clone, Copy)]
+enum QueueAction {
+    Relative(i32),
+    Replay,
+    Fm,
+    End,
+}
+
+static JOBS: OnceLock<std::sync::mpsc::Sender<(AppHandle, QueueAction, u64, u64)>> =
+    OnceLock::new();
+#[derive(Default)]
+struct PendingJobs {
+    next_id: u64,
+    jobs: std::collections::HashMap<u64, (u64, QueueAction)>,
+}
+static PENDING: OnceLock<Mutex<PendingJobs>> = OnceLock::new();
+fn pending() -> &'static Mutex<PendingJobs> {
+    PENDING.get_or_init(|| Mutex::new(PendingJobs::default()))
+}
+fn finish_job(id: u64) {
+    if let Ok(mut jobs) = pending().lock() {
+        jobs.jobs.remove(&id);
+    }
+}
+
+/// 调用方需持有播放提交锁：取出尚未提交的动作，并让此前的网络请求随 generation 失效。
+pub fn take_pending_actions() -> Value {
+    let generation = super::playback::generation();
+    let Ok(jobs) = pending().lock() else {
+        return json!([]);
     };
-    if snapshot.songs.is_empty() {
-        println!("[queue] 队列为空，界面不在时跳过切歌");
+    let mut actions = jobs
+        .jobs
+        .iter()
+        .filter(|(_, (request_generation, _))| *request_generation == generation)
+        .map(|(id, (_, action))| {
+            (
+                *id,
+                match action {
+                    QueueAction::Relative(delta) => json!({"kind": "relative", "delta": delta}),
+                    _ => json!({"kind": "end"}),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    actions.sort_by_key(|(id, _)| *id);
+    super::playback::invalidate();
+    json!(actions
+        .into_iter()
+        .map(|(_, action)| action)
+        .collect::<Vec<_>>())
+}
+
+fn enqueue(app: &AppHandle, action: QueueAction) {
+    let jobs = JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(AppHandle, QueueAction, u64, u64)>();
+        std::thread::Builder::new()
+            .name("amp-queue".into())
+            .spawn(move || {
+                while let Ok((app, action, generation, id)) = rx.recv() {
+                    if generation == super::playback::generation() {
+                        let snapshot = queue_state()
+                            .lock()
+                            .map(|slot| slot.clone())
+                            .unwrap_or_default();
+                        run_action(&app, &snapshot, action, generation, id);
+                    }
+                    finish_job(id);
+                }
+            })
+            .expect("后台队列线程启动失败");
+        tx
+    });
+    let id = match pending().lock() {
+        Ok(mut pending) => {
+            let generation = super::playback::generation();
+            pending.next_id = pending.next_id.wrapping_add(1);
+            let id = pending.next_id;
+            pending.jobs.insert(id, (generation, action));
+            (id, generation)
+        }
+        Err(_) => return,
+    };
+    let (id, generation) = id;
+    if jobs.send((app.clone(), action, generation, id)).is_err() {
+        finish_job(id);
+        eprintln!("[queue] 后台队列线程已退出");
+    }
+}
+
+pub fn play_relative(app: &AppHandle, delta: i32) {
+    enqueue(app, QueueAction::Relative(delta));
+}
+
+/// 解析在锁外完成，播放与元数据提交在同一把锁内；前台接管后旧请求随之失效。
+fn play_resolved(
+    app: &AppHandle,
+    url: &str,
+    index: usize,
+    song: Value,
+    generation: u64,
+    counts_as_track_change: bool,
+    fm: bool,
+    job_id: u64,
+) -> Result<(), String> {
+    let _commit = super::playback::lock()?;
+    if generation != super::playback::generation() || webview_ext::renderer_available(app) {
+        return Ok(());
+    }
+    let engine = app
+        .try_state::<Arc<AudioEngine>>()
+        .ok_or("音频内核未初始化")?;
+    engine.play(url, 0.0)?;
+    if fm {
+        replace_queue_with_single(&song);
+    }
+    commit(app.clone(), index, song, counts_as_track_change);
+    finish_job(job_id);
+    Ok(())
+}
+
+fn run_action(
+    app: &AppHandle,
+    snapshot: &QueueSnapshot,
+    action: QueueAction,
+    generation: u64,
+    job_id: u64,
+) {
+    if matches!(action, QueueAction::End) {
+        run_end(app, snapshot, generation, job_id);
         return;
     }
-    // 「播放列表结束」定时：在最后一首上点下一首也按结束处理，不再回绕。
-    if delta > 0
-        && super::sleep_timer::blocks_playlist_end(
+    let api_port = app.state::<AppState>().api_port;
+    let level = level_or_default(&snapshot.level);
+    if matches!(action, QueueAction::Fm) {
+        let result = fetch_personal_fm(api_port, snapshot.cookie.as_deref())
+            .and_then(|raw| normalize_fm_song(&raw).ok_or("私人 FM 返回的歌曲无效".into()))
+            .and_then(|song| {
+                let url = resolve_queue_song_url(
+                    &song,
+                    api_port,
+                    &level,
+                    snapshot.cookie.as_deref(),
+                    snapshot.sources.as_deref(),
+                )?;
+                play_resolved(app, &url, 0, song, generation, true, true, job_id)
+            });
+        if let Err(error) = result {
+            eprintln!("[queue] 私人 FM 切歌失败: {error}");
+        }
+        return;
+    }
+    let len = snapshot.songs.len();
+    if len == 0 {
+        return;
+    }
+    let delta = match action {
+        QueueAction::Relative(delta) => delta,
+        _ => 1,
+    };
+    if matches!(action, QueueAction::Relative(_)) && delta > 0 {
+        let Ok(_commit) = super::playback::lock() else {
+            return;
+        };
+        if generation != super::playback::generation() || webview_ext::renderer_available(app) {
+            return;
+        }
+        if super::sleep_timer::blocks_playlist_end(
             app,
             snapshot.index,
-            snapshot.songs.len(),
+            len,
             snapshot.mode,
             snapshot.is_fm,
-        )
-    {
-        return;
-    }
-
-    let app = app.clone();
-    std::thread::Builder::new()
-        .name("amp-queue-next".into())
-        .spawn(move || {
-            let len = snapshot.songs.len();
-            // 从当前索引往后最多试 MAX_ATTEMPTS 首（取不到地址的歌跳过继续下一首）。
-            let candidates: Vec<usize> = (1..=MAX_ATTEMPTS.min(len))
-                .map(|step| advance(snapshot.index, len, delta.saturating_mul(step as i32)))
-                .collect();
-            play_candidates(app, &snapshot, candidates);
-        })
-        .expect("队列切歌线程启动失败");
-}
-
-/// 单曲循环 / 单曲队列：重新解析当前曲地址，从 0 秒重播。
-///
-/// 为什么不直接让内核从头播：一首歌播完时旧 URL 可能已经过期（网易云地址带时效），
-/// 重新解析一次最稳；解析失败就退回顺序下一首，免得卡在同一首上。
-fn replay_current(app: &AppHandle) {
-    let snapshot = match queue_state().lock() {
-        Ok(slot) => slot.clone(),
-        Err(_) => {
-            eprintln!("[queue] 队列锁异常");
+        ) {
+            finish_job(job_id);
             return;
         }
-    };
-    if snapshot.songs.is_empty() {
-        return;
     }
-    let app = app.clone();
-    std::thread::Builder::new()
-        .name("amp-queue-replay".into())
-        .spawn(move || run_replay(app, snapshot))
-        .expect("队列重播线程启动失败");
-}
-
-/// 线程体：重播当前曲；解析失败时退回顺序下一首（与渲染层重播失败后 `nextPlay()` 一致）。
-fn run_replay(app: AppHandle, snapshot: QueueSnapshot) {
-    let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
-        eprintln!("[queue] 音频内核未初始化，无法重播");
-        return;
-    };
-    let engine = engine.inner().clone();
-    let api_port = app.state::<AppState>().api_port;
-    let level = level_or_default(&snapshot.level);
-    let index = snapshot.index.min(snapshot.songs.len() - 1);
-    let song = snapshot.songs[index].clone();
-
-    match resolve_queue_song_url(
-        &song,
-        api_port,
-        &level,
-        snapshot.cookie.as_deref(),
-        snapshot.sources.as_deref(),
-    )
-    .and_then(|url| engine.play(&url, 0.0))
-    {
-        Ok(_) => {
-            println!("[queue] 后台重播成功 index={index} id={}", song["id"]);
-            commit(app, index, song, false);
-        }
-        Err(err) => {
-            eprintln!("[queue] 重播失败 index={index}: {err}，改走顺序下一首");
-            play_relative(&app, 1);
-        }
+    let mut candidates = Vec::new();
+    if matches!(action, QueueAction::Replay) {
+        candidates.push(snapshot.index.min(len - 1));
     }
-}
-
-/// 线程体：按候选顺序尝试解析并播放，第一个成功即收工。
-fn play_candidates(app: AppHandle, snapshot: &QueueSnapshot, candidates: Vec<usize>) {
-    let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
-        eprintln!("[queue] 音频内核未初始化，无法切歌");
-        return;
-    };
-    let engine = engine.inner().clone();
-    let api_port = app.state::<AppState>().api_port;
-    let level = level_or_default(&snapshot.level);
-    let total = candidates.len();
-
+    candidates.extend(
+        (1..=MAX_ATTEMPTS.min(len))
+            .map(|step| advance(snapshot.index, len, delta.saturating_mul(step as i32))),
+    );
     for candidate in candidates {
+        if generation != super::playback::generation() {
+            return;
+        }
         let song = &snapshot.songs[candidate];
-        match resolve_queue_song_url(
+        let result = resolve_queue_song_url(
             song,
             api_port,
             &level,
             snapshot.cookie.as_deref(),
             snapshot.sources.as_deref(),
         )
-        .and_then(|url| engine.play(&url, 0.0))
-        {
-            Ok(_) => {
-                commit(app, candidate, song.clone(), true);
-                println!(
-                    "[queue] 后台切歌成功 index={candidate} id={} name={}",
-                    song["id"],
-                    song.get("name").and_then(Value::as_str).unwrap_or("")
-                );
-                return;
-            }
-            Err(err) => eprintln!(
-                "[queue] 后台切歌失败 index={candidate} id={}: {err}",
-                song["id"]
-            ),
+        .and_then(|url| {
+            play_resolved(
+                app,
+                &url,
+                candidate,
+                song.clone(),
+                generation,
+                !matches!(action, QueueAction::Replay) || candidate != snapshot.index,
+                false,
+                job_id,
+            )
+        });
+        match result {
+            Ok(_) => return,
+            Err(error) => eprintln!("[queue] 后台切歌失败 index={candidate}: {error}"),
         }
-    }
-    println!("[queue] 尝试 {total} 首都没能播放，放弃本次切歌");
-}
-
-/// 私人 FM：向本地 NCM API 要下一首，解析地址后播放。
-///
-/// 单独起一条线程：取歌和解析地址都是阻塞 HTTP，放在托盘/内核线程里会卡菜单。
-fn play_fm(app: &AppHandle) {
-    let snapshot = match queue_state().lock() {
-        Ok(slot) => slot.clone(),
-        Err(_) => {
-            eprintln!("[queue] 队列锁异常");
-            return;
-        }
-    };
-    let app = app.clone();
-    std::thread::Builder::new()
-        .name("amp-queue-fm".into())
-        .spawn(move || run_fm(app, snapshot))
-        .expect("私人 FM 线程启动失败");
-}
-
-/// 线程体：取 FM 下一首 → 解析地址 → 内核播放 → 队列替换成这一首。
-fn run_fm(app: AppHandle, snapshot: QueueSnapshot) {
-    let Some(engine) = app.try_state::<Arc<AudioEngine>>() else {
-        mark_stopped(&app, "音频内核未初始化，无法播放私人 FM");
-        return;
-    };
-    let engine = engine.inner().clone();
-    let api_port = app.state::<AppState>().api_port;
-    let level = level_or_default(&snapshot.level);
-    let cookie = snapshot.cookie.as_deref();
-
-    let raw = match fetch_personal_fm(api_port, cookie) {
-        Ok(raw) => raw,
-        Err(err) => {
-            mark_stopped(&app, &format!("私人 FM 取歌失败: {err}"));
-            return;
-        }
-    };
-    let Some(song) = normalize_fm_song(&raw) else {
-        mark_stopped(&app, "私人 FM 返回的歌曲缺少可用 id/描述，无法播放");
-        return;
-    };
-    let Some(id) = netease_id(&song) else {
-        mark_stopped(&app, "私人 FM 返回的歌曲不是网易云 id，无法解析地址");
-        return;
-    };
-    match resolve_song_url(api_port, id, &level, cookie) {
-        Ok(url) => match engine.play(&url, 0.0) {
-            Ok(_) => {
-                // 队列替换成这一首：界面重建时渲染层按 Rust 队列恢复，列表里就只有这首 FM 歌，
-                // 不会出现「FM 歌混进旧列表」的错位。
-                replace_queue_with_single(&song);
-                commit(app, 0, song, true);
-                println!("[queue] 私人 FM 切歌成功 id={id}");
-            }
-            Err(err) => mark_stopped(&app, &format!("私人 FM 内核播放失败 id={id}: {err}")),
-        },
-        Err(err) => mark_stopped(&app, &format!("私人 FM 解析播放地址失败 id={id}: {err}")),
     }
 }
 
@@ -756,6 +779,8 @@ pub fn snapshot(app: &AppHandle) -> Value {
         Ok(slot) => json!({
             "songs": &slot.songs,
             "index": slot.index,
+            "mode": slot.mode,
+            "isFm": slot.is_fm,
             "playing": playing,
             "nowPlaying": now_playing,
         }),

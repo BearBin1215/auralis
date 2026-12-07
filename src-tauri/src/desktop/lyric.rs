@@ -179,12 +179,11 @@ pub fn handle_send(app: &AppHandle, _state: &AppState, channel: &str, args: &Val
         "lyric-drag-move" => drag_move(app, args),
         "lyric-drag-end" => drag_end(app),
         "control-back" => control_back(app, args),
-        // 队列镜像借道歌词域：main.rs 的兜底链只调 lyric/media/ext/source，
-        // 不允许改 main.rs，所以 queue:sync 在这里转交给 queue 模块。
+        // 保留旧的 send 调用；主窗口改用带回复的 invoke 通道。
         "queue:sync" => queue::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null)),
         // 后台定时关闭的镜像：界面不在时由 Rust 到点暂停内核。
         "sleep-timer:sync" => {
-            sleep_timer::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null))
+            sleep_timer::handle_sync(app, ipc_util::at(args, 0).unwrap_or(&Value::Null))
         }
         // 收藏镜像：界面不在时托盘/快捷键靠它判断当前是否已收藏，并同步回本地列表。
         "favorite:sync" => favorite::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null)),

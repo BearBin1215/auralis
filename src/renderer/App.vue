@@ -1,5 +1,5 @@
 <template>
-  <div class="app-container h-full w-full" :class="{ mobile: isMobile, noElectron: !isElectron }">
+  <div class="app-container h-full w-full" :inert="rendererRestoring || undefined" :class="{ mobile: isMobile, noElectron: !isElectron }">
     <n-config-provider :theme="theme === 'dark' ? darkTheme : lightTheme">
       <n-dialog-provider>
         <n-message-provider>
@@ -14,13 +14,14 @@
 <script setup lang="ts">
 import { cloneDeep } from 'lodash';
 import { darkTheme, lightTheme } from 'naive-ui';
-import { computed, nextTick, onMounted, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
 import DisclaimerModal from '@/components/common/DisclaimerModal.vue';
 import { usePlayerStore } from '@/store/modules/player';
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
+import { usePlaylistStore } from '@/store/modules/playlist';
 import { useSettingsStore } from '@/store/modules/settings';
 import { useSleepTimerStore } from '@/store/modules/sleepTimer';
 import { useUserStore } from '@/store/modules/user';
@@ -30,9 +31,9 @@ import { checkLoginStatus } from '@/utils/auth';
 import { initAudioListeners, initMusicHook } from './hooks/MusicHook';
 import { audioService } from './services/audioService';
 import { applyBackgroundHistory } from './services/backgroundHistory';
-import { applyBackgroundFavorites, initFavoriteMirror } from './services/favoriteMirror';
+import { applyBackgroundFavorites, initFavoriteMirror, pauseFavoriteMirror } from './services/favoriteMirror';
 import { initLxMusicRunner } from './services/LxMusicSourceRunner';
-import { initQueueMirror } from './services/queueMirror';
+import { initQueueMirror, pauseQueueMirror } from './services/queueMirror';
 import { isMobile } from './utils';
 import { useAppShortcuts } from './utils/appShortcuts';
 
@@ -42,6 +43,7 @@ const playerStore = usePlayerStore();
 const playerCoreStore = usePlayerCoreStore();
 const userStore = useUserStore();
 const router = useRouter();
+const rendererRestoring = ref(!!(window as any).__TAURI_INTERNALS__ && !isLyricWindow.value);
 
 // 监听语言变化
 watch(
@@ -75,6 +77,8 @@ const handleSetLanguage = (value: string) => {
   console.log('应用语言变更:', value);
   if (value) {
     locale.value = value;
+    // AMP-PATCH: 托盘修改语言后同步设置状态，后续保存沿用同一语言。
+    settingsStore.setData.language = value;
   }
 };
 
@@ -138,6 +142,59 @@ if (isElectron && !isLyricWindow.value) {
 // 使用应用内快捷键
 useAppShortcuts();
 
+// AMP-PATCH: 建窗快照只供首屏使用；接管前重新读取一份完整快照，监听与状态恢复完成后再交回控制权。
+let restoring: Promise<void> | null = null;
+const reconcileRenderer = (resume = false): Promise<void> => {
+  if (restoring) return restoring;
+  restoring = (async () => {
+    rendererRestoring.value = true;
+    const ipc = window.electron.ipcRenderer as any;
+    pauseQueueMirror(true);
+    pauseFavoriteMirror(true);
+    audioService.setRendererActive(false);
+    await audioService.kernelListenerReady;
+    await ipc.ready?.();
+    let first = true;
+    const pendingActions: Array<{ kind: string; delta?: number }> = [];
+    for (;;) {
+      const snapshot = await ipc.invoke('renderer:state');
+      pendingActions.push(...snapshot.pendingActions);
+      Object.assign((window as any).__AMP_BOOTSTRAP__, snapshot);
+      Object.assign(settingsStore.setData, snapshot.set);
+      await applyBackgroundFavorites(snapshot.favorites);
+      await applyBackgroundHistory(snapshot.history);
+      const sleepTimer = useSleepTimerStore();
+      if (snapshot.sleepTimer) sleepTimer.applyKernelSleepTimer(snapshot.sleepTimer);
+      else await sleepTimer.syncKernelSleepTimer();
+      await playerCoreStore.initializePlayState(resume || !first || !!snapshot.nowPlaying);
+      first = false;
+      const result = await ipc.invoke('renderer:ready', snapshot.audio?.revision);
+      if (result.ready) {
+        pendingActions.push(...result.pendingActions);
+        await applyBackgroundFavorites(result.favorites);
+        await applyBackgroundHistory(result.history);
+        sleepTimer.applyKernelSleepTimer(result.sleepTimer);
+        break;
+      }
+    }
+    audioService.setRendererActive(true);
+    pauseQueueMirror(false);
+    pauseFavoriteMirror(false);
+    rendererRestoring.value = false;
+    for (const action of pendingActions) {
+      if (action.kind === 'end') await audioService.continueTrackEnd();
+      else await usePlaylistStore().continueBackgroundStep(action.delta || 1);
+    }
+  })().finally(() => { restoring = null; });
+  return restoring;
+};
+
+if (isElectron && !isLyricWindow.value && (window as any).__TAURI_INTERNALS__) {
+  window.electron.ipcRenderer.on('renderer-resume', () => {
+    void reconcileRenderer(true).catch((error) => console.error('恢复播放状态失败:', error));
+  });
+}
+
 onMounted(async () => {
   if (isLyricWindow.value) {
     // 歌词窗不持有播放状态：这里不能像主窗口一样把 playing 置 false，
@@ -161,18 +218,20 @@ onMounted(async () => {
   // 初始化 MusicHook，注入 playerStore
   initMusicHook(playerStore);
   // 队列镜像：界面被后台策略销毁后，托盘/媒体键的上一首、下一首靠它。
-  initQueueMirror();
   // 收藏镜像：后台托盘的收藏动作由 Rust 处理，界面重建时先合并变更再同步回去。
   if (isElectron) {
-    await applyBackgroundFavorites();
+    if ((window as any).__TAURI_INTERNALS__) {
+      await reconcileRenderer();
+    } else {
+      await applyBackgroundFavorites();
+      await playerStore.initializePlayState();
+      await applyBackgroundHistory();
+    }
     initFavoriteMirror();
+    initQueueMirror();
+  } else {
+    await playerStore.initializePlayState();
   }
-  // 初始化播放状态
-  await playerStore.initializePlayState();
-  // 后台切歌的听歌历史补记（界面不在时没人调 addMusic）。
-  await applyBackgroundHistory();
-  // 持久化的定时关闭同步给 Rust：界面不在时由它到点暂停。
-  useSleepTimerStore().syncKernelSleepTimer();
 
   // 初始化音频设备变化监听器
   playerCoreStore.initAudioDeviceListener();
@@ -197,7 +256,7 @@ onMounted(async () => {
     // 使用 nextTick 确保 DOM 更新后再初始化
     await nextTick();
     initAudioListeners();
-    if (isElectron) {
+    if (isElectron && !(window as any).__TAURI_INTERNALS__) {
       window.api.sendSong(cloneDeep(playerStore.playMusic));
     }
   }

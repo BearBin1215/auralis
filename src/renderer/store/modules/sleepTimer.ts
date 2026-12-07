@@ -14,6 +14,7 @@ export enum SleepTimerType {
 
 // 定时关闭信息
 export interface SleepTimerInfo {
+  revision?: number;
   type: SleepTimerType;
   value: number;
   endTime?: number;
@@ -26,6 +27,7 @@ export interface SleepTimerInfo {
  * 负责：定时关闭功能
  */
 export const useSleepTimerStore = defineStore('sleepTimer', () => {
+  const nativeTimer = !!(window as any).__TAURI_INTERNALS__;
   // ==================== 状态 ====================
   const sleepTimer = ref<SleepTimerInfo>(
     getLocalStorageItem('sleepTimer', {
@@ -35,18 +37,24 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
   );
   const showSleepTimer = ref(false);
   const timerInterval = ref<number | null>(null);
+  let kernelRevision = -1;
 
   /**
    * 把定时状态同步给 Rust（AMP-PATCH）。
    *
-   * 界面被后台策略销毁/挂起后，渲染层的 setInterval 不再起作用；Rust 侧持有这份镜像，
-   * 到点由内核暂停。界面可用时仍由这里负责，Rust 不会重复动手。
+   * Rust 统一执行到期暂停与曲数递减；渲染层只在用户修改时提交，收到状态后不再回传。
    */
-  const syncKernelSleepTimer = () => {
+  const applyKernelSleepTimer = (state: SleepTimerInfo | null) => {
+    if (!state || (state.revision !== undefined && state.revision < kernelRevision)) return;
+    if (state.revision !== undefined) kernelRevision = state.revision;
+    sleepTimer.value = state;
+  };
+
+  const syncKernelSleepTimer = async () => {
     const electron = (window as any).electron;
     if (!electron?.ipcRenderer) return;
     const timer = sleepTimer.value;
-    const payload: Record<string, unknown> = { type: timer.type };
+    const payload: Record<string, unknown> = { type: timer.type, value: timer.value };
     if (timer.type === SleepTimerType.TIME && timer.endTime) {
       payload.endTime = timer.endTime;
     }
@@ -54,11 +62,20 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       payload.remainingSongs = timer.remainingSongs || 0;
     }
     try {
-      electron.ipcRenderer.send('sleep-timer:sync', payload);
+      if (nativeTimer) {
+        applyKernelSleepTimer(await electron.ipcRenderer.invoke('sleep-timer:sync', payload));
+      } else {
+        electron.ipcRenderer.send('sleep-timer:sync', payload);
+      }
     } catch (error) {
       console.warn('[sleepTimer] 同步定时状态到内核失败:', error);
     }
   };
+
+  // AMP-PATCH: Rust 统一计时与计数，恢复窗口只读取状态，避免重新启用已完成的定时器。
+  if (nativeTimer) {
+    window.electron.ipcRenderer.on('sleep-timer:state', (_, state) => applyKernelSleepTimer(state));
+  }
 
   // ==================== Computed ====================
   const currentSleepTimer = computed(() => sleepTimer.value);
@@ -85,11 +102,10 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
    * 按时间设置定时关闭
    */
   const setSleepTimerByTime = (minutes: number) => {
-    clearSleepTimer();
-
     if (minutes <= 0) {
       return false;
     }
+    clearSleepTimer(false);
 
     const endTime = Date.now() + minutes * 60 * 1000;
 
@@ -99,7 +115,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       endTime
     };
 
-    timerInterval.value = window.setInterval(() => {
+    if (!nativeTimer) timerInterval.value = window.setInterval(() => {
       checkSleepTimer();
     }, 1000) as unknown as number;
 
@@ -112,11 +128,10 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
    * 按歌曲数设置定时关闭
    */
   const setSleepTimerBySongs = async (songs: number) => {
-    clearSleepTimer();
-
     if (songs <= 0) {
       return false;
     }
+    clearSleepTimer(false);
 
     const { usePlaylistStore } = await import('./playlist');
     const playlistStore = usePlaylistStore();
@@ -137,7 +152,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
    * 播放列表结束时关闭
    */
   const setSleepTimerAtPlaylistEnd = () => {
-    clearSleepTimer();
+    clearSleepTimer(false);
 
     sleepTimer.value = {
       type: SleepTimerType.PLAYLIST_END,
@@ -152,7 +167,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
   /**
    * 取消定时关闭
    */
-  const clearSleepTimer = () => {
+  const clearSleepTimer = (sync = true) => {
     if (timerInterval.value) {
       window.clearInterval(timerInterval.value);
       timerInterval.value = null;
@@ -163,7 +178,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
       value: 0
     };
 
-    syncKernelSleepTimer();
+    if (sync) void syncKernelSleepTimer();
     console.log('取消定时关闭');
     return true;
   };
@@ -172,6 +187,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
    * 检查定时关闭是否应该触发
    */
   const checkSleepTimer = () => {
+    if (nativeTimer) return;
     if (sleepTimer.value.type === SleepTimerType.NONE) {
       return;
     }
@@ -187,6 +203,10 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
    * 停止播放并清除定时器
    */
   const stopPlayback = async () => {
+    if (nativeTimer) {
+      applyKernelSleepTimer(await window.electron.ipcRenderer.invoke('sleep-timer:stop'));
+      return;
+    }
     console.log('定时器触发：停止播放');
 
     const { usePlayerCoreStore } = await import('./playerCore');
@@ -213,6 +233,10 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
    * 监听歌曲变化，处理按歌曲数定时和播放列表结束定时
    */
   const handleSongChange = async () => {
+    if (nativeTimer) {
+      applyKernelSleepTimer(await window.electron.ipcRenderer.invoke('sleep-timer:track-changed'));
+      return;
+    }
     console.log('歌曲已切换，检查定时器状态:', sleepTimer.value);
 
     // 处理按歌曲数定时
@@ -280,6 +304,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
     stopPlayback,
     handleSongChange,
     syncKernelSleepTimer,
+    applyKernelSleepTimer,
     setShowSleepTimer
   };
 }, {

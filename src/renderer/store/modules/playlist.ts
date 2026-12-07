@@ -433,6 +433,12 @@ export const usePlaylistStore = defineStore(
 
         const playerCore = usePlayerCoreStore();
         const sleepTimerStore = useSleepTimerStore();
+        // AMP-PATCH: 列表结束定时也适用于随机/心动列表；FM 与单曲循环沿用原行为。
+        if (sleepTimerStore.sleepTimer.type === 'end' && playMode.value !== 1 &&
+            !playerCore.isFmPlaying && playListIndex.value >= playList.value.length - 1) {
+          await sleepTimerStore.stopPlayback();
+          return;
+        }
 
         // 检查是否超过最大连续失败次数
         if (consecutiveFailCount.value >= MAX_CONSECUTIVE_FAILS) {
@@ -487,7 +493,7 @@ export const usePlaylistStore = defineStore(
             '[nextPlay] New current song in list:',
             playList.value[playListIndex.value]?.name
           );
-          sleepTimerStore.handleSongChange();
+          await sleepTimerStore.handleSongChange();
         } else {
           console.error(`[nextPlay] 播放失败: ${nextSong.name}`);
 
@@ -606,6 +612,8 @@ export const usePlaylistStore = defineStore(
     };
 
     const prevPlay = useThrottleFn(_prevPlay, 500);
+    // AMP-PATCH: 恢复时顺序执行已接受的后台动作，不再经过按键节流。
+    const continueBackgroundStep = (delta: number) => delta > 0 ? _nextPlay() : _prevPlay();
 
     /**
      * 设置播放列表抽屉显示状态
@@ -772,6 +780,7 @@ export const usePlaylistStore = defineStore(
       preloadNextSongs,
       nextPlay: nextPlay as unknown as typeof _nextPlay,
       prevPlay: prevPlay as unknown as typeof _prevPlay,
+      continueBackgroundStep,
       setPlayListDrawerVisible,
       setPlay,
       restoreLocalPlaybackPaths,

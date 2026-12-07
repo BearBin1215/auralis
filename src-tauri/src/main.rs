@@ -55,15 +55,13 @@ impl AppState {
 
     /// 改内存里的配置并立刻写盘。
     pub fn mutate_config(&self, mutate: impl FnOnce(&mut Value)) {
-        let snapshot = {
-            let Ok(mut config) = self.config.lock() else {
-                eprintln!("[config] 锁异常");
-                return;
-            };
-            mutate(&mut config);
-            config.clone()
+        let Ok(mut config) = self.config.lock() else {
+            eprintln!("[config] 锁异常");
+            return;
         };
-        if let Err(err) = bootstrap::write_atomic(&self.config_path, &snapshot) {
+        mutate(&mut config);
+        // 持锁直到写入磁盘完成，避免较旧的快照排在新快照之后写入。
+        if let Err(err) = bootstrap::write_atomic(&self.config_path, &config) {
             eprintln!("[config] 写入失败: {err}");
         }
     }
@@ -80,27 +78,34 @@ fn value_at<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 fn set_store_value(state: &AppState, key: &str, value: Value) {
-    let snapshot = {
-        let mut config = match state.config.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("[config] 锁异常: {e}");
-                return;
-            }
-        };
-        match key {
-            "set" => config["set"] = value,
-            "shortcuts" => config["shortcuts"] = value,
-            other => {
-                config[other] = value;
-            }
+    state.mutate_config(|config| {
+        if key == "set" {
+            patch_settings(config, value);
+        } else {
+            config[key] = value;
         }
-        config.clone()
-    };
+    });
+}
 
-    if let Err(e) = bootstrap::write_atomic(&state.config_path, &snapshot) {
-        eprintln!("[config] 写入失败: {e}");
+fn patch_settings(config: &mut Value, patch: Value) {
+    if let Some(fields) = patch.as_object() {
+        if !config["set"].is_object() {
+            config["set"] = json!({});
+        }
+        for (key, value) in fields {
+            config["set"][key] = value.clone();
+        }
     }
+}
+
+fn renderer_snapshot(app: &tauri::AppHandle, state: &AppState) -> Value {
+    json!({
+        "audio": app.state::<std::sync::Arc<AudioEngine>>().status(),
+        "nowPlaying": state.now_playing.lock().ok().and_then(|song| song.clone()),
+        "queue": desktop::queue::snapshot(app),
+        "sleepTimer": desktop::sleep_timer::snapshot(),
+        "set": state.config_copy().get("set").cloned().unwrap_or_else(|| json!({})),
+    })
 }
 
 /// 排障开关：AMP_DEBUG_IPC=1 时开放 debug-* 通道。
@@ -390,14 +395,7 @@ fn disk_cache_config(config: &Value) -> Value {
 }
 
 fn apply_disk_cache_config(state: &AppState, next: &Value) {
-    let snapshot = {
-        let mut config = match state.config.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("[config] 锁异常: {e}");
-                return;
-            }
-        };
+    state.mutate_config(|config| {
         if let Some(set) = config.get_mut("set").and_then(Value::as_object_mut) {
             if let Some(v) = next.get("enabled") {
                 set.insert("enableDiskCache".into(), v.clone());
@@ -412,11 +410,7 @@ fn apply_disk_cache_config(state: &AppState, next: &Value) {
                 set.insert("diskCacheCleanupPolicy".into(), v.clone());
             }
         }
-        config.clone()
-    };
-    if let Err(e) = bootstrap::write_atomic(&state.config_path, &snapshot) {
-        eprintln!("[config] 写入失败: {e}");
-    }
+    });
 }
 
 #[tauri::command]
@@ -473,17 +467,6 @@ fn ipc_send(
                 .unwrap_or(false);
             desktop::window::resize_mini_window(&window.app_handle().clone(), show_playlist);
         }
-        "update-play-state" => {
-            let playing = args
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if let Ok(mut slot) = state.playing.lock() {
-                *slot = playing;
-            }
-            desktop::tray::refresh(&window.app_handle().clone());
-        }
         "update-current-song" => {
             let song = args.as_array().and_then(|a| a.first()).cloned();
             if let Ok(mut slot) = state.now_playing.lock() {
@@ -523,6 +506,69 @@ async fn ipc_invoke(
 ) -> Result<Value, String> {
     let args = args.unwrap_or(Value::Null);
     let value = match channel.as_str() {
+        "renderer:state" | "renderer:ready" => {
+            if window.label() != MAIN_LABEL {
+                return Err("只有主窗口可以接管播放".into());
+            }
+            let app = window.app_handle().clone();
+            let ready = channel == "renderer:ready";
+            let revision = ipc_util::at(&args, 0)
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            tauri::async_runtime::spawn_blocking(move || -> Result<Value, String> {
+                let _commit = desktop::playback::lock()?;
+                let state = app.state::<AppState>();
+                let mut snapshot = if ready {
+                    // 内核快照已前进（切歌或播完）时 revision 对不上，让渲染层重新读取后再接管。
+                    if !app
+                        .state::<std::sync::Arc<AudioEngine>>()
+                        .claim_renderer(revision)?
+                    {
+                        return Ok(json!({ "ready": false }));
+                    }
+                    json!({ "ready": true, "sleepTimer": desktop::sleep_timer::snapshot() })
+                } else {
+                    webview_ext::set_renderer_ready(false);
+                    renderer_snapshot(&app, &state)
+                };
+                // 接管期间暂存的后台动作与变更，随这次回复一并交给渲染层。
+                snapshot["pendingActions"] = desktop::queue::take_pending_actions();
+                snapshot["favorites"] = desktop::favorite::take_changes(&app);
+                snapshot["history"] = desktop::play_history::take(&app);
+                Ok(snapshot)
+            })
+            .await
+            .map_err(|error| error.to_string())??
+        }
+        "queue:sync" => {
+            desktop::queue::handle_sync(ipc_util::at(&args, 0).unwrap_or(&Value::Null));
+            Value::Null
+        }
+        "sleep-timer:sync" => {
+            desktop::sleep_timer::handle_sync(
+                window.app_handle(),
+                ipc_util::at(&args, 0).unwrap_or(&Value::Null),
+            );
+            desktop::sleep_timer::snapshot()
+        }
+        "sleep-timer:track-changed" => {
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                desktop::sleep_timer::on_background_track_changed(&app)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            desktop::sleep_timer::snapshot()
+        }
+        "sleep-timer:stop" => {
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                desktop::sleep_timer::stop_playback(&app, "定时关闭已触发，已暂停播放")
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            desktop::sleep_timer::snapshot()
+        }
         "is-window-maximized" => json!(window.is_maximized().unwrap_or(false)),
         "is-fullscreen" => json!(window.is_fullscreen().unwrap_or(false)),
         "toggle-fullscreen" => {
@@ -928,4 +974,58 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn settings_patch_preserves_native_fields_and_supports_explicit_clear() {
+        let mut config = json!({"set": {"localMusicDirs": ["D:/Music"], "language": "en", "activeLxMusicApiId": "x"}});
+        patch_settings(
+            &mut config,
+            json!({"language": "zh-CN", "activeLxMusicApiId": null}),
+        );
+        assert_eq!(config["set"]["localMusicDirs"], json!(["D:/Music"]));
+        assert!(config["set"]["activeLxMusicApiId"].is_null());
+    }
+
+    #[test]
+    fn concurrent_config_changes_persist_latest_memory_state() {
+        let path =
+            std::env::temp_dir().join(format!("auralis-config-order-{}.json", std::process::id()));
+        let state = std::sync::Arc::new(AppState {
+            config: Mutex::new(json!({"counter": 0})),
+            config_path: path.clone(),
+            seen_unknown: Mutex::default(),
+            now_playing: Mutex::default(),
+            playing: Mutex::new(false),
+            quitting: AtomicBool::new(false),
+            mini_mode: AtomicBool::new(false),
+            pre_mini: Mutex::default(),
+            last_window_save: Mutex::new(Instant::now()),
+            api_port: 0,
+            app_data_dir: String::new(),
+        });
+        let writers: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        state.mutate_config(|config| {
+                            config["counter"] = json!(config["counter"].as_u64().unwrap() + 1)
+                        });
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(saved, state.config_copy());
+        assert_eq!(saved["counter"], 64);
+    }
 }

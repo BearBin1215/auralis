@@ -21,7 +21,7 @@ const compile = (path) =>
 const serviceCode = compile(servicePath);
 const storeCode = compile(storePath);
 
-function setup({ kernelRate, savedRate = 1, paused = false } = {}) {
+function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHook } = {}) {
   let now = 1000;
   let nextTimer = 0;
   const timers = new Map();
@@ -31,7 +31,7 @@ function setup({ kernelRate, savedRate = 1, paused = false } = {}) {
   let resumeFailure = false;
   const song = {
     id: 1, name: 'test', playMusicUrl: 'local:///test.wav',
-    lyric: { lrcTimeArray: [0] }, backgroundColor: '#000', primaryColor: '#fff'
+    lyric: loadLyrics ? undefined : { lrcTimeArray: [0] }, backgroundColor: '#000', primaryColor: '#fff'
   };
   const audio = kernelRate === undefined
     ? { rate: 1, volume: 0.5 }
@@ -47,6 +47,8 @@ function setup({ kernelRate, savedRate = 1, paused = false } = {}) {
     '@tauri-apps/api/core': {
       invoke: async (command, args) => {
         calls.push({ command, args });
+        const intercepted = invokeHook?.(command, args);
+        if (intercepted !== undefined) return intercepted;
         if (command === 'audio_play') return { durationMs: 120000 };
         if (command === 'audio_resume') {
           if (resumeFailure) throw new Error('输出尚未就绪');
@@ -61,7 +63,7 @@ function setup({ kernelRate, savedRate = 1, paused = false } = {}) {
     '@/../i18n/renderer': { default: { global: { t: (key) => key } } },
     '@/api/music': {},
     '@/hooks/usePlayerHooks': {
-      useLyrics: () => ({ loadLrc: async () => song.lyric }),
+      useLyrics: () => ({ loadLrc: loadLyrics || (async () => song.lyric) }),
       useSongDetail: () => ({ getSongDetail: async (value) => value })
     },
     '@/services/playbackRequestManager': {
@@ -140,6 +142,21 @@ function setup({ kernelRate, savedRate = 1, paused = false } = {}) {
   };
   return { audioService, store, calls, advance, sendKernel, failResume: () => { resumeFailure = true; } };
 }
+
+test('恢复歌词请求完成前已切歌，不覆盖新歌歌词', async () => {
+  let finishLoading;
+  const { store } = setup({
+    kernelRate: 1,
+    loadLyrics: () => new Promise((resolve) => { finishLoading = resolve; })
+  });
+  await store.initializePlayState();
+  const newLyrics = { lrcArray: [{ text: 'new', trText: '' }], lrcTimeArray: [0] };
+  store.playMusic = { id: 2, name: 'new song', lyric: newLyrics };
+  finishLoading({ lrcArray: [{ text: 'old', trText: '' }], lrcTimeArray: [0] });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.equal(store.playMusic.id, 2);
+  assert.deepEqual(store.playMusic.lyric, newLyrics);
+});
 
 test('输出失效时冻结真实进度，恢复事件后继续，不触发重新取址', async () => {
   const { audioService, store, advance, sendKernel, calls } = setup({ kernelRate: 1.5 });
@@ -246,11 +263,82 @@ for (const rate of [1, 1.5]) {
     assert.equal(audioService.getPlaybackRate(), rate);
     assert.equal(audioService.isActuallyPlaying(), true);
     assert.ok(calls.some(({ command }) => command === 'audio_play'));
-    const rateCalls = () => calls.filter(({ command }) => command === 'audio_set_rate');
-    assert.equal(rateCalls().length, rate === 1 ? 0 : 1);
-    if (rate !== 1) assert.equal(rateCalls()[0].args.rate, rate);
+    assert.equal(calls.find(({ command }) => command === 'audio_play').args.options.rate, rate);
+    assert.equal(calls.filter(({ command }) => command === 'audio_set_rate').length, 0);
     const count = calls.length;
     await advance(3000);
     assert.equal(calls.length, count, '加载完成后不应再次设置音频参数');
   });
 }
+
+test('旧加载晚返回不会暂停或覆盖已开始的新歌，播放参数只提交一次', async () => {
+  let release;
+  const { audioService, calls } = setup({ invokeHook: (command, args) => {
+    if (command === 'audio_play' && args.url === 'A') return new Promise((resolve) => { release = resolve; });
+  } });
+  const old = audioService.play('A', { id: 1 }, false).catch(() => null);
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  const sound = await audioService.play('B', { id: 2 }, true);
+  release({ durationMs: 1000 });
+  await old;
+  assert.equal(audioService.getCurrentSound(), sound);
+  assert.equal(audioService.getCurrentTrack().id, 2);
+  assert.equal(audioService.isKernelPlaying(), true);
+  assert.equal(calls.filter(({ command }) => command === 'audio_pause').length, 0);
+  assert.equal(calls.find(({ command, args }) => command === 'audio_play' && args.url === 'A').args.options.paused, true);
+});
+
+test('已卸载的旧 sound 不能暂停、停止、调音量或改变新歌倍速', async () => {
+  const { audioService, calls } = setup();
+  const old = await audioService.play('A', { id: 1 });
+  const current = await audioService.play('B', { id: 2 });
+  calls.length = 0;
+  old.pause(); old.play(); old.stop(); old.unload(); old.volume(0.1); old.rate(2);
+  assert.equal(calls.length, 0);
+  assert.equal(audioService.getCurrentSound(), current);
+  assert.equal(audioService.isKernelPlaying(), true);
+});
+
+test('停止会使尚未返回的播放请求失效', async () => {
+  let release;
+  const { audioService } = setup({ invokeHook: (command) => {
+    if (command === 'audio_play') return new Promise((resolve) => { release = resolve; });
+  } });
+  const pending = audioService.play('A', { id: 1 }).catch(() => null);
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  audioService.stop();
+  release({ durationMs: 1000 });
+  await pending;
+  assert.equal(audioService.getCurrentSound(), null);
+  assert.equal(audioService.isKernelPlaying(), false);
+});
+
+test('挂起后接管后台新歌曲，同时恢复进度、音量与倍速，不发送播放命令', async () => {
+  const { audioService, store, calls } = setup({ kernelRate: 1 });
+  await store.initializePlayState();
+  audioService.setRendererActive(false);
+  calls.length = 0;
+  audioService.adoptSnapshot({ url: 'B', positionSecs: 43, durationSecs: 100, rate: 1.5, volume: 0.2, playing: true }, { id: 2 });
+  audioService.setRendererActive(true);
+  assert.equal(audioService.getCurrentTrack().id, 2);
+  assert.equal(audioService.getCurrentPosition(), 43);
+  assert.equal(audioService.getPlaybackRate(), 1.5);
+  assert.equal(audioService.getVolumeValue(), 0.2);
+  assert.equal(calls.length, 0);
+});
+
+test('接管交接期间的前台播完事件延后处理，后台已处理的事件不重复推进', async () => {
+  const { audioService, store, sendKernel } = setup({ kernelRate: 1 });
+  await store.initializePlayState();
+  let ended = 0;
+  audioService.on('end', () => ended++);
+  audioService.setRendererActive(false);
+  sendKernel({ type: 'end', rendererOwned: false });
+  audioService.setRendererActive(true);
+  assert.equal(ended, 0);
+  audioService.setRendererActive(false);
+  sendKernel({ type: 'end', rendererOwned: true });
+  assert.equal(ended, 0);
+  audioService.setRendererActive(true);
+  assert.equal(ended, 1);
+});

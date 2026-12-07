@@ -66,11 +66,8 @@ fn remember_library_dir(state: &AppState, dir: Option<&str>) {
     let Some(dir) = dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
         return;
     };
-    let changed = {
-        let Ok(mut slot) = state.config.lock() else {
-            return;
-        };
-        let Some(set) = slot.get_mut("set").and_then(Value::as_object_mut) else {
+    state.mutate_config(|config| {
+        let Some(set) = config.get_mut("set").and_then(Value::as_object_mut) else {
             return;
         };
         let entry = set
@@ -79,22 +76,10 @@ fn remember_library_dir(state: &AppState, dir: Option<&str>) {
         let Some(list) = entry.as_array_mut() else {
             return;
         };
-        if list.iter().any(|item| item.as_str() == Some(dir)) {
-            false
-        } else {
+        if !list.iter().any(|item| item.as_str() == Some(dir)) {
             list.push(Value::String(dir.to_string()));
-            true
         }
-    };
-    if !changed {
-        return;
-    }
-    let snapshot = state.config.lock().map(|config| config.clone()).ok();
-    if let Some(snapshot) = snapshot {
-        if let Err(err) = crate::bootstrap::write_atomic(&state.config_path, &snapshot) {
-            eprintln!("[media] 记录曲库目录失败: {err}");
-        }
-    }
+    });
 }
 
 /// 处理 `ipcRenderer.invoke` 类通道；返回 `Some` 表示已处理。

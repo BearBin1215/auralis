@@ -13,17 +13,18 @@
 
 ## 2. 播放适配
 
-- `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断。
+- `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断；初始音量、倍速、EQ 与暂停态随播放命令一并提交，已失效的请求与旧音频对象不再干扰当前歌曲。
 - 输出设备恢复统一由 Rust 内核处理；前端同步 `audio-output-changed` 的实际选择，按 `recoveringOutput` 冻结失效输出的进度，避免设备恢复失败时重新取址或跳歌。窗口恢复沿用内核倍速，不再延迟重设。
-- `hooks/MusicHook.ts`：切歌、歌词推送与媒体会话元数据改为读取内核状态；内核数据缺失的字段按可选值处理。
-- `views/lyric/index.vue`：歌词窗自己轮询内核进度（`lrcTimeArray` 按秒比较），主窗口销毁后仍继续滚动；主界面不在时按 `lyric:state` 的当前曲目自行取词（后台打开歌词窗、后台切歌都能加载）。
+- `hooks/MusicHook.ts`：切歌、歌词推送与媒体会话元数据改为读取内核状态；内核数据缺失的字段按可选值处理。统一监听歌曲与歌词回填，解析完成且属于实际播放歌曲后才推送；主窗口重建期间保留桌面歌词已有内容，避免被「暂无歌词」或本地旧歌的歌词覆盖而闪烁。
+- `views/lyric/index.vue`：歌词窗订阅内核进度事件，初次读取快照并按倍速插值（`lrcTimeArray` 按秒比较），主窗口销毁后仍继续滚动；停播时保留已有歌词位置，避免零进度使歌词跳回首行；主界面不在时按 `lyric:state` 的当前曲目自行取词（后台打开歌词窗、后台切歌都能加载）。
 - `services/lyricLoader.ts`（新增）：歌词取用与解析（磁盘缓存 / 本地 API、逐字歌词、翻译行对齐），主窗口 `loadLrc` 与桌面歌词窗共用，避免两套解析规则走样。
-- `services/queueMirror.ts`：把队列/索引/音质/cookie/播放模式/私人 FM 标记同步给 Rust，供托盘与后台连播使用；镜像队列时保留未过期的在线播放地址（自定义 API / 外挂直链 / 缓存地址）并同步 `sources`（已启用外挂音源），供后台切歌兜底解析。
-- `store/modules/sleepTimer.ts`：设置/取消/曲数变化时把定时状态同步给 Rust（`sleep-timer:sync`），界面不在时由 Rust 到点暂停。
+- `services/queueMirror.ts`：把队列/索引/音质/cookie/播放模式/私人 FM 标记同步给 Rust，列表未变时只发轻量字段；发送串行化，收到成功回复才记录已同步内容。镜像队列时保留未过期的在线播放地址（自定义 API / 外挂直链 / 缓存地址）并同步 `sources`（已启用外挂音源），供后台切歌兜底解析。
+- `store/modules/sleepTimer.ts`：用户修改定时时通过 `sleep-timer:sync` 提交，Rust 统一执行到期暂停与曲数递减，通过 `sleep-timer:state` 同步结果；恢复窗口读取原生状态，避免重新启用已完成的定时器。
 - `services/favoriteMirror.ts`（新增）：收藏集合与登录态同步给 Rust；界面重建时取回后台收藏变更。
 - `services/backgroundHistory.ts`（新增）：把后台切歌期间记下的歌曲合并进本地听歌历史。
-- `App.vue`：启动时合并后台收藏变更与后台播放记录、同步持久化的定时关闭；桌面歌词窗忽略迷你模式事件（否则歌词页会被导航到迷你播放器）。
+- `App.vue`：启动或恢复时先暂停镜像与界面操作，通过 `renderer:state` / `renderer:ready` 接管最新播放快照，合并后台收藏、播放记录与暂存动作，再恢复同步；桌面歌词窗忽略迷你模式事件（否则歌词页会被导航到迷你播放器）。
 - `store/modules/playerCore.ts`：`isFmPlaying` 加入持久化，界面重建后后台仍能识别正在播放私人 FM。
+- `store/modules/settings.ts`：初始化不回写整份配置，保存时只提交变化字段；Rust 合并这些字段，保留原生端新增的曲库目录等配置。
 
 ## 3. 桌面与窗口
 
@@ -44,7 +45,7 @@
 
 ## 5. Tauri 兼容层
 
-- `src-tauri/assets/preload_shim.js`：把 Electron 的 `ipcRenderer`（send/invoke/on/sendSync）映射到 Tauri 命令与事件；统一注入用户配置与 `__AMP_BOOTSTRAP__` 启动快照（内核状态与队列快照，机制见 [architecture.md](architecture.md)「关键数据流 · 窗口重建」）；失败时把错误抛出（脱敏后上报），不再静默返回 null。
+- `src-tauri/assets/preload_shim.js`：把 Electron 的 `ipcRenderer`（send/invoke/on/sendSync）映射到 Tauri 命令与事件；同一通道共用监听、限定当前窗口，处理异步注册期间的取消并提供 `ready()` 等待注册完成。统一注入用户配置与 `__AMP_BOOTSTRAP__` 启动快照（内核状态与队列快照，机制见 [architecture.md](architecture.md)「关键数据流 · 窗口重建」）；失败时把错误抛出（脱敏后上报），不再静默返回 null。
 
 ## 6. 依赖升级适配
 

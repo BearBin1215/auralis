@@ -38,11 +38,12 @@ type KernelAudioEvent =
       durationSecs: number;
       recoveringOutput?: boolean;
     }
-  | { type: 'end' }
-  | { type: 'error'; message: string };
+  | { type: 'end'; rendererOwned?: boolean }
+  | { type: 'error'; message: string; rendererOwned?: boolean };
 
 /** 启动时 Rust 注入的内核快照（窗口被后台策略销毁后重建时用来接管播放）。 */
 interface BootstrapAudio {
+  revision?: number;
   playing?: boolean;
   paused?: boolean;
   positionSecs?: number;
@@ -126,11 +127,11 @@ class KernelAmpSound implements AmpSound {
   }
 
   public play(): void {
-    this.service.resume();
+    if (this.service.getCurrentSound() === this) this.service.resume();
   }
 
   public pause(): void {
-    this.service.pause();
+    if (this.service.getCurrentSound() === this) this.service.pause();
   }
 
   public stop(): void {
@@ -145,18 +146,21 @@ class KernelAmpSound implements AmpSound {
     if (v === undefined) {
       return this.service.getVolumeValue();
     }
-    this.service.setVolume(v);
+    if (this.service.getCurrentSound() === this) this.service.setVolume(v);
     return this.service.getVolumeValue();
   }
 
   public rate(r?: number): void {
-    if (r !== undefined) {
+    if (r !== undefined && this.service.getCurrentSound() === this) {
       this.service.setPlaybackRate(r);
     }
   }
 }
 
 class AudioService {
+  private rendererActive = !(window as any).__TAURI_INTERNALS__;
+  private pendingEnd = false;
+  public readonly kernelListenerReady: Promise<void>;
   private currentSound: KernelAmpSound | null = null;
 
   private currentTrack: SongResult | null = null;
@@ -264,7 +268,7 @@ class AudioService {
     if (typeof kernelVolume === 'number') {
       this.volumeValue = Math.max(0, Math.min(1, kernelVolume));
       localStorage.setItem('volume', this.volumeValue.toString());
-    } else {
+    } else if (!(window.location?.hash || '').includes('/lyric')) {
       invoke('audio_set_volume', { volume: this.volumeValue }).catch((error) => {
         console.warn('初始化内核音量失败:', error);
       });
@@ -279,7 +283,7 @@ class AudioService {
     });
 
     // 订阅内核事件（进度 / 状态 / 结束 / 错误）
-    this.initKernelEventListener();
+    this.kernelListenerReady = this.initKernelEventListener();
   }
 
   // ==================== 内核事件 ====================
@@ -307,16 +311,20 @@ class AudioService {
           event.positionSecs,
           event.durationSecs,
           event.playing,
-          !this.transitioning
+          this.rendererActive && !this.transitioning
         );
         break;
       }
       case 'end': {
+        if (event.rendererOwned === false) return;
+        if (!this.rendererActive) { this.pendingEnd = true; return; }
         if (this.transitioning) return;
         this.handleKernelEnd();
         break;
       }
       case 'error': {
+        if (event.rendererOwned === false) return;
+        if (!this.rendererActive) return;
         if (this.transitioning) return;
         const message = typeof event.message === 'string' ? event.message : String(event.message);
         console.error('音频内核报错:', message);
@@ -330,6 +338,50 @@ class AudioService {
       default:
         break;
     }
+  }
+
+  public setRendererActive(active: boolean) {
+    this.rendererActive = active;
+    if (active && this.pendingEnd) {
+      this.pendingEnd = false;
+      this.handleKernelEnd();
+    }
+  }
+
+  public async continueTrackEnd() {
+    await Promise.all((this.callbacks.end || []).map((callback) => callback()));
+  }
+
+  // AMP-PATCH: 窗口恢复或 resume 时直接接管最新快照，不重新启动解码链。
+  public adoptSnapshot(audio: BootstrapAudio, track: SongResult): AmpSound | null {
+    this.cancelPendingPlay();
+    const boot = readBootstrap();
+    boot.audio = audio;
+    boot.nowPlaying = { ...track };
+    this.adoptChecked = false;
+    this.pendingEnd = false;
+    this.playbackRate = audio.rate || 1;
+    if (typeof audio.volume === 'number') this.volumeValue = audio.volume;
+    if (!audio.url) {
+      if (this.currentSound) this.currentSound.stateValue = 'unloaded';
+      this.currentSound = null;
+      this.currentTrack = track;
+      this.kernelPlaying = false;
+      this.transitioning = false;
+      this.loading = false;
+      this.durationSecs = audio.durationSecs || 0;
+      this.basePositionSecs = audio.positionSecs || 0;
+      return null;
+    }
+    return this.tryAdoptKernel(track);
+  }
+
+  private cancelPendingPlay() {
+    ++this.playSequence;
+    ++this.seekRequestId;
+    const reject = this.pendingPlayReject;
+    this.pendingPlayReject = null;
+    reject?.(new Error('操作锁激活：播放请求已失效'));
   }
 
   /**
@@ -396,7 +448,7 @@ class AudioService {
       navigator.mediaSession.playbackState = 'none';
     }
 
-    this.emit('end');
+    void this.continueTrackEnd().catch((error) => console.error('处理播完事件失败:', error));
   }
 
   private initMediaSession() {
@@ -797,6 +849,7 @@ class AudioService {
 
     const maxRetries = 1;
     const sequence = ++this.playSequence;
+    ++this.seekRequestId;
 
     const playPromise = new Promise<AmpSound>((resolve, reject) => {
       let retryCount = 0;
@@ -857,7 +910,12 @@ class AudioService {
           this.durationSecs = fallbackDuration;
           this.pendingPlayReject = reject;
 
-          const args: { url: string; startSecs?: number } = { url };
+          // AMP-PATCH: 初始音量、倍速、EQ 与暂停态随播放命令一起提交，不再在加载完成后补发。
+          const { lyric: _lyric, song: _song, ...metadata } = track;
+          const args = { url, startSecs: targetPosition, track: metadata, options: {
+            paused: !isPlay, volume: this.volumeValue, rate: this.playbackRate,
+            eqEnabled: !this.bypass, eqGains: this.getEQGains()
+          } };
           if (targetPosition > 0) {
             args.startSecs = targetPosition;
           }
@@ -878,20 +936,6 @@ class AudioService {
           this.lastLocalSeekTimestamp = performance.now();
           this.retryCount = 0;
 
-          // 补发当前 EQ / 音量 / 播放速率
-          this.applyEQ();
-          try {
-            await invoke('audio_set_volume', { volume: this.volumeValue });
-          } catch (error) {
-            console.warn('下发音量失败:', error);
-          }
-          if (this.playbackRate !== 1) {
-            try {
-              await invoke('audio_set_rate', { rate: this.playbackRate });
-            } catch (error) {
-              console.warn('下发播放速率失败:', error);
-            }
-          }
 
           // 更新 MediaSession
           this.updateMediaSessionMetadata(track);
@@ -908,17 +952,18 @@ class AudioService {
             this.emit('play');
             resolve(newSound);
           } else {
-            try {
-              await invoke('audio_pause');
-            } catch (error) {
-              console.warn('audioService: 加载后暂停失败:', error);
-            }
             this.kernelPlaying = false;
             finalize();
             resolve(newSound);
           }
         } catch (error) {
           if (abortIfStale()) return;
+          if (String(error).includes('播放请求已失效')) {
+            this.kernelPlaying = false;
+            finalize();
+            reject(error);
+            return;
+          }
 
           console.error('Audio load error:', error);
           this.emit('loaderror', { track, error });
@@ -949,7 +994,7 @@ class AudioService {
 
     return playPromise.finally(() => {
       // 无论成功或失败都解除操作锁
-      this.releaseOperationLock();
+      if (sequence === this.playSequence) this.releaseOperationLock();
     });
   }
 
@@ -971,6 +1016,7 @@ class AudioService {
   }
 
   private async resumeKernelPlayback(): Promise<void> {
+    const sequence = this.playSequence;
     this.resumePending = true;
     try {
       const state = await invoke<BootstrapAudio>('audio_resume').catch(async (error) => {
@@ -978,7 +1024,7 @@ class AudioService {
         // 失败回复与恢复事件可能交错，重新读取内核实际状态。
         return invoke<BootstrapAudio>('audio_status').catch(() => null);
       });
-      if (!state) return;
+      if (!state || sequence !== this.playSequence) return;
 
       this.recoveringOutput = state.recoveringOutput === true;
       this.updateFromKernel(
@@ -993,6 +1039,7 @@ class AudioService {
   }
 
   public stop() {
+    this.cancelPendingPlay();
     // 强制重置操作锁并继续执行
     this.forceResetOperationLock();
 
@@ -1023,6 +1070,8 @@ class AudioService {
 
   /** AmpSound.stop() 的实现入口：停止当前内核播放，但保留 sound 引用（与旧实现一致） */
   public stopSound(sound: KernelAmpSound): void {
+    if (this.currentSound !== sound) { sound.stateValue = 'unloaded'; return; }
+    this.cancelPendingPlay();
     this.forceResetOperationLock();
 
     if (sound.stateValue !== 'unloaded') {

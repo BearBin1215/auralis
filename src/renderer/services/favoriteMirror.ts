@@ -21,9 +21,15 @@ interface FavoriteChange {
 }
 
 let started = false;
+let paused = false;
+export const pauseFavoriteMirror = (value: boolean) => {
+  paused = value;
+  if (!value && started) syncFavorites();
+};
 
 /** 把当前收藏列表与登录态同步给 Rust。 */
 const syncFavorites = () => {
+  if (paused) return;
   const electron = (window as any).electron;
   if (!electron?.ipcRenderer) return;
   const store = useFavoriteStore();
@@ -56,13 +62,13 @@ export const initFavoriteMirror = () => {
  * 直接改本地列表而不调 `addToFavorite`：Rust 已经把 `/like` 调过了，这里再调一次
  * 只会重复请求；改完由上面的 watch 重新同步给 Rust。
  */
-export const applyBackgroundFavorites = async () => {
+export const applyBackgroundFavorites = async (pending?: FavoriteChange[]) => {
   if (!isElectron) return;
   const electron = (window as any).electron;
   if (!electron?.ipcRenderer) return;
 
   try {
-    const changes = (await electron.ipcRenderer.invoke('favorite:take-changes')) as
+    const changes = (pending ?? await electron.ipcRenderer.invoke('favorite:take-changes')) as
       | FavoriteChange[]
       | null;
     if (!Array.isArray(changes) || changes.length === 0) return;

@@ -12,6 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// `get_webview_window().is_some()` 分不清「JS 在跑」和「JS 被冻结」；而托盘、
 /// 系统媒体键和后台连播的判断分散在别的线程里，拿不到窗口的挂起状态，只能读这里。
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// 进程级「渲染层已接管播放」标志：主窗口调 `renderer:ready` 接管成功后置位，
+/// 建窗、挂起、销毁时清回 false。
+static RENDERER_READY: AtomicBool = AtomicBool::new(false);
+
+/// 写入渲染层接管状态。接管成功前由 Rust 后台队列继续推进播放。
+pub fn set_renderer_ready(ready: bool) {
+    RENDERER_READY.store(ready, Ordering::SeqCst);
+}
 
 /// 渲染层是否已被挂起（JS 冻结，收不到 IPC 与 `ipc:*` 事件）。
 pub fn is_suspended() -> bool {
@@ -23,13 +31,17 @@ pub fn set_suspended(suspended: bool) {
     SUSPENDED.store(suspended, Ordering::SeqCst);
 }
 
-/// 渲染层现在能不能接动作：窗口还在，且 WebView 没有被挂起。
+/// 渲染层现在能不能接动作：窗口还在、WebView 没被挂起，且主窗口已完成接管。
 ///
 /// 为什么不能只看窗口：suspend 模式保留窗口但冻结 JS，把托盘动作 emit 进去
 /// 没人接，用户看到的就是「点了没反应」；后台连播也会误以为渲染层会自己推进。
+/// 为什么还要看接管：窗口重建后 JS 要先读完快照才能响应动作，这期间仍由 Rust
+/// 后台队列推进；`renderer:ready` 确认接管成功后，推进权才交回渲染层。
 pub fn renderer_available(app: &tauri::AppHandle) -> bool {
     use tauri::Manager;
-    app.get_webview_window(crate::MAIN_LABEL).is_some() && !is_suspended()
+    RENDERER_READY.load(Ordering::SeqCst)
+        && app.get_webview_window(crate::MAIN_LABEL).is_some()
+        && !is_suspended()
 }
 
 #[cfg(windows)]
@@ -43,7 +55,12 @@ pub fn try_suspend(window: &tauri::WebviewWindow) -> bool {
     let called = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&called);
 
+    let suspend_window = window.clone();
     let result = window.with_webview(move |webview| unsafe {
+        if suspend_window.is_visible().unwrap_or(false) {
+            return;
+        }
+        set_renderer_ready(false);
         println!("[webview] 进入挂起流程");
         let controller = webview.controller();
         // TrySuspend 的前提是 WebView 不可见；hide() 不一定同步到控制器，这里显式设一次。
@@ -65,7 +82,8 @@ pub fn try_suspend(window: &tauri::WebviewWindow) -> bool {
                 return;
             }
         };
-        let handler = TrySuspendCompletedHandler::create(Box::new(|error_code, suspended| {
+        let callback_window = suspend_window.clone();
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |error_code, suspended| {
             error_code?;
             println!("[webview] 挂起完成 suspended={suspended:?}");
             // 以完成回调的结果为准写标志：TrySuspend 发起成功但最终没挂起（suspended=false，
@@ -74,6 +92,11 @@ pub fn try_suspend(window: &tauri::WebviewWindow) -> bool {
             // 挂起是异步的，回调在主线程稍后执行，所以标志只能在这里写，
             // 不能放在 with_webview 返回之后（从后台线程调用时那里还是排队状态）。
             SUSPENDED.store(suspended, Ordering::SeqCst);
+            if callback_window.is_visible().unwrap_or(false) {
+                resume(&callback_window);
+                use tauri::Emitter;
+                let _ = callback_window.emit("ipc:renderer-resume", ());
+            }
             Ok(())
         }));
         match core3.TrySuspend(&handler) {

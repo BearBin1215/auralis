@@ -124,13 +124,26 @@
   /* ------------------------------------------------------------------ */
 
   const channelListeners = new Map(); // channel -> Set<callback>
-  const channelUnlisten = new Map(); // channel -> unlisten fn
+  const channelRegistrations = new Map(); // channel -> pending or active registration
+
+  function disposeRegistration(channel, registration) {
+    registration.cancelled = true;
+    if (channelRegistrations.get(channel) === registration) channelRegistrations.delete(channel);
+    if (registration.eventId !== undefined) {
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener('ipc:' + channel, registration.eventId);
+      void invoke('plugin:event|unlisten', { event: 'ipc:' + channel, eventId: registration.eventId });
+    }
+    T.unregisterCallback?.(registration.handlerId);
+  }
 
   function ensureEventChannel(channel) {
-    if (!hasTauri || channelUnlisten.has(channel)) return;
+    if (!hasTauri || channelRegistrations.has(channel)) return;
+    const registration = { cancelled: false };
+    channelRegistrations.set(channel, registration);
     let handlerId = null;
     try {
       handlerId = T.transformCallback(function (evt) {
+        if (registration.cancelled) return;
         const payload = evt && Object.prototype.hasOwnProperty.call(evt, 'payload') ? evt.payload : evt;
         const set = channelListeners.get(channel);
         if (!set) return;
@@ -145,21 +158,25 @@
         });
       }, false);
     } catch (err) {
+      channelRegistrations.delete(channel);
       console.warn('[amp-shim] transformCallback 不可用:', err);
       return;
     }
 
-    invoke('plugin:event|listen', {
+    registration.handlerId = handlerId;
+    registration.ready = rawInvoke('plugin:event|listen', {
       event: 'ipc:' + channel,
-      target: { kind: 'Any' },
+      target: { kind: 'WebviewWindow', label: currentWindowLabel },
       handler: handlerId
     })
       .then((eventId) => {
-        channelUnlisten.set(channel, function () {
-          invoke('plugin:event|unlisten', { event: 'ipc:' + channel, eventId: eventId });
-        });
+        registration.eventId = eventId;
+        if (registration.cancelled) disposeRegistration(channel, registration);
       })
-      .catch((err) => console.warn('[amp-shim] listen failed:', channel, err));
+      .catch((err) => {
+        disposeRegistration(channel, registration);
+        console.warn('[amp-shim] listen failed:', channel, describeError(err));
+      });
   }
 
   function onChannel(channel, callback) {
@@ -175,27 +192,20 @@
     set.delete(callback);
     if (set.size === 0) {
       channelListeners.delete(channel);
-      const unlisten = channelUnlisten.get(channel);
-      if (unlisten) {
-        channelUnlisten.delete(channel);
-        unlisten();
-      }
+      const registration = channelRegistrations.get(channel);
+      if (registration) disposeRegistration(channel, registration);
     }
   }
 
   function removeAllChannelListeners(channel) {
     if (channel) {
       channelListeners.delete(channel);
-      const unlisten = channelUnlisten.get(channel);
-      if (unlisten) {
-        channelUnlisten.delete(channel);
-        unlisten();
-      }
+      const registration = channelRegistrations.get(channel);
+      if (registration) disposeRegistration(channel, registration);
       return;
     }
     channelListeners.clear();
-    channelUnlisten.forEach((fn) => fn());
-    channelUnlisten.clear();
+    channelRegistrations.forEach((registration, name) => disposeRegistration(name, registration));
   }
 
   /* ------------------------------------------------------------------ */
@@ -345,6 +355,8 @@
   /* ------------------------------------------------------------------ */
 
   const ipcRenderer = {
+    // 接管前等待各通道的原生订阅完成，避免接管早于动作监听。
+    ready: () => Promise.all([...channelRegistrations.values()].map((entry) => entry.ready)),
     send: (channel, ...args) => send(channel, ...args),
     sendSync: (channel, ...args) => sendSync(channel, ...args),
     invoke: (channel, ...args) => invokeChannel(channel, ...args),

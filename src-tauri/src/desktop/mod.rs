@@ -1,6 +1,7 @@
 pub mod favorite;
 pub mod lyric;
 pub mod play_history;
+pub mod playback;
 pub mod queue;
 pub mod shortcuts;
 pub mod sleep_timer;
@@ -24,7 +25,7 @@ use crate::audio::AudioEngine;
 pub fn dispatch_action(app: &AppHandle, action: &str) {
     // 注意不能只判窗口是否存在：suspend 模式保留窗口但挂起渲染，必须一起看挂起标志。
     if crate::webview_ext::renderer_available(app) {
-        if let Err(err) = app.emit("ipc:global-shortcut", json!(action)) {
+        if let Err(err) = app.emit_to(crate::MAIN_LABEL, "ipc:global-shortcut", json!(action)) {
             eprintln!("[desktop] 发送快捷键动作失败: {err}");
         }
         return;

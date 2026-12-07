@@ -60,7 +60,8 @@ export const usePlayerCoreStore = defineStore(
     const setIsPlay = (value: boolean) => {
       isPlay.value = value;
       play.value = value;
-      window.electron?.ipcRenderer.send('update-play-state', value);
+      // AMP-PATCH: Tauri 的托盘播放态由内核维护，不再把渲染层状态回传给原生覆盖。
+      if (!(window as any).__TAURI_INTERNALS__) window.electron?.ipcRenderer.send('update-play-state', value);
     };
 
     /**
@@ -408,6 +409,8 @@ export const usePlayerCoreStore = defineStore(
       }
 
       try {
+        const requestedSong = playMusic.value;
+        const requestedUrl = playMusicUrl.value;
         const shouldPlay = play.value;
         console.log('播放音频，当前播放状态:', shouldPlay ? '播放' : '暂停');
 
@@ -431,14 +434,14 @@ export const usePlayerCoreStore = defineStore(
         let sound: PreloadedTrack;
         try {
           // 先尝试消耗预加载的 sound
-          const preloadedSound = preloadService.consume(playMusic.value.id);
+          const preloadedSound = preloadService.consume(requestedSong.id);
           if (preloadedSound && preloadedSound.state() === 'loaded') {
             console.log(`[playAudio] 使用预加载的音频: ${playMusic.value.name}`);
             sound = preloadedSound;
           } else {
             // 没有预加载或预加载状态不正常，需要加载
             console.log(`[playAudio] 没有预加载，开始加载: ${playMusic.value.name}`);
-            sound = await preloadService.load(playMusic.value);
+            sound = await preloadService.load(requestedSong);
           }
         } catch (error) {
           console.error('PreloadService 加载失败:', error);
@@ -447,10 +450,11 @@ export const usePlayerCoreStore = defineStore(
           throw error;
         }
 
+        if ((requestId && !playbackRequestManager.isRequestValid(requestId)) || playMusic.value !== requestedSong) return null;
         // 播放新音频，传入已加载的 sound 实例
         const newSound = await audioService.play(
-          playMusicUrl.value,
-          playMusic.value,
+          requestedUrl,
+          requestedSong,
           shouldPlay,
           initialPosition || 0,
           sound
@@ -479,8 +483,13 @@ export const usePlayerCoreStore = defineStore(
         return newSound;
       } catch (error) {
         console.error('播放音频失败:', error);
+        if (requestId && !playbackRequestManager.isRequestValid(requestId)) return null;
 
         const errorMsg = error instanceof Error ? error.message : String(error);
+        if (errorMsg.includes('播放请求已失效')) {
+          setIsPlay(false);
+          return null;
+        }
 
         // 操作锁错误不应该停止播放状态，只需要重试
         if (errorMsg.includes('操作锁激活')) {
@@ -616,7 +625,7 @@ export const usePlayerCoreStore = defineStore(
      *   `__AMP_BOOTSTRAP__.queue` / `audio` / `nowPlaying` 才是真相。此时以 Rust 的队列
      *   索引为准恢复，并直接接管仍在播放的内核（不重新 audio_play），避免把后台切到的歌顶掉。
      */
-    const initializePlayState = async () => {
+    const initializePlayState = async (resume = false) => {
       const { useSettingsStore } = await import('./settings');
       const settingStore = useSettingsStore();
 
@@ -636,7 +645,7 @@ export const usePlayerCoreStore = defineStore(
       // 窗口重建时沿用内核倍速；冷启动则在加载音频前恢复保存的倍速。
       // 不再延迟重设，避免接管播放后又拆掉正在输出的解码链。
       if (hasKernelTrack) {
-        playbackRate.value = audioService.getPlaybackRate();
+        playbackRate.value = kernelAudio.rate || 1;
       } else {
         audioService.setPlaybackRate(playbackRate.value);
       }
@@ -655,11 +664,13 @@ export const usePlayerCoreStore = defineStore(
           const playlistStore = usePlaylistStore();
           const sameList =
             playlistStore.playList?.length === queueSongs.length &&
-            String(playlistStore.playList?.[index]?.id) === String(targetSong?.id);
+            queueSongs.every((song, position) => String(playlistStore.playList[position]?.id) === String(song.id));
           if (!sameList) {
             playlistStore.playList = queueSongs;
           }
           playlistStore.playListIndex = index;
+          if (typeof queueSnapshot.mode === 'number') playlistStore.playMode = queueSnapshot.mode;
+          if (typeof queueSnapshot.isFm === 'boolean') isFmPlaying.value = queueSnapshot.isFm;
         } catch (error) {
           console.warn('按 Rust 队列恢复播放列表失败:', error);
         }
@@ -667,14 +678,10 @@ export const usePlayerCoreStore = defineStore(
 
       // 内核正在放的这首就是要恢复的目标：绕过 handlePlayMusic，直接接管内核。
       // handlePlayMusic 会重新解析 URL 并 audio_play 从 0 解码，把后台播放顶掉。
-      const adoptKernel =
-        hasKernelTrack &&
-        !!kernelSong &&
-        kernelSong.id !== undefined &&
-        (!targetSong || String(targetSong.id) === String(kernelSong.id));
+      const adoptKernel = hasKernelTrack && !!kernelSong && kernelSong.id !== undefined;
 
       if (adoptKernel && kernelSong) {
-        const song = { ...(targetSong || kernelSong) } as SongResult;
+        const song = { ...(String(targetSong?.id) === String(kernelSong.id) ? targetSong : kernelSong) } as SongResult;
         if (!song.playMusicUrl) {
           song.playMusicUrl = kernelAudio.url;
         }
@@ -685,8 +692,9 @@ export const usePlayerCoreStore = defineStore(
         document.title = 'Auralis - ' + (song.name || '');
 
         try {
-          // audioService 内部会识别「内核在播同一首」并接管，不会重启解码链。
-          const sound = (await audioService.play(kernelAudio.url, song, kernelPlaying)) as any;
+          // 直接按内核快照接管，不重新 audio_play：重启解码链会把后台播放顶掉。
+          const sound = audioService.adoptSnapshot(kernelAudio, song);
+          volume.value = audioService.getVolumeValue();
           if (sound) {
             window.dispatchEvent(
               new CustomEvent('audio-ready', {
@@ -706,16 +714,20 @@ export const usePlayerCoreStore = defineStore(
             try {
               const { loadLrc } = useLyrics();
               const lyrics = await loadLrc(song.id);
-              if (lyrics) {
+              if (lyrics && playMusic.value.id === song.id) {
                 playMusic.value.lyric = lyrics;
-                const { reloadLyricsForCurrentSong } = await import('@/hooks/MusicHook');
-                await reloadLyricsForCurrentSong();
               }
             } catch (error) {
               console.warn('恢复歌词失败（不影响播放）:', error);
             }
           })();
         }
+      } else if (resume) {
+        const song = kernelSong || targetSong || playMusic.value;
+        playMusic.value = song;
+        playMusicUrl.value = '';
+        audioService.adoptSnapshot(kernelAudio, song);
+        setIsPlay(false);
       } else {
         // 冷启动 / 内核没有在放东西：原来的恢复逻辑。
         const restoreSong =

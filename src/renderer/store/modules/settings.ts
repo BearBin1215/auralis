@@ -1,4 +1,4 @@
-import { cloneDeep, isArray, mergeWith } from 'lodash';
+import { cloneDeep, isArray, isEqual, mergeWith } from 'lodash';
 import { defineStore } from 'pinia';
 import { ref, watch } from 'vue';
 
@@ -35,9 +35,14 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 先声明 setData ref 但不初始化
   const setData = ref<any>({});
+  let savedData: Record<string, unknown> = {};
 
   // 先定义 setSetData 函数
   const setSetData = (data: any) => {
+    // AMP-PATCH: 设置页可能传来整份设置，只提交实际改动的字段。
+    const patch = Object.fromEntries(Object.entries(data).filter(([key, value]) =>
+      !isEqual(savedData[key], value)));
+    if (Object.keys(patch).length === 0) return;
     // 合并现有设置和新设置
     const mergedData = {
       ...setData.value,
@@ -45,11 +50,13 @@ export const useSettingsStore = defineStore('settings', () => {
     };
 
     if (isElectron) {
-      window.electron.ipcRenderer.send('set-store-value', 'set', cloneDeep(mergedData));
+      // AMP-PATCH: 只提交本次变更，保留 Rust 新记下的曲库目录等字段。
+      window.electron.ipcRenderer.send('set-store-value', 'set', cloneDeep(patch));
     } else {
       localStorage.setItem('appSettings', JSON.stringify(cloneDeep(mergedData)));
     }
     setData.value = cloneDeep(mergedData);
+    savedData = cloneDeep(mergedData);
   };
 
   // 初始化时先从存储中读取设置
@@ -71,12 +78,13 @@ export const useSettingsStore = defineStore('settings', () => {
     const mergedSettings = mergeWith({}, setDataDefault, savedSettings, customizer);
 
     // 更新设置并返回
-    setSetData(mergedSettings);
+    if (!isElectron) localStorage.setItem('appSettings', JSON.stringify(mergedSettings));
     return mergedSettings;
   };
 
   // 初始化 setData
   setData.value = getInitialSettings();
+  savedData = cloneDeep(setData.value);
 
   /**
    * 保存导入的自定义API插件

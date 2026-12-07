@@ -9,13 +9,13 @@ import { usePlayHistoryStore } from '@/store/modules/playHistory';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 
-export const applyBackgroundHistory = async () => {
+export const applyBackgroundHistory = async (pending?: SongResult[]) => {
   if (!isElectron) return;
   const electron = (window as any).electron;
   if (!electron?.ipcRenderer) return;
 
   try {
-    const songs = (await electron.ipcRenderer.invoke('background-history:take')) as
+    const songs = (pending ?? await electron.ipcRenderer.invoke('background-history:take')) as
       | SongResult[]
       | null;
     if (!Array.isArray(songs) || songs.length === 0) return;

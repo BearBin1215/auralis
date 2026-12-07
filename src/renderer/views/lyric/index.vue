@@ -228,6 +228,7 @@
 </template>
 
 <script setup lang="ts">
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 
 import ThemeColorPanel from '@/components/lyric/ThemeColorPanel.vue';
@@ -648,7 +649,8 @@ const updateProgress = () => {
 
   // 计算实际时间，添加偏移量
   const timeDiff = (performance.now() - lastUpdateTime.value) / 1000;
-  actualTime.value = dynamicData.value.nowTime + timeDiff + TIME_OFFSET / 1000;
+  actualTime.value = dynamicData.value.nowTime + timeDiff * kernelRate + TIME_OFFSET / 1000;
+  if (canPollKernel) syncIndexFromKernelTime(dynamicData.value.nowTime + timeDiff * kernelRate);
 
   // 继续动画
   animationFrameId.value = requestAnimationFrame(updateProgress);
@@ -690,9 +692,9 @@ watch(
 
 // ===== AMP-PATCH: 歌词窗自己跟内核进度 =====
 // 上游是主窗口定时把 nowTime/nowIndex 推过来（MusicHook 的 sendLyricToWin）；主窗口在
-// 后台策略下会被销毁，那时歌词窗就冻住。这里直接轮询音频内核 audio_status，把
-// positionSecs 当作唯一时间基准；推送数据仍然只负责歌词文本与歌曲信息（内核里没有歌词）。
-// 拿不到内核状态（非 Tauri、内核没在放东西）时自动退回原来的推送时间。
+// 后台策略下会被销毁，那时歌词窗就冻住。这里订阅 audio:event，初次查询 audio_status，
+// 把 positionSecs 当作唯一时间基准；主窗口只推歌词文本与歌曲信息（内核里没有歌词）。
+// 内核停播时冻结已有位置；非 Tauri 环境沿用主窗口推送的时间。
 const tauriInternals: any = (window as any).__TAURI_INTERNALS__;
 const canPollKernel = !!(tauriInternals && typeof tauriInternals.invoke === 'function');
 
@@ -718,35 +720,54 @@ const syncIndexFromKernelTime = (timeSecs: number) => {
   if (index !== currentIndex.value) currentIndex.value = index;
 };
 
-let kernelSyncTimer: number | null = null;
-/** 最近一次内核进度（秒）；收到新歌词时用它立刻重算当前行，别等下一次轮询。 */
+let kernelUnlisten: UnlistenFn | null = null;
+let kernelSyncStopped = false;
+let kernelRate = 1;
+/** 最近一次内核进度（秒）；收到新歌词时用它立刻重算当前行。 */
 let lastKernelTime = 0;
+
+const applyKernelStatus = (status: any) => {
+  if (!status || typeof status.positionSecs !== 'number') return;
+  // state 事件不含 url；停止、播完后调整音量都会发出零进度，保留歌词原来的位置。
+  if (status.playing !== true && status.paused !== true && status.recoveringOutput !== true) {
+    dynamicData.value = { ...dynamicData.value, isPlay: false };
+    return;
+  }
+  lastKernelTime = status.positionSecs;
+  if (typeof status.rate === 'number') kernelRate = status.rate;
+  dynamicData.value = {
+    ...dynamicData.value,
+    nowTime: status.positionSecs,
+    isPlay: status.playing === true && status.paused !== true
+  };
+  if (typeof status.durationSecs === 'number' && status.durationSecs > 0) {
+    staticData.value.allTime = status.durationSecs;
+  }
+  syncIndexFromKernelTime(status.positionSecs);
+};
 
 const pollKernelStatus = async () => {
   try {
     const status = await tauriInternals.invoke('audio_status');
-    // url 为空表示内核没在放任何东西：保留推送数据，别把界面清空。
-    if (!status || typeof status.positionSecs !== 'number' || !status.url) return;
-    lastKernelTime = status.positionSecs;
-    // 整体替换 dynamicData：它上面的 deep watch 负责校正插值基准，避免出现两份时间源。
-    dynamicData.value = {
-      ...dynamicData.value,
-      nowTime: status.positionSecs,
-      isPlay: status.playing === true && status.paused !== true
-    };
-    if (typeof status.durationSecs === 'number' && status.durationSecs > 0) {
-      staticData.value.allTime = status.durationSecs;
-    }
-    syncIndexFromKernelTime(status.positionSecs);
+    // 先订阅再查快照，补齐订阅之前的状态。
+    if (status) applyKernelStatus(status);
   } catch {
     // 内核短暂不可用（切歌时重建解码链）就跳过这一拍
   }
 };
 
-const startKernelSync = () => {
-  if (!canPollKernel || kernelSyncTimer) return;
-  // 150ms 足够跟住歌词行切换，又不会太费；行内进度仍由 requestAnimationFrame 插值。
-  kernelSyncTimer = window.setInterval(pollKernelStatus, 150);
+const startKernelSync = async () => {
+  if (!canPollKernel || kernelUnlisten) return;
+  kernelSyncStopped = false;
+  const unlisten = await listen<any>('audio:event', ({ payload }) => {
+    if (payload.type === 'progress' || payload.type === 'state') applyKernelStatus(payload);
+    if (payload.type === 'end' || payload.type === 'error') {
+      dynamicData.value = { ...dynamicData.value, isPlay: false };
+    }
+  });
+  if (kernelSyncStopped) { unlisten(); return; }
+  kernelUnlisten = unlisten;
+  await pollKernelStatus();
 };
 
 // 只放在开发构建里：排障时临时看歌词窗内部状态（定位「歌词一直滚动」这类问题）。
@@ -770,10 +791,9 @@ if (import.meta.env.DEV) {
 }
 
 const stopKernelSync = () => {
-  if (kernelSyncTimer) {
-    window.clearInterval(kernelSyncTimer);
-    kernelSyncTimer = null;
-  }
+  kernelSyncStopped = true;
+  kernelUnlisten?.();
+  kernelUnlisten = null;
 };
 
 // ===== AMP-PATCH: 主界面不在时歌词窗自己取歌词 =====
@@ -791,6 +811,7 @@ let hostLyricSongId = '';
 let selfLoadedSongId = '';
 /** 正在取的歌曲 id：快速切歌时防止同一首并发取两次。 */
 let selfLoadingSongId = '';
+let selfLoadGeneration = 0;
 /** 下一次允许重试取歌词的时间戳（网络失败才用得到）。 */
 let selfRetryAt = 0;
 /** 最近一次知道的当前歌曲：先用建窗时的内核快照，之后靠轮询更新。 */
@@ -814,6 +835,7 @@ const selfLoadLyric = async (song: any) => {
     return;
   }
   selfLoadingSongId = key;
+  const generation = ++selfLoadGeneration;
 
   // 只有真正拿到结果（包括接口明确返回「无歌词」）才记「取过了」；
   // 网络异常留给下一次轮询重试。
@@ -831,7 +853,7 @@ const selfLoadLyric = async (song: any) => {
     }
 
     // 取的过程中又切了歌、或主界面刚推了新歌词：这次结果作废。
-    if (selfLoadingSongId !== key || songKey(kernelSong) !== key || key === hostLyricSongId) {
+    if (generation !== selfLoadGeneration || songKey(kernelSong) !== key || key === hostLyricSongId) {
       return;
     }
 
@@ -843,6 +865,7 @@ const selfLoadLyric = async (song: any) => {
       console.warn('翻译歌词失败，使用原始歌词：', error);
     }
 
+    if (generation !== selfLoadGeneration || songKey(kernelSong) !== key || key === hostLyricSongId) return;
     staticData.value = {
       lrcArray,
       lrcTimeArray: lyric.lrcTimeArray,
@@ -856,7 +879,7 @@ const selfLoadLyric = async (song: any) => {
     selfRetryAt = Date.now() + SELF_RETRY_DELAY;
     console.warn('[lyric] 自行加载歌词失败，稍后重试:', error);
   } finally {
-    if (selfLoadingSongId === key) selfLoadingSongId = '';
+    if (generation === selfLoadGeneration) selfLoadingSongId = '';
     if (applied) selfLoadedSongId = key;
   }
 };
@@ -870,7 +893,14 @@ const pollKernelSong = async () => {
       args: []
     });
     if (!state) return;
-    if (state.song) kernelSong = state.song;
+    if (songKey(state.song) !== songKey(kernelSong)) {
+      ++selfLoadGeneration;
+      selfLoadingSongId = '';
+      selfLoadedSongId = '';
+      if (hostLyricSongId !== songKey(state.song)) hostLyricSongId = '';
+      selfRetryAt = 0;
+    }
+    kernelSong = state.song;
     // 主界面可用：歌词由它推，别重复请求歌词接口。
     if (state.rendererAvailable !== false) return;
     if (state.song && songKey(state.song) !== hostLyricSongId) {
@@ -924,7 +954,7 @@ const handleDataUpdate = (parsedData: {
 
   // 根据数据类型处理
   if (parsedData.type === 'update') {
-    // AMP-PATCH: 内核轮询在跑时，时间与行索引只能用内核的。
+    // AMP-PATCH: 能接收内核进度时，时间与行索引只能用内核的。
     // 否则主窗口每秒推来的旧 nowTime/nowIndex 会和内核抢时间源，当前行来回跳，
     // 表现就是「歌词一直不停滚动」。
     if (canPollKernel) return;
@@ -946,6 +976,8 @@ const handleDataUpdate = (parsedData: {
   // 完整更新或空歌词提示
   // 主界面推过这首的歌词（含「暂无歌词」）：之后不必自己再取。
   hostLyricSongId = songKey(parsedData.playMusic) || hostLyricSongId;
+  ++selfLoadGeneration;
+  selfLoadingSongId = '';
   // 更新静态数据
   staticData.value = {
     lrcArray: parsedData.lrcArray || [],
@@ -1001,7 +1033,7 @@ onMounted(() => {
   windowData.electron.ipcRenderer.send('lyric-ready');
 
   // 主窗口可能已经不在了：自己按内核进度推进歌词。
-  startKernelSync();
+  void startKernelSync().catch((error) => console.warn('监听内核进度失败:', error));
 
   // AMP-PATCH: 主界面可能已销毁或挂起，没人推歌词。等一小会儿没等到就自己取；
   // 之后每秒核对当前歌曲，后台切歌、界面被回收后都能跟上。

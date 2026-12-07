@@ -11,7 +11,7 @@ import {
   shortcutActionOrder,
   type ShortcutsConfig
 } from '../../shared/shortcuts';
-import { isElectron } from '.';
+import { isElectron, isLyricWindow } from '.';
 import { isEditableTarget, keyboardEventToAccelerator } from './shortcutKeyboard';
 import { showShortcutToast } from './shortcutToast';
 
@@ -187,7 +187,8 @@ export function setAppShortcutsSuspended(suspended: boolean) {
  * 初始化应用内快捷键
  */
 export function initAppShortcuts() {
-  if (!isElectron || appShortcutsInitialized) {
+  // AMP-PATCH: 播放动作只由主窗口执行，歌词窗使用原生 control-back。
+  if (!isElectron || isLyricWindow.value || appShortcutsInitialized) {
     return;
   }
 
