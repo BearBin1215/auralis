@@ -3,12 +3,10 @@
     class="lyric-window"
     :class="[lyricSetting.theme, { lyric_lock: lyricSetting.isLock }]"
     @mousedown="handleMouseDown"
-    @mouseenter="handleMouseEnter"
-    @mouseleave="handleMouseLeave"
   >
     <div class="drag-overlay"></div>
     <!-- 顶部控制栏 -->
-    <div class="control-bar" :class="{ 'control-bar-show': showControls }">
+    <div class="control-bar">
       <div class="font-size-controls">
         <n-button-group>
           <div class="control-button" @click="decreaseFontSize">
@@ -78,10 +76,18 @@
           ></i>
         </div>
 
-        <div id="lyric-lock" class="control-button" @click="handleLock">
-          <i v-if="lyricSetting.isLock" class="ri-lock-line"></i>
-          <i v-else class="ri-lock-unlock-line"></i>
-        </div>
+        <button
+          id="lyric-lock"
+          type="button"
+          class="control-button"
+          :title="lyricSetting.isLock ? '解锁后可拖动歌词；也可右键托盘图标解锁' : '锁定桌面歌词'"
+          :aria-label="lyricSetting.isLock ? '解锁桌面歌词' : '锁定桌面歌词'"
+          :aria-pressed="lyricSetting.isLock"
+          @click="handleLock"
+        >
+          <i v-if="lyricSetting.isLock" class="ri-lock-line" aria-hidden="true"></i>
+          <i v-else class="ri-lock-unlock-line" aria-hidden="true"></i>
+        </button>
         <div class="control-button" @click="handleClose">
           <i class="ri-close-line"></i>
         </div>
@@ -340,52 +346,9 @@ const isGroupTransitioning = ref(false);
 const displayMode = computed(() => lyricSetting.value.displayMode);
 const showTranslation = computed(() => lyricSetting.value.showTranslation);
 
-let hideControlsTimer: number | null = null;
-
-const isHovering = ref(false);
-
 // 主题色相关状态
 const showThemeColorPanel = ref(false);
 const currentHighlightColor = ref('#1db954');
-
-// 计算是否栏
-const showControls = computed(() => {
-  if (lyricSetting.value.isLock) {
-    return isHovering.value;
-  }
-  return true;
-});
-
-// 清除隐藏定时器
-const clearHideTimer = () => {
-  if (hideControlsTimer) {
-    clearTimeout(hideControlsTimer);
-    hideControlsTimer = null;
-  }
-};
-
-// 处理鼠标进入窗口（锁定后只有解锁按钮热区会临时放行鼠标，见 reportLockZone）
-const handleMouseEnter = () => {
-  if (lyricSetting.value.isLock) {
-    isHovering.value = true;
-  }
-};
-
-// 处理鼠标离开窗口
-const handleMouseLeave = () => {
-  if (!lyricSetting.value.isLock) return;
-  isHovering.value = false;
-
-  // 强制重置背景色
-  const lyricWindow = document.querySelector('.lyric-window') as HTMLElement;
-  if (lyricWindow) {
-    lyricWindow.style.background = 'transparent';
-    // 使用 requestAnimationFrame 确保在下一帧重置
-    requestAnimationFrame(() => {
-      lyricWindow.style.background = 'transparent';
-    });
-  }
-};
 
 // 上报解锁按钮的窗口内位置：锁定时窗口整体鼠标穿透、渲染层收不到任何鼠标事件，
 // 由 Rust 轮询光标是否进入热区，进入时临时关闭穿透，点锁图标才能解锁。
@@ -409,11 +372,8 @@ const handleWindowResize = () => {
   }
 };
 
-// Rust 切回穿透时窗口收不到 mouseleave，用它补发的事件收起控制栏
-const handlePointerExit = () => {
-  if (lyricSetting.value.isLock) {
-    isHovering.value = false;
-  }
+const handleLockChanged = (_event: unknown, locked: boolean) => {
+  lyricSetting.value.isLock = locked;
 };
 
 // 监听锁定状态变化
@@ -421,7 +381,6 @@ watch(
   () => lyricSetting.value.isLock,
   (newLock: boolean) => {
     if (newLock) {
-      isHovering.value = false;
       // 锁定时自动关闭主题色面板
       showThemeColorPanel.value = false;
     }
@@ -435,17 +394,11 @@ watch(
 );
 
 onMounted(() => {
-  // 初始化时，如果是锁定状态，确保控制栏隐藏
   if (lyricSetting.value.isLock) {
-    isHovering.value = false;
     // 锁定状态是持久化的：重启后要让 Rust 恢复穿透，并重新上报解锁按钮位置
     reportLockZone();
     windowData.electron.ipcRenderer.send('lyric-lock-state', true);
   }
-});
-
-onUnmounted(() => {
-  clearHideTimer();
 });
 
 // 计算歌词滚动位置
@@ -1269,74 +1222,67 @@ watch(currentGroupIndex, () => {
   }, 300);
 });
 
-// 添加拖动相关变量
-const isDragging = ref(false);
-const startPosition = ref({ x: 0, y: 0 });
-const lastMoveTime = ref(0);
-const moveThrottleMs = 10; // 限制拖动事件发送频率，提高性能
+let dragPosition: { x: number; y: number } | null = null;
+let lastMoveTime = 0;
+const moveThrottleMs = 10;
 
-// 处理鼠标按下事件
+const finishDrag = () => {
+  if (!dragPosition) return;
+  dragPosition = null;
+  document.removeEventListener('mousemove', handleDragMove);
+  window.removeEventListener('mouseup', handleDragMouseUp, true);
+  window.removeEventListener('blur', finishDrag);
+  windowData.electron.ipcRenderer.send('lyric-drag-end');
+};
+
+const handleDragMouseUp = (e: MouseEvent) => {
+  if (e.button === 0) {
+    finishDrag();
+  }
+};
+
+const handleDragMove = (e: MouseEvent) => {
+  if (!dragPosition) return;
+  // 原生拖动可能接管 mouseup；先检查按键，再做节流，避免松开后仍发送位移。
+  if ((e.buttons & 1) === 0 || lyricSetting.value.isLock) {
+    finishDrag();
+    return;
+  }
+
+  const now = performance.now();
+  if (now - lastMoveTime < moveThrottleMs) return;
+  lastMoveTime = now;
+
+  const deltaX = e.screenX - dragPosition.x;
+  const deltaY = e.screenY - dragPosition.y;
+  if (deltaX !== 0 || deltaY !== 0) {
+    windowData.electron.ipcRenderer.send('lyric-drag-move', { deltaX, deltaY });
+    dragPosition = { x: e.screenX, y: e.screenY };
+  }
+};
+
 const handleMouseDown = (e: MouseEvent) => {
-  // 如果点击的是控制按钮区域或窗口被锁定，不处理拖动
   if (
+    e.button !== 0 ||
     lyricSetting.value.isLock ||
-    (e.target as HTMLElement).closest('.control-buttons') ||
-    (e.target as HTMLElement).closest('.font-size-controls') ||
-    (e.target as HTMLElement).closest('.play-controls')
+    (e.target as HTMLElement).closest('.control-buttons, .font-size-controls, .play-controls')
   ) {
     return;
   }
 
-  // 只响应鼠标左键
-  if (e.button !== 0) return;
+  finishDrag();
+  dragPosition = { x: e.screenX, y: e.screenY };
+  lastMoveTime = performance.now();
 
-  isDragging.value = true;
-  startPosition.value = { x: e.screenX, y: e.screenY };
-  lastMoveTime.value = performance.now();
-
-  // 发送拖动开始信号到主进程
   windowData.electron.ipcRenderer.send('lyric-drag-start');
 
-  // 添加全局鼠标事件监听
-  const handleMouseMove = (e: MouseEvent) => {
-    if (!isDragging.value) return;
-
-    // 时间节流，避免过于频繁的更新
-    const now = performance.now();
-    if (now - lastMoveTime.value < moveThrottleMs) return;
-    lastMoveTime.value = now;
-
-    const deltaX = e.screenX - startPosition.value.x;
-    const deltaY = e.screenY - startPosition.value.y;
-
-    // 只有在实际移动时才发送事件
-    if (Math.abs(deltaX) > 0 || Math.abs(deltaY) > 0) {
-      // 发送移动事件到主进程
-      windowData.electron.ipcRenderer.send('lyric-drag-move', { deltaX, deltaY });
-      startPosition.value = { x: e.screenX, y: e.screenY };
-    }
-  };
-
-  const handleMouseUp = () => {
-    if (!isDragging.value) return;
-    isDragging.value = false;
-
-    // 发送拖动结束信号到主进程
-    windowData.electron.ipcRenderer.send('lyric-drag-end');
-
-    // 移除事件监听
-    document.removeEventListener('mousemove', handleMouseMove);
-    document.removeEventListener('mouseup', handleMouseUp);
-  };
-
-  // 添加全局事件监听
-  document.addEventListener('mousemove', handleMouseMove);
-  document.addEventListener('mouseup', handleMouseUp);
+  document.addEventListener('mousemove', handleDragMove);
+  window.addEventListener('mouseup', handleDragMouseUp, true);
+  window.addEventListener('blur', finishDrag);
 };
 
-// 组件卸载时清理
 onUnmounted(() => {
-  isDragging.value = false;
+  finishDrag();
   if (groupFadeTimer !== null) {
     clearTimeout(groupFadeTimer);
     groupFadeTimer = null;
@@ -1345,7 +1291,7 @@ onUnmounted(() => {
 
 onMounted(() => {
   window.addEventListener('resize', handleWindowResize);
-  windowData.electron.ipcRenderer.on('lyric-pointer-exit', handlePointerExit);
+  windowData.electron.ipcRenderer.on('lyric-lock-changed', handleLockChanged);
 
   // 初始化主题色
   initializeThemeColor();
@@ -1356,7 +1302,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('resize', handleWindowResize);
-  windowData.electron.ipcRenderer.removeListener('lyric-pointer-exit', handlePointerExit);
+  windowData.electron.ipcRenderer.removeListener('lyric-lock-changed', handleLockChanged);
 });
 
 // 添加播放控制相关的函数
@@ -1407,12 +1353,11 @@ body,
     }
   }
 
-  &:hover {
+  &:hover,
+  &:focus-within {
     .control-bar {
-      &-show {
-        opacity: 1;
-        visibility: visible;
-      }
+      opacity: 1;
+      visibility: visible;
     }
   }
 
@@ -1457,6 +1402,11 @@ body,
     opacity 0.2s ease,
     visibility 0.2s ease;
   z-index: 100;
+
+  .lyric_lock & {
+    opacity: 1;
+    visibility: visible;
+  }
 
   .font-size-controls {
     -webkit-app-region: no-drag;
@@ -1748,6 +1698,22 @@ body {
     top: 0;
     right: 72px;
     background: var(--control-bg);
+  }
+}
+
+#lyric-lock {
+  padding: 0;
+  border: 0;
+  background: transparent;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--control-bg);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--highlight-color);
+    outline-offset: 2px;
   }
 }
 </style>

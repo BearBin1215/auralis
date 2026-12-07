@@ -452,6 +452,8 @@ export default {
     toggleFavoriteDesc: '現在の曲をお気に入り切り替えします',
     toggleWindow: 'ウィンドウ表示/非表示',
     toggleWindowDesc: 'メインウィンドウを表示/非表示にします',
+    toggleDesktopLyric: 'デスクトップ歌詞の切り替え',
+    toggleDesktopLyricDesc: 'デスクトップ歌詞ウィンドウを開閉します',
     scopeGlobal: 'グローバル',
     scopeApp: 'アプリ内',
     enabled: '有効',

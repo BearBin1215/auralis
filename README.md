@@ -43,6 +43,7 @@ pnpm tauri build   # 打 Windows 安装包，产物在 src-tauri/target/release/
 ## 使用要点
 
 - 登录：右上角「登录」支持扫码、手机号、Cookie；也可以从设置里打开网易云登录窗扫码。
+- 桌面歌词：默认按 `Ctrl+Alt+D` 打开或关闭，主窗口在后台时也可使用；可在快捷键设置中修改。点击歌词窗右上方的锁按钮解锁，或右键托盘图标选择「解锁桌面歌词（拖动调整位置）」，然后拖动歌词区域调整位置。
 - 后台策略：默认隐藏即销毁界面，可用 `set.backgroundMode`（`destroy` / `suspend` / `keep`）调整，需手动改 `config.json`。
 - 远程控制：设置 → 应用设置 → 远程控制，手机浏览器打开页面地址即可（同一局域网）。
 - 更新：在 `config.json` 的 `set.appUpdateRepo` 填 `owner/repo` 后可用「检查更新」，目前没有界面入口。

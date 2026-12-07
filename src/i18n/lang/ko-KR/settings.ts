@@ -453,6 +453,8 @@ export default {
     toggleFavoriteDesc: '현재 곡 즐겨찾기를 전환합니다',
     toggleWindow: '창 표시/숨기기',
     toggleWindowDesc: '메인 창을 빠르게 표시/숨김합니다',
+    toggleDesktopLyric: '바탕 화면 가사 전환',
+    toggleDesktopLyricDesc: '바탕 화면 가사 창을 열거나 닫습니다',
     scopeGlobal: '전역',
     scopeApp: '앱 내',
     enabled: '활성화',

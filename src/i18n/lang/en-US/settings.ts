@@ -464,6 +464,8 @@ export default {
     toggleFavoriteDesc: 'Favorite or unfavorite current track',
     toggleWindow: 'Show/Hide Window',
     toggleWindowDesc: 'Quickly show or hide the main window',
+    toggleDesktopLyric: 'Toggle Desktop Lyrics',
+    toggleDesktopLyricDesc: 'Open or close the desktop lyrics window',
     scopeGlobal: 'Global',
     scopeApp: 'App Only',
     enabled: 'Enabled',

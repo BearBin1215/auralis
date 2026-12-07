@@ -3,6 +3,7 @@
     v-show="visible"
     class="theme-color-panel"
     :class="{ visible: visible, hidden: !visible }"
+    @mousedown.stop
     @click.stop
   >
     <div class="panel-header">

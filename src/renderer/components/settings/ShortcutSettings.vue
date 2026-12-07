@@ -233,7 +233,8 @@ const recorderRefs = ref<Record<ShortcutAction, HTMLButtonElement | null>>({
   volumeUp: null,
   volumeDown: null,
   toggleFavorite: null,
-  toggleWindow: null
+  toggleWindow: null,
+  toggleDesktopLyric: null
 });
 
 const scopeOptions = computed(() => [
@@ -428,7 +429,8 @@ function getShortcutLabel(action: ShortcutAction) {
     volumeUp: t('settings.shortcutSettings.volumeUp'),
     volumeDown: t('settings.shortcutSettings.volumeDown'),
     toggleFavorite: t('settings.shortcutSettings.toggleFavorite'),
-    toggleWindow: t('settings.shortcutSettings.toggleWindow')
+    toggleWindow: t('settings.shortcutSettings.toggleWindow'),
+    toggleDesktopLyric: t('settings.shortcutSettings.toggleDesktopLyric')
   };
 
   return labels[action];
@@ -442,7 +444,8 @@ function getShortcutDescription(action: ShortcutAction) {
     volumeUp: t('settings.shortcutSettings.volumeUpDesc'),
     volumeDown: t('settings.shortcutSettings.volumeDownDesc'),
     toggleFavorite: t('settings.shortcutSettings.toggleFavoriteDesc'),
-    toggleWindow: t('settings.shortcutSettings.toggleWindowDesc')
+    toggleWindow: t('settings.shortcutSettings.toggleWindowDesc'),
+    toggleDesktopLyric: t('settings.shortcutSettings.toggleDesktopLyricDesc')
   };
 
   return descriptions[action];

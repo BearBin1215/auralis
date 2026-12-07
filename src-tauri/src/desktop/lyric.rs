@@ -58,18 +58,7 @@ fn last_save() -> &'static Mutex<Instant> {
     LAST_SAVE.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(1)))
 }
 
-/// 拖动状态：原生拖动成功时后续 move/end 只做安全 no-op；
-/// 原生拖动失败时退回「按渲染层给的增量移动窗口」。
-#[derive(Debug, Clone, Default)]
-struct DragState {
-    native: bool,
-}
-
-static DRAG: OnceLock<Mutex<DragState>> = OnceLock::new();
-
-fn drag_state() -> &'static Mutex<DragState> {
-    DRAG.get_or_init(|| Mutex::new(DragState::default()))
-}
+static DRAG_POSITION: Mutex<Option<LogicalPosition<f64>>> = Mutex::new(None);
 
 /// 歌词锁定状态与解锁按钮热区（相对窗口客户区的 CSS 像素）。
 ///
@@ -97,6 +86,17 @@ pub fn init(_app: &AppHandle) {}
 /// 歌词窗是否已存在（托盘勾选状态与渲染层状态回填都用它）。
 pub fn is_open(app: &AppHandle) -> bool {
     app.get_webview_window(LYRIC_LABEL).is_some()
+}
+
+/// 桌面歌词是否已锁定，供托盘显示当前状态。
+pub fn is_locked() -> bool {
+    LOCKED.load(Ordering::SeqCst)
+}
+
+/// 从托盘解锁，并通知歌词页面保存状态，防止下次打开又恢复旧锁定设置。
+pub fn unlock(app: &AppHandle) {
+    set_locked(app, false);
+    emit_if_present(app, LYRIC_LABEL, "lyric-lock-changed", json!(false));
 }
 
 /// 打开歌词窗：已存在就显示并聚焦，不存在就创建。
@@ -162,6 +162,7 @@ pub fn toggle(app: &AppHandle) {
 pub fn handle_send(app: &AppHandle, _state: &AppState, channel: &str, args: &Value) -> bool {
     match channel {
         "open-lyric" => open(app),
+        "toggle-lyric" => toggle(app),
         "lyric-ready" => on_ready(app),
         "send-lyric" => send_lyric(app, args),
         "top-lyric" => {
@@ -249,13 +250,16 @@ fn send_lyric(app: &AppHandle, args: &Value) {
 
 /// 渲染层同步锁定状态：锁定后立即进入穿透（热区内由轮询放行），解锁立刻恢复交互。
 fn set_locked(app: &AppHandle, locked: bool) {
-    LOCKED.store(locked, Ordering::SeqCst);
+    let changed = LOCKED.swap(locked, Ordering::SeqCst) != locked;
     let Some(window) = app.get_webview_window(LYRIC_LABEL) else {
         return;
     };
     let desired_ignore = locked && !lock_zone_hit(&window);
     if let Err(err) = window.set_ignore_cursor_events(desired_ignore) {
         eprintln!("[lyric] 设置鼠标穿透失败 ignore={desired_ignore}: {err}");
+    }
+    if changed {
+        super::tray::refresh(app);
     }
 }
 
@@ -338,10 +342,6 @@ fn spawn_lock_poller(app: &AppHandle) {
                 if let Err(err) = window.set_ignore_cursor_events(desired) {
                     eprintln!("[lyric] 设置鼠标穿透失败 ignore={desired}: {err}");
                 }
-                // 切回穿透后窗口收不到 mouseleave，补一个事件让悬停出来的控制栏收回去。
-                if desired {
-                    ipc_util::emit_to(&poller_app, LYRIC_LABEL, "lyric-pointer-exit", Value::Null);
-                }
                 ignore = desired;
             }
         });
@@ -350,27 +350,32 @@ fn spawn_lock_poller(app: &AppHandle) {
     }
 }
 
-/// 开始拖动：优先原生拖动（系统接管窗口移动，不经过渲染层逐帧算位置）。
+/// 记录起始位置，并请求原生拖动。
 fn drag_start(app: &AppHandle) {
+    if is_locked() || !primary_mouse_button_down() {
+        drag_end(app);
+        return;
+    }
     let Some(window) = app.get_webview_window(LYRIC_LABEL) else {
         return;
     };
-    let native = window.start_dragging().is_ok();
-    if let Ok(mut state) = drag_state().lock() {
-        *state = DragState { native };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let position = window
+        .outer_position()
+        .ok()
+        .map(|position| LogicalPosition::new(position.x as f64 / scale, position.y as f64 / scale));
+    if let Ok(mut drag_position) = DRAG_POSITION.lock() {
+        *drag_position = position;
     }
-    if !native {
-        println!("[lyric] 原生拖动不可用，退回按增量移动窗口");
+    if let Err(err) = window.start_dragging() {
+        eprintln!("[lyric] 原生拖动不可用，改用鼠标位移: {err}");
     }
 }
 
-/// 拖动中的增量移动：原生拖动下是安全 no-op（位置由系统接管，不能再叠加一次）。
+/// 原生拖动可能返回成功却没有移动；按起始位置累计，避免在原生位置上重复加位移。
 fn drag_move(app: &AppHandle, args: &Value) {
-    let manual = drag_state()
-        .lock()
-        .map(|state| !state.native)
-        .unwrap_or(false);
-    if !manual {
+    if is_locked() || !primary_mouse_button_down() {
+        drag_end(app);
         return;
     }
     let Some(window) = app.get_webview_window(LYRIC_LABEL) else {
@@ -385,24 +390,45 @@ fn drag_move(app: &AppHandle, args: &Value) {
         .and_then(|value| value.get("deltaY"))
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let Ok(position) = window.outer_position() else {
-        return;
+    let next = {
+        let Ok(mut drag_position) = DRAG_POSITION.lock() else {
+            return;
+        };
+        let Some(position) = drag_position.as_mut() else {
+            return;
+        };
+        position.x += dx;
+        position.y += dy;
+        *position
     };
-    let x = position.x as f64 / scale + dx;
-    let y = position.y as f64 / scale + dy;
-    let _ = window.set_position(LogicalPosition::new(x, y));
-    save_bounds(app, &window, false);
+    let _ = window.set_position(next);
 }
 
 /// 拖动结束：清状态并强制落盘一次。
 fn drag_end(app: &AppHandle) {
-    if let Ok(mut state) = drag_state().lock() {
-        *state = DragState::default();
+    let ended = DRAG_POSITION
+        .lock()
+        .map(|mut position| position.take().is_some())
+        .unwrap_or(false);
+    if !ended {
+        return;
     }
     if let Some(window) = app.get_webview_window(LYRIC_LABEL) {
         save_bounds(app, &window, true);
     }
+}
+
+fn primary_mouse_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+
+    // DOM 的 button=0 对应主键，Windows 的虚拟按键区分物理左右键。
+    let button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    unsafe { GetAsyncKeyState(button.0 as i32) < 0 }
 }
 
 /// 歌词窗控制按钮的回报：主界面渲染层可用就原样转给主窗口；不可用就直接驱动桌面动作。

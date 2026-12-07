@@ -70,6 +70,9 @@ export async function handleShortcutAction(action: ShortcutAction) {
 
   try {
     switch (action) {
+      case 'toggleDesktopLyric':
+        window.electron.ipcRenderer.send('toggle-lyric');
+        break;
       case 'togglePlay':
         if (playerStore.play) {
           await playerStore.handlePause();

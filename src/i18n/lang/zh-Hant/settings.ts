@@ -445,6 +445,8 @@ export default {
     toggleFavoriteDesc: '收藏或取消目前歌曲',
     toggleWindow: '顯示/隱藏視窗',
     toggleWindowDesc: '快速顯示或隱藏主視窗',
+    toggleDesktopLyric: '開關桌面歌詞',
+    toggleDesktopLyricDesc: '開啟或關閉桌面歌詞視窗',
     scopeGlobal: '全域',
     scopeApp: '應用程式內',
     enabled: '已啟用',

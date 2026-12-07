@@ -34,6 +34,7 @@ struct Labels {
     favorite: &'static str,
     language: &'static str,
     lyric: &'static str,
+    unlock_lyric: &'static str,
 }
 
 fn labels(language: &str) -> Labels {
@@ -48,6 +49,7 @@ fn labels(language: &str) -> Labels {
             favorite: "收藏",
             language: "语言",
             lyric: "桌面歌词",
+            unlock_lyric: "解锁桌面歌词（拖动调整位置）",
         }
     } else {
         Labels {
@@ -60,6 +62,7 @@ fn labels(language: &str) -> Labels {
             favorite: "Favorite",
             language: "Language",
             lyric: "Desktop lyrics",
+            unlock_lyric: "Unlock desktop lyrics to move",
         }
     }
 }
@@ -138,6 +141,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         None::<&str>,
     )?;
     menu.append(&lyric_item)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "unlock-lyric",
+        labels.unlock_lyric,
+        lyric::is_open(app) && lyric::is_locked(),
+        None::<&str>,
+    )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(
         app,
@@ -202,6 +212,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "show" => window::show_main_window(app),
         "toggle-lyric" => lyric::toggle(app),
+        "unlock-lyric" => lyric::unlock(app),
         "prev" => emit_shortcut(app, "prevPlay"),
         "next" => emit_shortcut(app, "nextPlay"),
         "toggle-play" => emit_shortcut(app, "togglePlay"),

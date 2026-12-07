@@ -19,11 +19,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_HOTKEY,
 };
 
-use super::window;
+use super::{lyric, window};
 use crate::AppState;
 
 /// 与上游 `src/shared/shortcuts.ts` 保持一致的动作顺序。
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "togglePlay",
     "prevPlay",
     "nextPlay",
@@ -31,6 +31,7 @@ const ACTIONS: [&str; 7] = [
     "volumeDown",
     "toggleFavorite",
     "toggleWindow",
+    "toggleDesktopLyric",
 ];
 
 const SHARED_RESERVED: [&str; 2] = ["CommandOrControl+Shift+I", "F5"];
@@ -45,6 +46,7 @@ fn default_key(action: &str) -> &'static str {
         "volumeDown" => "CommandOrControl+Alt+Down",
         "toggleFavorite" => "CommandOrControl+Alt+L",
         "toggleWindow" => "CommandOrControl+Alt+Shift+M",
+        "toggleDesktopLyric" => "CommandOrControl+Alt+D",
         _ => "",
     }
 }
@@ -157,11 +159,11 @@ fn run(app: AppHandle, rx: mpsc::Receiver<Cmd>) {
 }
 
 fn dispatch(app: &AppHandle, action: &str) {
-    if action == "toggleWindow" {
-        window::toggle_main_window(app);
-        return;
+    match action {
+        "toggleWindow" => window::toggle_main_window(app),
+        "toggleDesktopLyric" => lyric::toggle(app),
+        _ => super::dispatch_action(app, action),
     }
-    super::dispatch_action(app, action);
 }
 
 fn send_apply(entries: Vec<Entry>) -> Vec<Option<String>> {
@@ -519,7 +521,41 @@ fn key_code(token: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_accelerator;
+    use super::{normalize_config, parse_accelerator, validate};
+    use serde_json::json;
+
+    #[test]
+    fn adds_desktop_lyric_shortcut_to_legacy_config_without_changing_custom_bindings() {
+        let custom = json!({
+            "key": "Alt+F8",
+            "enabled": false,
+            "scope": "app",
+        });
+        let normalized = normalize_config(&json!({"togglePlay": custom}));
+        assert_eq!(normalized["togglePlay"], custom);
+        assert_eq!(
+            normalized["toggleDesktopLyric"],
+            json!({
+                "key": "CommandOrControl+Alt+D",
+                "enabled": true,
+                "scope": "global",
+            })
+        );
+    }
+
+    #[test]
+    fn detects_conflicts_with_desktop_lyric_shortcut() {
+        let validation = validate(&json!({
+            "toggleWindow": "CommandOrControl+Alt+D",
+        }));
+        assert_eq!(validation["hasBlockingIssue"], true);
+        let issues = validation["issues"].as_array().unwrap();
+        assert!(issues.iter().any(|issue| {
+            issue["action"] == "toggleDesktopLyric"
+                && issue["reason"] == "conflict"
+                && issue["conflictWith"] == "toggleWindow"
+        }));
+    }
 
     #[test]
     fn parses_upstream_defaults() {

@@ -29,6 +29,9 @@
 
 - `layout/components/TitleBar.vue`：无边框窗口的拖拽与窗口按钮走 Tauri 命令。
 - 迷你模式、桌面歌词窗、登录窗、快捷键设置、更新检查等界面能力改为调用 Tauri 命令（`utils/update.ts` 走 `app-update:*` 通道）。
+- `shared/shortcuts.ts`、`components/settings/ShortcutSettings.vue`、`utils/appShortcuts.ts`：添加桌面歌词开关动作，默认全局 `Ctrl+Alt+D`；应用内模式调用同一原生开关通道。`views/lyric/index.vue`：锁按钮在锁定时保持可见，支持从托盘解锁并保存状态。
+- `views/lyric/index.vue`：拖动时检查主鼠标键是否仍按下，并在释放、失焦和卸载时移除监听器；原生端同步检查系统按键状态，防止遗漏释放事件后继续跟随鼠标。锁按钮常驻后移除旧悬停状态和鼠标离开通知，显示由 CSS 控制。
+- `components/lyric/ThemeColorPanel.vue`：阻止面板内的鼠标按下事件冒泡，关闭、选色和输入时不再触发外层窗口拖动。
 - `views/set/tabs/AboutTab.vue`、`ServerSetting.vue`：外链统一走系统浏览器，不再用 `window.open`。
 
 ## 4. 界面行为与性能

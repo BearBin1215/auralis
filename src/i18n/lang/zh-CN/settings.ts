@@ -460,6 +460,8 @@ export default {
     toggleFavoriteDesc: '收藏或取消当前歌曲',
     toggleWindow: '显示/隐藏窗口',
     toggleWindowDesc: '快速显示或隐藏主窗口',
+    toggleDesktopLyric: '开关桌面歌词',
+    toggleDesktopLyricDesc: '打开或关闭桌面歌词窗口',
     scopeGlobal: '全局',
     scopeApp: '应用内',
     enabled: '启用',

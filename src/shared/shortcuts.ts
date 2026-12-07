@@ -5,7 +5,8 @@ export const shortcutActionOrder = [
   'volumeUp',
   'volumeDown',
   'toggleFavorite',
-  'toggleWindow'
+  'toggleWindow',
+  'toggleDesktopLyric'
 ] as const;
 
 export type ShortcutAction = (typeof shortcutActionOrder)[number];
@@ -38,7 +39,8 @@ const shortcutScopeDefaults: Record<ShortcutAction, ShortcutScope> = {
   volumeUp: 'app',
   volumeDown: 'app',
   toggleFavorite: 'app',
-  toggleWindow: 'global'
+  toggleWindow: 'global',
+  toggleDesktopLyric: 'global'
 };
 
 const shortcutKeyDefaults: Record<ShortcutAction, string> = {
@@ -48,7 +50,8 @@ const shortcutKeyDefaults: Record<ShortcutAction, string> = {
   volumeUp: 'CommandOrControl+Alt+Up',
   volumeDown: 'CommandOrControl+Alt+Down',
   toggleFavorite: 'CommandOrControl+Alt+L',
-  toggleWindow: 'CommandOrControl+Alt+Shift+M'
+  toggleWindow: 'CommandOrControl+Alt+Shift+M',
+  toggleDesktopLyric: 'CommandOrControl+Alt+D'
 };
 
 const modifierAliases: Record<string, ShortcutModifier> = {
@@ -135,7 +138,7 @@ const functionKeyRegExp = /^F([1-9]|1\d|2[0-4])$/i;
 const shortcutActionGroups: Record<'playback' | 'sound' | 'window', ShortcutAction[]> = {
   playback: ['togglePlay', 'prevPlay', 'nextPlay'],
   sound: ['volumeUp', 'volumeDown', 'toggleFavorite'],
-  window: ['toggleWindow']
+  window: ['toggleWindow', 'toggleDesktopLyric']
 };
 
 export const shortcutGroups = shortcutActionGroups;
