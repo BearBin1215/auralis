@@ -1,13 +1,13 @@
 # 架构
 
-> 状态：现行｜最后核验：2026-12-04｜取代：—
+> 状态：现行｜最后核验：2026-12-07｜取代：—
 
 ## 分层
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
 | 渲染层 | `src/renderer`、`src/i18n`、`src/shared` | 上游 Vue 3 界面与业务逻辑，通过 Electron 兼容层调用 Tauri 命令 |
-| 兼容层 | `src-tauri/assets/preload_shim.js` | 把 `ipcRenderer.send/invoke/on/sendSync` 映射成 Tauri 命令与事件 |
+| 兼容层 | `src-tauri/assets/preload_shim.js` | 把 Electron 渲染层的进程通信 API `ipcRenderer`（send/invoke/on/sendSync）映射成 Tauri 命令与事件 |
 | 桥接/命令 | `src-tauri/src/main.rs` | 命令注册、IPC 分发、启动流程、外链校验 |
 | 播放内核 | `src-tauri/src/audio` | rodio + symphonia，HTTP Range 流或本地文件读取、EQ、变速 |
 | 桌面外壳 | `src-tauri/src/desktop` | 窗口、托盘、快捷键、SMTC、桌面歌词窗、后台队列 |
@@ -17,9 +17,9 @@
 ## 线程与窗口纪律（硬规则）
 
 1. **所有 rodio/cpal 对象只在一条 `amp-audio` 线程里**。命令通过 mpsc 送进去，每条命令有超时；窗口隐藏、销毁甚至崩溃都不影响播放。
-2. **不要在 UI 线程上同步创建 WebView2 窗口**。`run_on_main_thread` 在界面线程上会当场嵌套执行，嵌套里建窗口会把消息泵锁死（历史上打开歌词窗/恢复主窗口都会卡死）。所有建窗都从别的线程投递。
+2. **不要在 UI 线程上同步创建 WebView2 窗口**。在界面线程上调用 `run_on_main_thread` 时，闭包会立即嵌套执行而不是排队，嵌套里建窗口会把消息泵锁死（历史上打开歌词窗/恢复主窗口都会卡死）。所有建窗都从别的线程投递。
 3. **托盘/媒体键动作先判断渲染层是否可用**（窗口存在且未被 `TrySuspend` 挂起），不可用就由 Rust 直接操作内核或后台队列。
-4. **后台队列是渲染层的镜像**：渲染层通过 `queue:sync` 同步歌曲列表、索引、音质、cookie、播放模式与 FM 标记；界面销毁后 Rust 据此播完自动续播、托盘切歌。
+4. **后台队列是渲染层的镜像**：渲染层通过 `queue:sync` 同步歌曲列表、索引、音质、cookie、播放模式与私人 FM 标记；界面销毁后 Rust 据此在播完时自动续播、响应托盘切歌。
 5. **配置写盘串行化**：所有写者共用一把进程级锁 + 唯一临时文件，避免并发写坏 `config.json`（写坏会导致下次启动回退默认值）。
 
 ## 后台策略
@@ -34,14 +34,11 @@
 
 ## 关键数据流
 
-- **播放**：渲染层 `audio_play` → 内核线程建解码链 → 进度事件 `audio:event` 回流 → 渲染层/歌词窗更新。
-- **后台续播**：内核检出「播完/异常中止」→ `handle_track_end` 按播放模式与 FM 标记决定重播、顺序推进、停止或向本地 API 取下一首 FM → 更新托盘与 SMTC。
-- **窗口重建**：建窗时把内核状态、队列快照、配置注入初始化脚本（`__AMP_BOOTSTRAP__`），渲染层据此接管正在播放的内核，而不是从 0 重放。
-- **后台能力兜底**：界面销毁/挂起期间，定时关闭（`desktop/sleep_timer.rs`）、收藏（`desktop/favorite.rs`）、
-  听歌历史（`desktop/play_history.rs`）与输出设备监测（`desktop/device_watch.rs`）由 Rust 接管；
-  渲染层通过 `sleep-timer:sync` / `favorite:sync` / `queue:sync` 同步镜像，界面重建时用
-  `favorite:take-changes` / `background-history:take` 取回变更并合并。
-- **本地 API**：`ncm-api-rs` 以 axum 形式跑在 `127.0.0.1:<api_port>`，端口占用时顺延；全部占用时应用照常启动，只是在线功能不可用。
+- **播放**：渲染层 `audio_play` → 内核线程建解码链（数据源 → 解码器 → EQ/变速 → 输出流）→ 进度事件 `audio:event` 回流 → 渲染层/歌词窗更新。
+- **后台续播**：内核检出「播完/异常中止」→ `handle_track_end` 按播放模式与私人 FM 标记决定重播、顺序推进、停止，或向本地 API 请求私人 FM 的下一首 → 更新托盘与 SMTC。
+- **窗口重建**：建窗时把内核状态、队列快照、配置注入初始化脚本（`__AMP_BOOTSTRAP__`），渲染层据此接管正在播放的内核，而不是从头重放。
+- **后台能力兜底**：界面销毁/挂起期间，定时关闭（`desktop/sleep_timer.rs`）、收藏（`desktop/favorite.rs`）、听歌历史（`desktop/play_history.rs`）与输出设备监测（`desktop/device_watch.rs`）由 Rust 接管；渲染层通过 `sleep-timer:sync` / `favorite:sync` / `queue:sync` 同步镜像，界面重建时用 `favorite:take-changes` / `background-history:take` 取回变更并合并。
+- **本地 API**：`ncm-api-rs` 用 axum 在 `127.0.0.1:<api_port>` 起本地 HTTP 服务，渲染层的网易云请求都走它；端口占用时顺延，全部占用时应用照常启动，只是在线功能不可用。
 
 ## 安全边界
 
