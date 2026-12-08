@@ -1,4 +1,4 @@
-//! 目录授权由原生选择框登记，独立于页面可修改的设置。
+//! 原生选择框登记目录授权，系统打开入口登记精确文件授权，均独立于页面设置。
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -10,6 +10,8 @@ use super::paths;
 pub struct DirectoryGrants {
     roots: Mutex<Vec<PathBuf>>,
     file: PathBuf,
+    opened_files: Mutex<Vec<PathBuf>>,
+    opened_files_path: PathBuf,
 }
 
 impl DirectoryGrants {
@@ -18,6 +20,8 @@ impl DirectoryGrants {
     pub(crate) fn for_test(root: PathBuf) -> Self {
         Self {
             file: root.join("unused-test-grants.json"),
+            opened_files_path: root.join("unused-test-opened-files.json"),
+            opened_files: Mutex::new(Vec::new()),
             roots: Mutex::new(vec![root]),
         }
     }
@@ -41,9 +45,20 @@ impl DirectoryGrants {
             crate::bootstrap::write_atomic(&file, &json!(roots))?;
             roots
         };
+        let opened_files_path = file.with_file_name("opened-files.json");
+        let opened_files = if opened_files_path.exists() {
+            serde_json::from_str::<Vec<PathBuf>>(
+                &std::fs::read_to_string(&opened_files_path).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| format!("文件授权记录损坏: {e}"))?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             roots: Mutex::new(roots),
             file,
+            opened_files: Mutex::new(opened_files),
+            opened_files_path,
         })
     }
 
@@ -72,13 +87,53 @@ impl DirectoryGrants {
             .map(|roots| roots.clone())
             .unwrap_or_default()
     }
+
+    /// 仅供原生启动参数入口授权单个音频文件，不授权其父目录。
+    pub fn grant_opened_file(&self, path: &Path) -> Result<PathBuf, String> {
+        let resolved = paths::canonical_for_check(path)?;
+        if !resolved.is_file() || !super::local::is_supported_audio(&resolved) {
+            return Err("只能打开支持的音频文件".into());
+        }
+        let text = resolved.to_string_lossy();
+        let resolved = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        let mut files = self.opened_files.lock().map_err(|_| "文件授权锁异常")?;
+        if !files.iter().any(|file| same_file(file, &resolved)) {
+            let mut next = files.clone();
+            next.push(resolved.clone());
+            crate::bootstrap::write_atomic(&self.opened_files_path, &json!(next))?;
+            *files = next;
+        }
+        Ok(resolved)
+    }
+
+    fn ensure(&self, path: &Path) -> Result<PathBuf, String> {
+        let resolved = paths::canonical_for_check(path)?;
+        if self
+            .opened_files
+            .lock()
+            .map_err(|_| "文件授权锁异常")?
+            .iter()
+            .any(|file| same_file(file, &resolved))
+        {
+            return Ok(resolved);
+        }
+        paths::ensure_within_roots(path, &self.roots())
+    }
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    let left = left.to_string_lossy();
+    let right = right.to_string_lossy();
+    let left = Path::new(left.strip_prefix(r"\\?\").unwrap_or(&left));
+    let right = Path::new(right.strip_prefix(r"\\?\").unwrap_or(&right));
+    paths::path_is_within(left, right) && paths::path_is_within(right, left)
 }
 
 pub fn ensure(app: &AppHandle, path: &Path) -> Result<PathBuf, String> {
     let grants = app
         .try_state::<DirectoryGrants>()
         .ok_or("目录授权尚未初始化")?;
-    paths::ensure_within_roots(path, &grants.roots())
+    grants.ensure(path)
 }
 
 pub fn validate_settings(app: &AppHandle, patch: &Value) -> Result<(), String> {
@@ -106,6 +161,8 @@ mod tests {
         let grants = DirectoryGrants {
             roots: Mutex::new(vec![root.clone()]),
             file: root.join("grants.json"),
+            opened_files: Mutex::new(Vec::new()),
+            opened_files_path: root.join("opened-files.json"),
         };
         let mut config = json!({"set": {"downloadPath": root}});
         config["set"]["downloadPath"] = json!(std::env::temp_dir());
@@ -122,6 +179,8 @@ mod tests {
         let grants = DirectoryGrants {
             roots: Mutex::new(vec![]),
             file: file.clone(),
+            opened_files: Mutex::new(Vec::new()),
+            opened_files_path: root.join("opened-files.json"),
         };
         grants.grant(&root).unwrap();
         let persisted: Vec<PathBuf> =
@@ -129,5 +188,33 @@ mod tests {
         assert!(paths::ensure_within_roots(&root.join("song.flac"), &persisted).is_ok());
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn opened_file_grant_is_persistent_and_does_not_allow_siblings_or_parent() {
+        let root =
+            std::env::temp_dir().join(format!("auralis-opened-grants-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("歌曲 100%.WAV");
+        let neighbor = root.join("neighbor.wav");
+        std::fs::write(&file, b"audio").unwrap();
+        std::fs::write(&neighbor, b"audio").unwrap();
+        let grants = DirectoryGrants {
+            roots: Mutex::new(Vec::new()),
+            file: root.join("grants.json"),
+            opened_files: Mutex::new(Vec::new()),
+            opened_files_path: root.join("opened-files.json"),
+        };
+        let opened = grants.grant_opened_file(&file).unwrap();
+        assert!(grants.ensure(&file).is_ok());
+        assert!(grants.ensure(&opened).is_ok());
+        assert!(grants.ensure(&neighbor).is_err());
+        assert!(grants.ensure(&root).is_err());
+        assert!(grants.grant_opened_file(&root).is_err());
+        let saved: Vec<PathBuf> =
+            serde_json::from_slice(&std::fs::read(&grants.opened_files_path).unwrap()).unwrap();
+        *grants.opened_files.lock().unwrap() = saved;
+        assert!(grants.ensure(&file).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

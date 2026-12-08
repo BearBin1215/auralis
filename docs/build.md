@@ -59,14 +59,19 @@ pnpm typecheck
 
 ## CI
 
-`.github/workflows/build.yml`，推 `v*` tag 触发，自动跑检查、打包并把安装包/便携包/校验和挂到 Release。该工作流尚未在真实 Actions 上跑过，首次使用请手动 Run workflow 验证。
+`.github/workflows/build.yml`，推 `v*` tag 触发，自动执行类型检查、Clippy、Rust 单元测试、渲染层桥接与安装注册回归，打包并把安装包/便携包/校验和挂到 Release。
 
 ## 安装包行为
 
 - 安装模式可选（`installMode: both`）：当前用户安装无需 UAC，装到 `%LOCALAPPDATA%\Auralis`；所有用户安装需要 UAC，装到 `%PROGRAMFILES%\Auralis`；
 - 开始菜单快捷方式 `Auralis.lnk`，卸载项随安装模式写入 `HKCU` 或 `HKLM` 下的 `Software\Microsoft\Windows\CurrentVersion\Uninstall\Auralis`；
 - 安装目录带 `LICENSE`、`LICENSE.upstream`、`NOTICE.md` 三份许可文件；
+- 自动注册 MP3、FLAC、WAV、OGG、M4A、AAC 的「打开方式」，不改写用户已有的默认关联；
+- 文件安装后提供「设为默认音乐播放器」勾选项，新安装默认不勾选，升级读取安装范围内保存的选择。勾选后需在 Windows 设置中选择默认音乐播放器，音乐启动键沿用系统选择；
+- 静默安装 `/S`、被动安装 `/P` 与 `/UPDATE` 沿用保存的注册选择，可用 `/REGISTERDEFAULTS=1` 或 `/REGISTERDEFAULTS=0` 覆盖。卸载移除当前安装范围内属于本安装目录的文件关联与默认应用注册；
 - 未签名，首次运行会触发 SmartScreen「未知发布者」提示。
+
+安装注册回归：`powershell -File scripts/test-windows-integrations.ps1`。脚本编译真实 NSIS hooks，并在 `HKCU\Software\AuralisInstallerRegression` 中验证注册、取消注册、升级保留选择、路径引号与卸载清理，最后移除测试注册表项；不修改实际默认应用。
 
 ## CSP 与权限
 

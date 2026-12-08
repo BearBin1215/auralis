@@ -870,10 +870,8 @@ fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
 
 fn main() {
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            // 第二次启动：把已有窗口叫出来。
-            println!("[single-instance] 已有实例在运行，唤起主窗口");
-            desktop::window::show_main_window(app);
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            desktop::open_files::another_instance(app, argv, cwd);
         }))
         .invoke_handler(tauri::generate_handler![
             ipc_send,
@@ -960,6 +958,7 @@ fn main() {
             media::init(&handle);
             ext::init(&handle);
             source::init(&handle);
+            desktop::open_files::startup(&handle);
             desktop::window::create_main_window(&handle)?;
 
             println!("[amp] config={}", config_path.display());

@@ -27,6 +27,8 @@ struct QueueSnapshot {
     mode: u8,
     /// 是否正在播私人 FM（`playerCore.isFmPlaying`）：队列只有 1 首，播完要再取一首。
     is_fm: bool,
+    /// 系统打开文件后，等待页面接管新曲目，拒绝旧页面尚未完成的队列同步。
+    awaiting_open_sync: bool,
 }
 
 /// 后台播完一首后要做什么。
@@ -85,16 +87,23 @@ fn queue_state() -> &'static Mutex<QueueSnapshot> {
 /// payload 形状：`{ songs: [...], index: number, level: string,
 /// mode?: number, isFm?: boolean }`。缺 `songs` 时按索引做轻量更新，沿用已有列表。
 pub fn handle_sync(payload: &Value) {
-    let mut next = parse_payload(payload);
     let Ok(mut slot) = queue_state().lock() else {
         eprintln!("[queue] 队列锁异常");
         return;
     };
+    apply_sync(&mut slot, payload);
+}
+
+fn apply_sync(slot: &mut QueueSnapshot, payload: &Value) {
     let current_id = slot
         .songs
         .get(slot.index)
         .and_then(|song| song.get("id"))
         .cloned();
+    if slot.awaiting_open_sync && payload.get("currentSongId") != current_id.as_ref() {
+        return;
+    }
+    let mut next = parse_payload(payload);
     if payload.get("songs").is_none() {
         next.songs = std::mem::take(&mut slot.songs);
         next.index = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -154,6 +163,7 @@ fn parse_payload(payload: &Value) -> QueueSnapshot {
         index,
         mode,
         is_fm,
+        awaiting_open_sync: false,
     }
 }
 
@@ -299,6 +309,7 @@ fn resolve_queue_song_url(song: &Value, app: &AppHandle, level: &str) -> Result<
 
 pub fn note_played(song: &Value) {
     if let Ok(mut queue) = queue_state().lock() {
+        queue.awaiting_open_sync = false;
         if let Some(index) = queue
             .songs
             .iter()
@@ -382,6 +393,28 @@ fn enqueue(app: &AppHandle, action: QueueAction) {
 
 pub fn play_relative(app: &AppHandle, delta: i32) {
     enqueue(app, QueueAction::Relative(delta));
+}
+
+/// 从系统打开文件时替换队列并立即播放；提交前失败则保留原队列。
+pub fn open_songs(app: &AppHandle, songs: Vec<Value>, generation: u64) -> Result<(), String> {
+    let first = songs.first().ok_or("没有可打开的音频文件")?;
+    let url = local_play_url(first).ok_or("音频文件地址无效")?;
+    let _commit = super::playback::lock()?;
+    if generation != super::playback::generation() {
+        return Ok(());
+    }
+    app.state::<Arc<AudioEngine>>().play(&url, 0.0)?;
+    let song = first.clone();
+    {
+        let mut slot = queue_state().lock().map_err(|_| "队列锁异常")?;
+        *slot = QueueSnapshot {
+            songs,
+            awaiting_open_sync: true,
+            ..QueueSnapshot::default()
+        };
+    }
+    commit(app.clone(), 0, song, true);
+    Ok(())
 }
 
 #[tauri::command]
@@ -727,6 +760,30 @@ pub fn snapshot(app: &AppHandle) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_open_queue_survives_old_renderer_sync_until_new_song_is_adopted() {
+        let mut queue = QueueSnapshot {
+            songs: vec![json!({"id":"opened"})],
+            awaiting_open_sync: true,
+            ..QueueSnapshot::default()
+        };
+        apply_sync(
+            &mut queue,
+            &json!({"songs":[{"id":"old"}],"currentSongId":"old"}),
+        );
+        assert_eq!(queue.songs[0]["id"], "opened");
+        apply_sync(
+            &mut queue,
+            &json!({"songs":[{"id":"opened"}],"currentSongId":"opened"}),
+        );
+        assert!(!queue.awaiting_open_sync);
+        apply_sync(
+            &mut queue,
+            &json!({"songs":[{"id":"next"}],"currentSongId":"next"}),
+        );
+        assert_eq!(queue.songs[0]["id"], "next");
+    }
 
     #[test]
     fn lightweight_sync_cannot_rewind_native_index_after_a_skip() {

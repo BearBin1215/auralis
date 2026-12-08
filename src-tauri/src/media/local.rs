@@ -140,7 +140,7 @@ fn parse_many(paths: &[String]) -> Vec<Value> {
 }
 
 /// 解析单个文件；任何失败都退回兜底值。
-fn parse_one(path: &Path) -> Value {
+pub(crate) fn parse_one(path: &Path) -> Value {
     let (file_size, modified_time) = fs::metadata(path)
         .map(|metadata| {
             let modified = metadata
@@ -204,7 +204,7 @@ fn parse_one(path: &Path) -> Value {
 }
 
 /// 扩展名是否在支持列表里。
-fn is_supported_audio(path: &Path) -> bool {
+pub(crate) fn is_supported_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| SUPPORTED_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))

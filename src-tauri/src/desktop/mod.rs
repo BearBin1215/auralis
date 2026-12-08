@@ -1,5 +1,6 @@
 pub mod favorite;
 pub mod lyric;
+pub mod open_files;
 pub mod play_history;
 pub mod playback;
 pub mod queue;
