@@ -29,10 +29,10 @@ use crate::AppState;
 
 /// 发布仓库（GitHub owner/repo）。界面的「前往更新」也指向它。
 ///
-/// Auralis 还没有自己的发布仓库，默认留空：此时检查更新直接返回「未配置更新源」，
-/// 而不是去查上游 Electron 仓库（那会拿 5.x 的 Electron 安装包当成我们的更新）。
-/// 发布仓库定下来后填这里，或用配置 `set.appUpdateRepo` 覆盖。
-const DEFAULT_REPO: &str = "";
+/// 不要留空，也不要填成上游的 Electron 仓库，否则会把上游 5.x 的 Electron 安装包
+/// 当成我们的更新。留空时检查更新直接返回「未配置更新源」；配置 `set.appUpdateRepo`
+/// 可覆盖这里。
+const DEFAULT_REPO: &str = "BearBin1215/auralis";
 /// 检查更新的网络超时：接口很快，10 秒足够，也避免卡主线程太久。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// 下载安装包的读块大小。

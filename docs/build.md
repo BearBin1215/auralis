@@ -1,6 +1,6 @@
 # 构建与发布
 
-> 定位：非官方、非商业、小范围分发。仓库：https://github.com/Linternoka/auralis（私有）。
+> 定位：非官方、非商业、小范围分发。仓库：https://github.com/BearBin1215/auralis。
 
 ## 环境
 
@@ -91,7 +91,9 @@ git push origin main --tags
 
 ## 更新与升级
 
-- 应用内更新：`%APPDATA%\com.amp.tauri\config.json` 的 `set.appUpdateRepo` 填 `owner/repo`，重启后「检查更新」可用；目前没有界面入口。只能下载安装包，安装需手动运行。
+- 应用内更新：默认指向 `BearBin1215/auralis`（`src-tauri/src/ext/update.rs` 的 `DEFAULT_REPO`），发 Release 后「检查更新」即可用。需要临时指向别的仓库时，在 `%APPDATA%\com.amp.tauri\config.json` 的 `set.appUpdateRepo` 填 `owner/repo`，重启生效；没有对应的界面入口。
+
+  检查走未认证的 GitHub API，按 IP 限流；仓库若设为私有，接口返回 404，检查更新会直接失败。只能下载安装包，安装需手动运行。
 - 升级：直接覆盖安装，配置在 `%APPDATA%\com.amp.tauri\` 不会丢。
 - 回滚：保留上一版安装包，卸载当前版本后装回。
 - 出问题先看 `%APPDATA%\com.amp.tauri\` 的配置与日志，再确认是否属于 README「已知限制」中列出的问题。
