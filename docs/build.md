@@ -45,6 +45,8 @@ pnpm typecheck
 
 运行 `node scripts/tauri-migration-test.mjs`；设置 `AMP_BACKGROUND_MODE=suspend` 再运行可测挂起。`AMP_TEST_ROOT` 默认是临时目录中的 `auralis-migration-regression`。脚本验证界面、目录/命令权限、加密会话、进程内 API、音源解析与前后台播放；外部 API 检查需要网络。默认忽略的输出恢复测试可用 `cargo test --bin amp-tauri recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。
 
+验证打包后的界面时，执行 `pnpm tauri build --no-bundle --config <override.json>`，以相同的隔离配置和空白 WebView profile 启动生成的程序，再运行 `node scripts/tauri-migration-test.mjs --startup-only`。该检查覆盖启动、恢复保存的播放列表以及原生切歌后界面状态的同步。
+
 同时更新 `CHANGELOG.md` 与 `src-tauri/tauri.conf.json` 的 `version`（`package.json` / `Cargo.toml` 保持一致）。
 
 ## NSIS 离线工具链

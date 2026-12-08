@@ -1,18 +1,5 @@
-/**
- * 播放队列镜像（AMP-PATCH）
- *
- * 界面被后台策略销毁后，托盘与系统媒体键的上一首/下一首由 Rust 接管；那边不知道
- * 播放列表，所以这里把「歌曲列表 + 当前索引 + 播放模式」同步过去
- * （通道 queue:sync）。Rust 侧存在进程级静态变量里，跟窗口生命周期无关；
- * 界面重建先读取 Rust 快照，再启动镜像；恢复期间暂停发送。
- *
- * 播放模式与私人 FM 标志也要同步：Rust 据此决定下一首（单曲循环重播、FM 再取一首、
- * 其它按列表推进），只看歌曲列表是判断不出来的。
- *
- * 挂在渲染层 store 的现有状态上（不新建 store），只在队列、当前曲目或播放模式变化时发送。
- */
+// AMP-PATCH: Rust 依据镜像队列、播放模式和私人 FM 标记切歌。恢复窗口时暂停自动同步，等界面应用原生快照。
 import { throttle } from 'lodash';
-import { SongSourceConfigManager } from './SongSourceConfigManager';
 import { watch } from 'vue';
 
 import { usePlayerCoreStore } from '@/store/modules/playerCore';
@@ -21,14 +8,15 @@ import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { isLocalPlaybackUrl } from '@/utils/playerUtils';
 
+import { SongSourceConfigManager } from './SongSourceConfigManager';
+
 /** 后台只需要曲目信息，剔除歌词等大字段。 */
 const HEAVY_FIELDS = ['lyric', 'song', 'backgroundColor', 'primaryColor'] as const;
 
 /** 合并短时间内的多次变化（切歌会同时改索引和当前歌曲）。 */
 const SYNC_DELAY_MS = 400;
 
-let started = false;
-let lastSerialized = '';
+let lastFields = '';
 let lastSongs = '';
 let paused = false;
 let pendingFlush: Promise<void> = Promise.resolve();
@@ -72,7 +60,6 @@ const flush = async (
   playlist: ReturnType<typeof usePlaylistStore>,
   playerCore: ReturnType<typeof usePlayerCoreStore>
 ) => {
-  if (paused) return;
   const songs = (playlist.playList || []).map(exportSong);
 
   // 当前播放歌曲可能来自播放列表之外的入口（日推点播等），按 id 反查一次，
@@ -86,44 +73,44 @@ const flush = async (
   if (songs.length === 0) index = 0;
   else index = Math.max(0, Math.min(index, songs.length - 1));
 
-  const payload: Record<string, unknown> = {
-    songs,
+  const fields = {
     index,
     currentSongId: currentId ?? null,
-    // 播放模式：0 列表循环 / 1 单曲循环 / 2 随机 / 3 心动（取值见 usePlayMode.ts）。
-    // 后台播完时 Rust 靠它决定重播、随机还是顺序推进。
     mode: Number(playlist.playMode) || 0,
-    // 私人 FM 的队列只有 1 首，播完不是「重播」而是「再取一首」，必须显式告诉 Rust。
     isFm: playerCore.isFmPlaying === true
   };
   const serializedSongs = JSON.stringify(songs);
-  const serialized = JSON.stringify(payload);
-  if (serialized === lastSerialized) return;
-  if (serializedSongs === lastSongs) delete payload.songs;
+  const serializedFields = JSON.stringify(fields);
+  const songsChanged = serializedSongs !== lastSongs;
+  if (!songsChanged && serializedFields === lastFields) return;
 
   try {
     // invoke 回复后才记录已发送内容；索引变化不重传未改变的列表。
-    await (window as any).electron?.ipcRenderer?.invoke('queue:sync', payload);
-    lastSerialized = serialized;
+    await window.electron.ipcRenderer.invoke('queue:sync', songsChanged ? { ...fields, songs } : fields);
+    lastFields = serializedFields;
     lastSongs = serializedSongs;
   } catch (error) {
     console.warn('[queueMirror] 同步队列失败:', error);
   }
 };
 
+/** 原生队列为空的冷启动中调用，自动同步尚未启动。 */
+export const syncSavedQueue = () => flush(usePlaylistStore(), usePlayerCoreStore());
+
 /**
  * 启动队列镜像。只能在主窗口初始化时调用一次（歌词窗不需要队列）。
  */
 export const initQueueMirror = () => {
-  if (!isElectron || started) return;
-  started = true;
+  if (!isElectron || syncNow) return;
 
   const playlist = usePlaylistStore();
   const playerCore = usePlayerCoreStore();
 
   // trailing 节流而非 debounce：连续切歌时至少每 400ms 同步一次，不会被无限推迟。
   const sync = () => {
-    pendingFlush = pendingFlush.then(() => flush(playlist, playerCore));
+    pendingFlush = pendingFlush.then(() => {
+      if (!paused) return flush(playlist, playerCore);
+    });
     return pendingFlush;
   };
   syncNow = sync;
@@ -138,7 +125,6 @@ export const initQueueMirror = () => {
       () => playlist.playList,
       () => playlist.playListIndex,
       () => playerCore.playMusic?.id,
-      // 这两个值变了也要立刻同步：托盘/后台播完的决策完全靠它们。
       () => playlist.playMode,
       () => playerCore.isFmPlaying
     ],

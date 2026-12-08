@@ -33,7 +33,7 @@ import { audioService } from './services/audioService';
 import { applyBackgroundHistory } from './services/backgroundHistory';
 import { applyBackgroundFavorites, initFavoriteMirror, pauseFavoriteMirror } from './services/favoriteMirror';
 import { initLxMusicRunner } from './services/LxMusicSourceRunner';
-import { initQueueMirror, pauseQueueMirror } from './services/queueMirror';
+import { initQueueMirror, pauseQueueMirror, syncSavedQueue } from './services/queueMirror';
 import { isMobile } from './utils';
 import { useAppShortcuts } from './utils/appShortcuts';
 
@@ -165,7 +165,12 @@ const reconcileRenderer = (resume = false): Promise<void> => {
       const sleepTimer = useSleepTimerStore();
       if (snapshot.sleepTimer) sleepTimer.applyKernelSleepTimer(snapshot.sleepTimer);
       else await sleepTimer.syncKernelSleepTimer();
-      await playerCoreStore.initializePlayState(resume || !first || !!snapshot.nowPlaying);
+      const resuming = resume || !first || !!snapshot.nowPlaying;
+      if (!resuming && !snapshot.audio.url && snapshot.queue.songs.length === 0) {
+        // AMP-PATCH: 恢复上次曲目前先同步列表，避免 audio_play 在空队列中只写入当前一首。
+        await syncSavedQueue();
+      }
+      await playerCoreStore.initializePlayState(resuming);
       first = false;
       const result = await ipc.invoke('renderer:ready', snapshot.audio?.revision);
       if (result.ready) {

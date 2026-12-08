@@ -8,6 +8,10 @@ import { tmpdir } from 'node:os';
 
 const root = process.env.AMP_TEST_ROOT || join(tmpdir(), 'auralis-migration-regression');
 const port = Number(process.env.CDP_PORT || 9333);
+const startupOnly = process.argv.includes('--startup-only');
+const webviewHost = startupOnly ? 'tauri.localhost' : '127.0.0.1:1420';
+const playerCore = "document.querySelector('#app')?.__vue_app__?.config.globalProperties.$pinia?._s.get('playerCore')";
+const rendererReady = `!!document.querySelector('.app-container:not([inert])') && !!${playerCore}`;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const checked = [];
 const backgroundMode = process.env.AMP_BACKGROUND_MODE || 'destroy';
@@ -34,7 +38,11 @@ async function waitFor(fn, label, timeout = 12000) {
   throw new Error('等待超时: ' + label);
 }
 async function attach(lyric = false) {
-  const target = await waitFor(async () => (await targets()).find(t => t.type === 'page' && t.url.includes('1420') && t.url.includes('#/lyric') === lyric), 'WebView');
+  const target = await waitFor(async () => (await targets()).find(t => {
+    if (t.type !== 'page') return false;
+    const url = new URL(t.url);
+    return url.host === webviewHost && url.hash.startsWith('#/lyric') === lyric;
+  }), 'WebView');
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   let id = 0; const pending = new Map();
@@ -45,12 +53,56 @@ async function attach(lyric = false) {
   });
   const ev = async expression => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
-  if (!lyric) await waitFor(() => ev('!!document.querySelector(".app-container:not([inert])") && !!document.querySelector("#app").__vue_app__?.config.globalProperties.$pinia?._s.get("playerCore")'), 'renderer reconciliation');
+  try {
+    if (!lyric) await waitFor(() => ev(rendererReady), 'renderer reconciliation');
+  } catch (error) {
+    ws.close();
+    throw error;
+  }
   const invoke = (command, args = {}) => ev(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
   const channel = (name, ...args) => invoke(lyric ? 'lyric_invoke' : 'ipc_invoke', { channel: name, args });
   const fire = (name, ...args) => invoke(lyric ? 'lyric_send' : 'ipc_send', { channel: name, args });
-  return { ev, invoke, channel, fire, close: () => ws.close() };
+  return { ev, invoke, channel, fire, reload: () => send('Page.reload'), close: () => ws.close() };
 }
+
+if (startupOnly) {
+  const app = await attach();
+  try {
+    assert.ok((await app.ev('window.__AMP_BOOTSTRAP__.appDataDir')).endsWith('com.amp.tauri.regression'), '必须使用隔离的应用标识');
+    assert.equal((await app.invoke('audio_status')).url, null, '请用空白 WebView profile 启动发布版');
+    await app.invoke('settings_update', { patch: { autoPlay: false } });
+    await app.ev(`
+      localStorage.setItem('player-core-store', JSON.stringify({ playMusic: ${JSON.stringify(songs[0])} }));
+      localStorage.setItem('playlist-store', JSON.stringify({ playList: ${JSON.stringify(songs)}, playListIndex: 0, playMode: 0 }));
+    `);
+    await app.reload();
+    await waitFor(
+      async () => await app.ev(`${rendererReady} && ${playerCore}.playMusic.id === ${JSON.stringify(songs[0].id)}`) &&
+        (await app.channel('queue:state')).songs.length === songs.length,
+      '发布版恢复保存的播放列表'
+    );
+    check('发布版冷启动后界面可操作，原生队列保留完整列表', (await app.invoke('audio_status')).paused);
+    const volume = (await app.invoke('audio_status')).volume;
+    await app.ev(`document.body.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'ArrowDown', code: 'ArrowDown', ctrlKey: true, altKey: true, bubbles: true
+    }))`);
+    await waitFor(async () => (await app.invoke('audio_status')).volume < volume, '应用内音量快捷键');
+    await app.fire('control-back', 'playpause');
+    await waitFor(async () => (await app.invoke('audio_status')).playing && await app.ev(`${playerCore}.isPlay`), '播放状态同步');
+    for (const [action, song] of [['next', songs[1]], ['prev', songs[0]]]) {
+      await app.fire('control-back', action);
+      await waitFor(async () => (await app.channel('queue:state')).nowPlaying?.id === song.id &&
+        await app.ev(`${playerCore}?.playMusic.id === ${JSON.stringify(song.id)} && ${playerCore}.isPlay`), action);
+    }
+    await app.fire('control-back', 'playpause');
+    await waitFor(async () => (await app.invoke('audio_status')).paused && await app.ev(`!${playerCore}.isPlay`), '暂停状态同步');
+    console.log('PASS 发布版快捷键、播放状态和切歌同步');
+  } finally {
+    app.close();
+  }
+  process.exit(0);
+}
+
 let main; let lyric;
 let scriptRequests = 0;
 const server = createServer((req, res) => {
@@ -62,7 +114,6 @@ const server = createServer((req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   main = await attach();
-  await waitFor(() => main.ev(`!!document.querySelector('#app').__vue_app__?.config.globalProperties.$pinia?._s.get('playerCore')`), 'Vue stores');
   const appData = await main.ev(`window.__AMP_BOOTSTRAP__.appDataDir`);
   assert.ok(appData.endsWith('com.amp.tauri.regression'), '必须使用隔离的应用标识');
   await main.invoke('settings_update', {patch:{backgroundMode}});

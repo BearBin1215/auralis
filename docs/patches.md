@@ -44,7 +44,7 @@
 - `store/modules/sleepTimer.ts`：用户修改定时时通过 `sleep-timer:sync` 提交，Rust 统一执行到期暂停与曲数递减，通过 `sleep-timer:state` 同步结果；恢复窗口读取原生状态，避免重新启用已完成的定时器。
 - `services/favoriteMirror.ts`（新增）：收藏集合同步给 Rust；界面重建时取回后台收藏变更。
 - `services/backgroundHistory.ts`（新增）：把后台切歌期间记下的歌曲合并进本地听歌历史。
-- `App.vue`：启动或恢复时先暂停镜像与界面操作，通过 `renderer:state` / `renderer:ready` 接管最新播放快照，合并后台收藏与播放记录，再恢复同步；桌面歌词窗忽略迷你模式事件（否则歌词页会被导航到迷你播放器）。
+- `App.vue`：启动或恢复时先暂停镜像与界面操作，通过 `renderer:state` / `renderer:ready` 接管最新播放快照，合并后台收藏与播放记录，再恢复同步。冷启动时如果原生队列为空，先同步保存的播放列表，再恢复上次播放的曲目。桌面歌词窗忽略迷你模式事件，避免歌词页被导航到迷你播放器。
 - `store/modules/playerCore.ts`：`isFmPlaying` 加入持久化，界面重建后后台仍能识别正在播放私人 FM。
 - `store/modules/settings.ts`：初始化不回写整份配置，保存时串行提交变化字段，防止旧回复覆盖新修改；Rust 确认写盘后返回并广播结果，曲库目录由原生维护。
 
@@ -67,7 +67,7 @@
 
 ### 5. Tauri 兼容层
 
-- `platform/bridge.ts`：作为首个前端模块加载，使用 Tauri 公开 SDK 适配上游 IPC；统一管理异步监听和取消、窗口权限入口、错误上报与同步配置镜像。Rust 只注入 JSON 快照。
+- `main.ts` 先执行 `platform/bridge.ts` 安装 IPC 兼容层，再加载路由和状态模块，确保这些模块初始化时已能访问 `window.electron`。`platform/bridge.ts` 使用 Tauri 公开 SDK 适配上游 IPC，管理异步监听、窗口权限入口、错误上报与配置镜像。Rust 注入 JSON 快照。
 - `platform/session.ts`、登录组件、用户 store 与请求适配器：凭据交给原生会话，页面只判断登录标记；浏览器预览保留原有 token 流程。
 - `api/music.ts`、`hooks/usePlayerHooks.ts`：点播、下载备用取址和手动重解析调用原生解析链；删除无人使用的前端策略工厂、失败缓存、GD/LX 策略及旧 HTTP IPC 桥。浏览器预览继续调用远程 API，自定义 JSON API 的既有优先级保留。
 - `MusicHook`、`audioService`：移除前端自然结束续播和歌词控制转发；Rust 始终调度切歌，页面按原生快照恢复，不保留待移交动作。
