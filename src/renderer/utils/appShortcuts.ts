@@ -92,7 +92,7 @@ export async function handleShortcutAction(action: ShortcutAction) {
         break;
       case 'volumeUp':
         if (playerStore.getVolume() < 1) {
-          const newVolume = playerStore.increaseVolume(0.1);
+          const newVolume = playerStore.increaseVolume(0.05);
           showToast(
             `${t('player.playBar.volume')}${Math.round(newVolume * 100)}%`,
             'ri-volume-up-line'
@@ -101,7 +101,7 @@ export async function handleShortcutAction(action: ShortcutAction) {
         break;
       case 'volumeDown':
         if (playerStore.getVolume() > 0) {
-          const newVolume = playerStore.decreaseVolume(0.1);
+          const newVolume = playerStore.decreaseVolume(0.05);
           showToast(
             `${t('player.playBar.volume')}${Math.round(newVolume * 100)}%`,
             'ri-volume-down-line'
