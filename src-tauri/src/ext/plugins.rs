@@ -109,7 +109,7 @@ pub fn handle_fetch_music_source_plugin(state: &AppState, args: &Value) -> Value
     };
     let response = match client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "AMP-Tauri")
+        .header(reqwest::header::USER_AGENT, "Auralis")
         .send()
     {
         Ok(response) => response,

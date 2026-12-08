@@ -68,7 +68,7 @@ class PreloadService {
     const url = song.playMusicUrl;
 
     // 界面重建后内核可能还在播这首歌：直接用内核的地址与时长，不再发探测请求。
-    const boot = ((window as any).__AMP_BOOTSTRAP__ || {}) as {
+    const boot = ((window as any).__AURALIS_BOOTSTRAP__ || {}) as {
       audio?: { playing?: boolean; url?: string | null; durationSecs?: number };
       nowPlaying?: { id?: string | number } | null;
     };

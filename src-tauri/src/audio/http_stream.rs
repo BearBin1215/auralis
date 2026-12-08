@@ -185,7 +185,7 @@ impl HttpReader {
             return;
         };
         let spawned = thread::Builder::new()
-            .name("amp-cache-finish".into())
+            .name("auralis-cache-finish".into())
             .spawn(move || {
                 writer.finish();
             });
@@ -358,7 +358,7 @@ fn total_from_response(resp: &Response) -> Option<u64> {
 fn spawn_downloader(client: Client, url: String, shared: &Arc<Shared>) {
     let weak = Arc::downgrade(shared);
     let spawned = thread::Builder::new()
-        .name("amp-http-stream".into())
+        .name("auralis-http-stream".into())
         .spawn(move || loop {
             let Some(shared) = weak.upgrade() else {
                 return;

@@ -691,7 +691,7 @@ watch(
   }
 );
 
-// ===== AMP-PATCH: 歌词窗自己跟内核进度 =====
+// ===== AURALIS-PATCH: 歌词窗自己跟内核进度 =====
 // 上游是主窗口定时把 nowTime/nowIndex 推过来（MusicHook 的 sendLyricToWin）；主窗口在
 // 后台策略下会被销毁，那时歌词窗就冻住。这里订阅 audio:event，初次查询 audio_status，
 // 把 positionSecs 当作唯一时间基准；主窗口只推歌词文本与歌曲信息（内核里没有歌词）。
@@ -700,7 +700,7 @@ const canPollKernel = isTauri();
 
 /** 用内核秒数算当前歌词行。
  *
- * AMP-PATCH: 上游 `lrcTimeArray` 存的是**秒**（`MusicHook.getLrcIndex` 直接拿播放秒数比），
+ * AURALIS-PATCH: 上游 `lrcTimeArray` 存的是**秒**（`MusicHook.getLrcIndex` 直接拿播放秒数比），
  * 这里之前固定按毫秒 `* 1000` 换算，导致内核时间一进播放就大于所有行时间，
  * `currentIndex` 焊死在最后一行 —— 表现就是歌词窗不滚动。现在按秒比较，只有数据明显
  * 是毫秒口径时才换算。
@@ -796,7 +796,7 @@ const stopKernelSync = () => {
   kernelUnlisten = null;
 };
 
-// ===== AMP-PATCH: 主界面不在时歌词窗自己取歌词 =====
+// ===== AURALIS-PATCH: 主界面不在时歌词窗自己取歌词 =====
 // 歌词文本一直由主界面推来（MusicHook.sendLyricToWin）。后台 `destroy` 策略会销毁界面、
 // `suspend` 策略会冻结界面，两种情况都没有发送方：托盘新开的歌词窗是空的，后台切歌后
 // 歌词窗停在上首。这里按内核当前歌曲自己取一份（与主窗口共用同一套解析），主界面可用
@@ -815,7 +815,7 @@ let selfLoadGeneration = 0;
 /** 下一次允许重试取歌词的时间戳（网络失败才用得到）。 */
 let selfRetryAt = 0;
 /** 最近一次知道的当前歌曲：先用建窗时的内核快照，之后靠轮询更新。 */
-let kernelSong: any = (window as any).__AMP_BOOTSTRAP__?.nowPlaying || null;
+let kernelSong: any = (window as any).__AURALIS_BOOTSTRAP__?.nowPlaying || null;
 let kernelSongTimer: number | null = null;
 let startupSelfLoadTimer: number | null = null;
 
@@ -954,7 +954,7 @@ const handleDataUpdate = (parsedData: {
 
   // 根据数据类型处理
   if (parsedData.type === 'update') {
-    // AMP-PATCH: 能接收内核进度时，时间与行索引只能用内核的。
+    // AURALIS-PATCH: 能接收内核进度时，时间与行索引只能用内核的。
     // 否则主窗口每秒推来的旧 nowTime/nowIndex 会和内核抢时间源，当前行来回跳，
     // 表现就是「歌词一直不停滚动」。
     if (canPollKernel) return;
@@ -986,7 +986,7 @@ const handleDataUpdate = (parsedData: {
     playMusic: parsedData.playMusic || ({} as SongResult)
   };
 
-  // AMP-PATCH: 有新歌词时先按内核当前进度把行号摆正（推送里的 nowTime/nowIndex 是主窗口的，
+  // AURALIS-PATCH: 有新歌词时先按内核当前进度把行号摆正（推送里的 nowTime/nowIndex 是主窗口的，
   // 后台切歌或主窗口不在时并不可靠）。
   if (canPollKernel) {
     syncIndexFromKernelTime(lastKernelTime);
@@ -1035,7 +1035,7 @@ onMounted(() => {
   // 主窗口可能已经不在了：自己按内核进度推进歌词。
   void startKernelSync().catch((error) => console.warn('监听内核进度失败:', error));
 
-  // AMP-PATCH: 主界面可能已销毁或挂起，没人推歌词。等一小会儿没等到就自己取；
+  // AURALIS-PATCH: 主界面可能已销毁或挂起，没人推歌词。等一小会儿没等到就自己取；
   // 之后每秒核对当前歌曲，后台切歌、界面被回收后都能跟上。
   startupSelfLoadTimer = window.setTimeout(() => {
     void startupSelfLoad();

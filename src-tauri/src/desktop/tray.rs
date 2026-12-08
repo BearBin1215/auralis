@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use super::{lyric, window};
 use crate::AppState;
 
-const TRAY_ID: &str = "amp-tray";
+const TRAY_ID: &str = "auralis-tray";
 
 const LANGUAGES: [(&str, &str); 5] = [
     ("zh-CN", "简体中文"),

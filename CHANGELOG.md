@@ -4,6 +4,12 @@
 
 ## [未发布]
 
+### 变更
+
+- 内部命名统一为 Auralis，不再沿用上游缩写：Cargo 包名与主程序由 `amp-tauri` 改为 `auralis`（安装目录中的 exe 变为 `auralis.exe`），应用标识由 `com.amp.tauri` 改为 `com.auralis.app`，文件关联与 `mswindowsmusic` 的 ProgID 随之改为 `com.auralis.app.Audio` / `com.auralis.app.Music`。
+- 配置、缓存、登录态与更新下载随标识搬到 `%APPDATA%\com.auralis.app\`，旧目录不自动搬迁：从 0.1.5 及更早版本升级后需要重新设置并重新登录，建议先卸载旧版。
+- 补丁注释标记（`AURALIS-PATCH`）、注入全局（`__AURALIS_BOOTSTRAP__`、`__AURALIS_SHIM__`）、调试与回归用环境变量（`AURALIS_DEBUG_IPC`、`AURALIS_BACKGROUND_MODE`、`AURALIS_TEST_ROOT`、`AURALIS_AUDIO_SELFTEST`、`AURALIS_AUDIO_STATUS_FILE`、`AURALIS_PERF_HIDE_SECS`、`AURALIS_PERF_SUSPEND`、`AURALIS_SMTC_DEBUG`）以及线程名、托盘 ID、窗口标题、User-Agent 一并改名。
+
 ## [0.1.5] - 2026-12-08
 
 ### 新增
@@ -54,7 +60,7 @@
 - 进入迷你模式会把桌面歌词窗导航到迷你播放器（歌词消失）：歌词窗也监听了 `mini-mode` 事件。现在歌词窗忽略该事件，保持 `#/lyric` 路由。
 - 后台拔耳机 / 蓝牙断开可能一直没有声音：自动回退默认设备的监听只在渲染层，界面不在就没人处理。现在界面不可用时由 `desktop/device_watch.rs` 定期比对（默认设备每 15 秒读取一次默认设备名；指定设备每 30 秒枚举一次端点），发现变化才在**新的输出流**上重建解码链并从原位置续播；重建失败则保留原流，不会出现「设备没换成、播放也停了」。
 - 后台切到的歌不会进入听歌历史、下载完成/失败没有提示：后台切歌由 Rust 记入 `background-plays.json`，界面重建或下次启动时合并进 playHistory；下载完成/失败在界面不在时通过托盘提示通知。
-- 排障：新增 `debug-restart-output`（需要 `AMP_DEBUG_IPC=1`），用于验证重建输出流不会打断播放。
+- 排障：新增 `debug-restart-output`（需要 `AURALIS_DEBUG_IPC=1`），用于验证重建输出流不会打断播放。
 
 ## [0.1.2] - 2026-12-04
 
@@ -103,7 +109,7 @@
 
 ### 变更
 
-- 项目改名为 **Auralis**，换用新的几何图形 logo；安装目录、快捷方式与卸载项随产品名变化，`identifier`（`com.amp.tauri`）保持不变，配置与缓存路径不迁移。
+- 项目改名为 **Auralis**，换用新的几何图形 logo；安装目录、快捷方式与卸载项随产品名变化，配置与缓存路径不迁移。
 - 移除上游的推广与捐赠入口：捐赠弹层、公众号/收款码、欢迎下载页、设置里的「捐赠支持」、搜索栏咖啡按钮、标题栏「下载桌面版」、上游仓库与官网更新跳转、页面 SEO 元数据。
 - 关于页新增「与上游的关系」「许可证」「上游项目」三段说明，去掉「点个 star」「官网更新」。
 - 搜索框展开动画改为 `flex-grow` 插值，搜索类型下拉从悬停触发改为点击触发。

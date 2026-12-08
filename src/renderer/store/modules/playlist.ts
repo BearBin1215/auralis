@@ -426,7 +426,7 @@ export const usePlaylistStore = defineStore(
      * @param singleTrackRetryCount 单曲重试次数（同一首歌的重试）
      */
     const _nextPlay = async (singleTrackRetryCount: number = 0) => {
-      if ((window as any).__AMP_BOOTSTRAP__) {
+      if ((window as any).__AURALIS_BOOTSTRAP__) {
         const { flushQueueMirror } = await import('@/services/queueMirror');
         await flushQueueMirror();
         await window.electron.ipcRenderer.invoke('queue:step', 1);
@@ -439,7 +439,7 @@ export const usePlaylistStore = defineStore(
 
         const playerCore = usePlayerCoreStore();
         const sleepTimerStore = useSleepTimerStore();
-        // AMP-PATCH: 列表结束定时也适用于随机/心动列表；FM 与单曲循环沿用原行为。
+        // AURALIS-PATCH: 列表结束定时也适用于随机/心动列表；FM 与单曲循环沿用原行为。
         if (sleepTimerStore.sleepTimer.type === 'end' && playMode.value !== 1 &&
             !playerCore.isFmPlaying && playListIndex.value >= playList.value.length - 1) {
           await sleepTimerStore.stopPlayback();
@@ -546,7 +546,7 @@ export const usePlaylistStore = defineStore(
      * 上一首
      */
     const _prevPlay = async () => {
-      if ((window as any).__AMP_BOOTSTRAP__) {
+      if ((window as any).__AURALIS_BOOTSTRAP__) {
         const { flushQueueMirror } = await import('@/services/queueMirror');
         await flushQueueMirror();
         await window.electron.ipcRenderer.invoke('queue:step', -1);

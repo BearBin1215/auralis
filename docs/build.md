@@ -21,11 +21,11 @@ pnpm tauri build    # Windows 安装包
 | --- | --- |
 | `src-tauri/target/release/bundle/nsis/Auralis_<版本>_x64-setup.exe` | 安装包，主产物 |
 | `Auralis-portable-win-x64.zip` | 便携版（CI 生成，含 exe 与三份许可文件） |
-| `src-tauri/target/release/amp-tauri.exe` | 主程序 |
+| `src-tauri/target/release/auralis.exe` | 主程序 |
 | `dist/` | 前端产物，构建时被打进二进制 |
 | `SHA256SUMS.txt` | 校验和（CI 或手动生成，分发给他人时一起给） |
 
-产物大小随依赖与构建配置变化。安装目录里的 exe 内部名仍是 `amp-tauri.exe`，快捷方式、窗口标题与卸载项显示的是 Auralis。
+产物大小随依赖与构建配置变化。安装目录里的主程序是 `auralis.exe`，与快捷方式、窗口标题和卸载项显示的产品名一致。
 
 ## 发布前检查
 
@@ -33,7 +33,7 @@ pnpm tauri build    # Windows 安装包
 cd src-tauri
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --bin amp-tauri
+cargo test --bin auralis
 cd ..
 pnpm build        # 先构建：生成 auto-imports.d.ts / components.d.ts，typecheck 依赖它们
 pnpm typecheck
@@ -41,9 +41,9 @@ pnpm typecheck
 
 前端状态与桥接回归：`node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs`。
 
-真实应用回归使用独立标识 `com.amp.tauri.regression`、临时 WebView profile 与测试下载/缓存目录，避免操作真实账号和曲库。以配置覆盖文件启动 `pnpm tauri dev --no-watch --config <override.json>`，并设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`、`AMP_DEBUG_IPC=1`、`WEBVIEW2_USER_DATA_FOLDER=<testRoot>/webview`。测试配置将 downloadPath/localMusicDirs 指向 `<testRoot>/music`、diskCacheDir 指向 `<testRoot>/cache`，首次启动建立授权。
+真实应用回归使用独立标识 `com.auralis.app.regression`、临时 WebView profile 与测试下载/缓存目录，避免操作真实账号和曲库。以配置覆盖文件启动 `pnpm tauri dev --no-watch --config <override.json>`，并设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`、`AURALIS_DEBUG_IPC=1`、`WEBVIEW2_USER_DATA_FOLDER=<testRoot>/webview`。测试配置将 downloadPath/localMusicDirs 指向 `<testRoot>/music`、diskCacheDir 指向 `<testRoot>/cache`，首次启动建立授权。
 
-运行 `node scripts/tauri-migration-test.mjs`；设置 `AMP_BACKGROUND_MODE=suspend` 再运行可测挂起。`AMP_TEST_ROOT` 默认是临时目录中的 `auralis-migration-regression`。脚本验证界面、目录/命令权限、加密会话、进程内 API、音源解析与前后台播放；外部 API 检查需要网络。默认忽略的输出恢复测试可用 `cargo test --bin amp-tauri recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。
+运行 `node scripts/tauri-migration-test.mjs`；设置 `AURALIS_BACKGROUND_MODE=suspend` 再运行可测挂起。`AURALIS_TEST_ROOT` 默认是临时目录中的 `auralis-migration-regression`。脚本验证界面、目录/命令权限、加密会话、进程内 API、音源解析与前后台播放；外部 API 检查需要网络。默认忽略的输出恢复测试可用 `cargo test --bin auralis recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。
 
 验证打包后的界面时，执行 `pnpm tauri build --no-bundle --config <override.json>`，以相同的隔离配置和空白 WebView profile 启动生成的程序，再运行 `node scripts/tauri-migration-test.mjs --startup-only`。该检查覆盖启动、恢复保存的播放列表以及原生切歌后界面状态的同步。
 
@@ -53,8 +53,8 @@ pnpm typecheck
 
 `tauri build` 默认会去 GitHub 下载 NSIS 工具链，本机直连不稳时会卡住。预置办法：
 
-1. 下载两份工具：NSIS 3.13 压缩包（`nsis-3.13.zip`，在 [tauri-apps/binary-releases](https://github.com/tauri-apps/binary-releases/releases) 的 Releases 下载）与 `nsis_tauri_utils` 插件 zip（在 [tauri-apps/nsis-tauri-utils](https://github.com/tauri-apps/nsis-tauri-utils/releases) 下载，版本需与第 3 步目录里的 0.6.1 一致），解压后把 NSIS 3.13 与插件放到 `%TEMP%\amp-nsis-tools\nsis-3.13`；
-2. 构建前设置 `$env:NSIS_PATH = "$env:TEMP\amp-nsis-tools\nsis-3.13"`；
+1. 下载两份工具：NSIS 3.13 压缩包（`nsis-3.13.zip`，在 [tauri-apps/binary-releases](https://github.com/tauri-apps/binary-releases/releases) 的 Releases 下载）与 `nsis_tauri_utils` 插件 zip（在 [tauri-apps/nsis-tauri-utils](https://github.com/tauri-apps/nsis-tauri-utils/releases) 下载，版本需与第 3 步目录里的 0.6.1 一致），解压后把 NSIS 3.13 与插件放到 `%TEMP%\auralis-nsis-tools\nsis-3.13`；
+2. 构建前设置 `$env:NSIS_PATH = "$env:TEMP\auralis-nsis-tools\nsis-3.13"`；
 3. 插件 zip 可能被 Defender 误报为 `Trojan:Win32/Suschil!rfn`（NSIS 插件常见误报），解压后把 `nsis_tauri_utils.dll` 放回 `%LOCALAPPDATA%\tauri\NSIS-plugins\nsis_tauri_utils-0.6.1\Plugins\{x86-unicode,x86-ansi,amd64-unicode}` 即可完全离线。
 
 ## CI
@@ -98,12 +98,12 @@ git push origin main --tags
 
 ## 更新与升级
 
-- 应用内更新：默认指向 `BearBin1215/auralis`（`src-tauri/src/ext/update.rs` 的 `DEFAULT_REPO`），发 Release 后「检查更新」即可用。需要临时指向别的仓库时，在 `%APPDATA%\com.amp.tauri\config.json` 的 `set.appUpdateRepo` 填 `owner/repo`，重启生效；没有对应的界面入口。
+- 应用内更新：默认指向 `BearBin1215/auralis`（`src-tauri/src/ext/update.rs` 的 `DEFAULT_REPO`），发 Release 后「检查更新」即可用。需要临时指向别的仓库时，在 `%APPDATA%\com.auralis.app\config.json` 的 `set.appUpdateRepo` 填 `owner/repo`，重启生效；没有对应的界面入口。
 
   检查走未认证的 GitHub API，按 IP 限流；仓库若设为私有，接口返回 404，检查更新会直接失败。只能下载安装包，安装需手动运行。
-- 升级：直接覆盖安装，配置在 `%APPDATA%\com.amp.tauri\` 不会丢。
+- 升级：直接覆盖安装，配置在 `%APPDATA%\com.auralis.app\` 不会丢。应用标识已改为 `com.auralis.app`，从 0.1.5 及更早版本升级不会迁移旧目录，需要重新设置并重新登录。
 - 回滚：保留上一版安装包，卸载当前版本后装回。
-- 出问题先看 `%APPDATA%\com.amp.tauri\` 的配置与日志，再确认是否属于 README「已知限制」中列出的问题。
+- 出问题先看 `%APPDATA%\com.auralis.app\` 的配置与日志，再确认是否属于 README「已知限制」中列出的问题。
 
 ## 分发红线
 

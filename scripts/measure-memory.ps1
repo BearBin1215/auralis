@@ -1,5 +1,5 @@
 # 采样当前应用进程树的内存与空闲 CPU。
-# 用法：pwsh -File scripts/measure-memory.ps1 -ExePath src-tauri\target\debug\amp-tauri.exe [-Seconds 25]
+# 用法：pwsh -File scripts/measure-memory.ps1 -ExePath src-tauri\target\debug\auralis.exe [-Seconds 25]
 param(
   [Parameter(Mandatory = $true)][string]$ExePath,
   [int]$Seconds = 25
@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path $ExePath).Path
 $started = $false
-$existing = Get-Process -Name amp-tauri -ErrorAction SilentlyContinue
+$existing = Get-Process -Name auralis -ErrorAction SilentlyContinue
 if ($existing) {
   $proc = $existing | Select-Object -First 1
   Write-Host "复用已在运行的进程 PID=$($proc.Id)（不会在结束时关闭）"

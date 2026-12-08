@@ -154,7 +154,7 @@ pub fn execute(script: &str, payload: Option<Value>) -> Result<Value, String> {
     let worker = WORKER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Request>(16);
         std::thread::Builder::new()
-            .name("amp-lx".into())
+            .name("auralis-lx".into())
             .spawn(move || {
                 let mut active: Option<(String, ScriptRuntime)> = None;
                 loop {

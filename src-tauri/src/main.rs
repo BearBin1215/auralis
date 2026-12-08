@@ -81,7 +81,7 @@ pub(crate) fn save_native_config(app: &tauri::AppHandle, key: &str, value: Value
     let sender = SAVES.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<SaveJob>();
         std::thread::Builder::new()
-            .name("amp-config".into())
+            .name("auralis-config".into())
             .spawn(move || {
                 while let Ok((app, key, value)) = rx.recv() {
                     app.state::<AppState>()
@@ -170,10 +170,10 @@ fn renderer_snapshot(app: &tauri::AppHandle, state: &AppState) -> Value {
     })
 }
 
-/// 排障开关：AMP_DEBUG_IPC=1 时开放 debug-* 通道。
+/// 排障开关：AURALIS_DEBUG_IPC=1 时开放 debug-* 通道。
 fn debug_ipc_enabled() -> bool {
     cfg!(debug_assertions)
-        && std::env::var("AMP_DEBUG_IPC")
+        && std::env::var("AURALIS_DEBUG_IPC")
             .map(|v| v == "1")
             .unwrap_or(false)
 }
@@ -340,7 +340,7 @@ fn send_jobs() -> &'static std::sync::mpsc::Sender<SendJob> {
     SEND_JOBS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<SendJob>();
         std::thread::Builder::new()
-            .name("amp-ipc-send".into())
+            .name("auralis-ipc-send".into())
             .spawn(move || {
                 while let Ok((app, channel, args)) = rx.recv() {
                     let state = app.state::<AppState>();
@@ -520,7 +520,7 @@ fn ipc_send_blocking(
         }
         "disable-shortcuts" => desktop::shortcuts::disable(),
         "enable-shortcuts" => desktop::shortcuts::enable(&window.app_handle().clone()),
-        // 排障用：AMP_DEBUG_IPC=1 时开放，没有桌面操控授权也能验证「界面不在时的媒体键行为」。
+        // 排障用：AURALIS_DEBUG_IPC=1 时开放，没有桌面操控授权也能验证「界面不在时的媒体键行为」。
         "debug-dispatch" => {
             if debug_ipc_enabled() {
                 if let Some(action) = ipc_util::str_at(&args, 0) {
@@ -528,7 +528,7 @@ fn ipc_send_blocking(
                     desktop::dispatch_action(&window.app_handle().clone(), action);
                 }
             } else {
-                println!("[debug] debug-dispatch 未开放（需要 AMP_DEBUG_IPC=1）");
+                println!("[debug] debug-dispatch 未开放（需要 AURALIS_DEBUG_IPC=1）");
             }
         }
         // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力）。
@@ -727,7 +727,7 @@ async fn ipc_invoke(
         // 排障用：模拟「后台输出设备变化」，验证重建输出流能续播、不会打断播放。
         "debug-restart-output" => {
             if !debug_ipc_enabled() {
-                json!({ "ok": false, "error": "需要 AMP_DEBUG_IPC=1" })
+                json!({ "ok": false, "error": "需要 AURALIS_DEBUG_IPC=1" })
             } else if let Some(engine) = window.try_state::<std::sync::Arc<AudioEngine>>() {
                 let engine = engine.inner().clone();
                 tauri::async_runtime::spawn_blocking(move || match engine.restart_output() {
@@ -863,7 +863,7 @@ fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
     });
 
     format!(
-        "window.__AMP_BOOTSTRAP__ = {};",
+        "window.__AURALIS_BOOTSTRAP__ = {};",
         serde_json::to_string(&bootstrap).unwrap_or_else(|_| "{}".into())
     )
 }
@@ -961,10 +961,10 @@ fn main() {
             desktop::open_files::startup(&handle);
             desktop::window::create_main_window(&handle)?;
 
-            println!("[amp] config={}", config_path.display());
+            println!("[auralis] config={}", config_path.display());
 
-            // 排障用：AMP_SMTC_DEBUG=1 时定期打印系统媒体会话，确认 SMTC 是否上屏。
-            if std::env::var("AMP_SMTC_DEBUG")
+            // 排障用：AURALIS_SMTC_DEBUG=1 时定期打印系统媒体会话，确认 SMTC 是否上屏。
+            if std::env::var("AURALIS_SMTC_DEBUG")
                 .map(|v| v == "1")
                 .unwrap_or(false)
             {
@@ -978,8 +978,8 @@ fn main() {
                 });
             }
 
-            // 排障用自检：AMP_AUDIO_SELFTEST=1 时自动走一遍真实播放链路。
-            if std::env::var("AMP_AUDIO_SELFTEST")
+            // 排障用自检：AURALIS_AUDIO_SELFTEST=1 时自动走一遍真实播放链路。
+            if std::env::var("AURALIS_AUDIO_SELFTEST")
                 .map(|v| v == "1")
                 .unwrap_or(false)
             {
@@ -988,12 +988,12 @@ fn main() {
                 std::thread::spawn(move || audio::selftest::run(engine, selftest_handle));
             }
 
-            // 性能实验用：AMP_PERF_HIDE_SECS=5 启动 5 秒后隐藏窗口；
-            // 再加 AMP_PERF_SUSPEND=1 会在隐藏后调用 WebView2 的 TrySuspend。
-            if let Ok(secs) = std::env::var("AMP_PERF_HIDE_SECS") {
+            // 性能实验用：AURALIS_PERF_HIDE_SECS=5 启动 5 秒后隐藏窗口；
+            // 再加 AURALIS_PERF_SUSPEND=1 会在隐藏后调用 WebView2 的 TrySuspend。
+            if let Ok(secs) = std::env::var("AURALIS_PERF_HIDE_SECS") {
                 if let Ok(secs) = secs.parse::<u64>() {
                     let handle = handle.clone();
-                    let suspend = std::env::var("AMP_PERF_SUSPEND")
+                    let suspend = std::env::var("AURALIS_PERF_SUSPEND")
                         .map(|v| v == "1")
                         .unwrap_or(false);
                     std::thread::spawn(move || {

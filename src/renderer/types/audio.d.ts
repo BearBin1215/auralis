@@ -15,7 +15,7 @@ export type AudioOutputDevice = {
  * 原生播放内核（Rust 侧）对应的音频对象，替代原先基于 Web Audio 的播放库对象。
  * 上层组件只使用这里列出的成员，不感知内核实现。
  */
-export interface AmpSound {
+export interface AuralisSound {
   url: string;
   /** 解码器状态：loaded 表示可以播放，loading 表示 audio_play 尚未完成 */
   state(): 'loaded' | 'loading' | 'unloaded';

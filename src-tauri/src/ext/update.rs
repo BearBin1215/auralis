@@ -435,7 +435,7 @@ fn download_to_dir(app: &AppHandle, asset: &PendingAsset, dir: &Path) -> Result<
         .map_err(|err| format!("HTTP 客户端创建失败: {err}"))?;
     let mut response = client
         .get(&asset.url)
-        .header(reqwest::header::USER_AGENT, "AMP-Tauri")
+        .header(reqwest::header::USER_AGENT, "Auralis")
         .send()
         .map_err(|err| format!("下载请求失败: {err}"))?;
     if !response.status().is_success() {
@@ -554,7 +554,7 @@ fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let api_error = match client
         .get(&api_url)
-        .header(reqwest::header::USER_AGENT, "AMP-Tauri")
+        .header(reqwest::header::USER_AGENT, "Auralis")
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
     {
@@ -572,7 +572,7 @@ fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
     let manifest_url = format!("https://github.com/{repo}/releases/latest/download/latest.json");
     match client
         .get(&manifest_url)
-        .header(reqwest::header::USER_AGENT, "AMP-Tauri")
+        .header(reqwest::header::USER_AGENT, "Auralis")
         .send()
     {
         Ok(response) if response.status().is_success() => {

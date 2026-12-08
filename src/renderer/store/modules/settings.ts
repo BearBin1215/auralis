@@ -3,7 +3,7 @@ import { defineStore } from 'pinia';
 import { ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 
-// AMP-PATCH: 默认配置从主进程目录搬到 @shared（前后端共用一份）
+// AURALIS-PATCH: 默认配置从主进程目录搬到 @shared（前后端共用一份）
 import setDataDefault from '@shared/set.json';
 import homeRouter from '@/router/home';
 import { useMenuStore } from '@/store/modules/menu';
@@ -50,7 +50,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 先定义 setSetData 函数
   const setSetData = (data: any) => {
-    // AMP-PATCH: 设置页可能传来整份设置，只提交实际改动的字段。
+    // AURALIS-PATCH: 设置页可能传来整份设置，只提交实际改动的字段。
     const patch = Object.fromEntries(Object.entries(data).filter(([key, value]) =>
       key !== 'localMusicDirs' && !isEqual(savedData[key], value)));
     if (Object.keys(patch).length === 0) return;
@@ -61,7 +61,7 @@ export const useSettingsStore = defineStore('settings', () => {
     };
 
     if (isElectron) {
-      // AMP-PATCH: 只提交本次变更，保留 Rust 新记下的曲库目录等字段。
+      // AURALIS-PATCH: 只提交本次变更，保留 Rust 新记下的曲库目录等字段。
       const submitted = cloneDeep(patch);
       for (const key of Object.keys(submitted)) pendingKeys.set(key, (pendingKeys.get(key) || 0) + 1);
       saving = saving.then(async () => {

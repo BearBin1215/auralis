@@ -368,7 +368,7 @@ fn enqueue(app: &AppHandle, action: QueueAction) {
     let jobs = JOBS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<(AppHandle, QueueAction, u64)>();
         std::thread::Builder::new()
-            .name("amp-queue".into())
+            .name("auralis-queue".into())
             .spawn(move || {
                 while let Ok((app, action, generation)) = rx.recv() {
                     if generation == super::playback::generation() {
@@ -732,7 +732,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 /// 当前队列 + 内核播放状态的快照。
 ///
 /// 两个用途：
-/// 1. 窗口重建时由 `main.rs` 注入到初始化脚本的 `__AMP_BOOTSTRAP__.queue` 里，
+/// 1. 窗口重建时由 `main.rs` 注入到初始化脚本的 `__AURALIS_BOOTSTRAP__.queue` 里，
 ///    渲染层据此判断「Rust 侧已经切到哪首歌」，避免用 localStorage 旧歌覆盖内核；
 /// 2. `queue:state` invoke 通道，用于排障与渲染层主动查询。
 pub fn snapshot(app: &AppHandle) -> Value {

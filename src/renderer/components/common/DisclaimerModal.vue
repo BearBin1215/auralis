@@ -90,7 +90,7 @@ import { isElectron, isLyricWindow } from '@/utils';
 
 const { t } = useI18n();
 
-// AMP-PATCH: 上游这里还有一个"更新后弹捐赠/公众号二维码"的流程，本项目不保留任何推广与捐赠内容。
+// AURALIS-PATCH: 上游这里还有一个"更新后弹捐赠/公众号二维码"的流程，本项目不保留任何推广与捐赠内容。
 const DISCLAIMER_AGREED_KEY = 'disclaimer_agreed_timestamp';
 
 const showDisclaimer = ref(false);

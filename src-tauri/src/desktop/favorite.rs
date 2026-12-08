@@ -118,7 +118,7 @@ pub fn toggle(app: &AppHandle) {
     if crate::session::cookie(app).is_some() {
         let app = app.clone();
         let spawned = std::thread::Builder::new()
-            .name("amp-favorite-like".into())
+            .name("auralis-favorite-like".into())
             .spawn(move || call_like(&app, &id, favorited));
         if let Err(err) = spawned {
             eprintln!("[favorite] 收藏请求线程启动失败: {err}");

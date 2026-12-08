@@ -150,7 +150,7 @@ fn is_encoded_drive_path(input: &str) -> bool {
 
 /// 打开后的数据源：HTTP 流或本地文件。
 ///
-/// 两者都不是 `Send` 也没关系——它们只活在 `amp-audio` 线程里，和原来的 HttpReader 一样。
+/// 两者都不是 `Send` 也没关系——它们只活在 `auralis-audio` 线程里，和原来的 HttpReader 一样。
 pub enum SourceReader {
     Http(HttpReader),
     /// 本地文件；`len` 是文件字节数，构造解码器时要用（见 `into_decoder`）。
@@ -500,10 +500,10 @@ mod tests {
 
     #[test]
     fn opens_fully_percent_encoded_local_path() {
-        let dir = std::env::temp_dir().join("amp-audio-source-encoded");
+        let dir = std::env::temp_dir().join("auralis-audio-source-encoded");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("amp source 编码.wav");
+        let path = dir.join("auralis source 编码.wav");
         write_test_wav(&path);
 
         // 模拟 `local:///` + encodeURIComponent(完整路径)：冒号、反斜杠、空格、中文全编码。
@@ -555,13 +555,13 @@ mod tests {
 
     #[test]
     fn reports_missing_local_file_instead_of_panicking() {
-        let err = open_error("local:///C:/definitely-not-here/amp-source-missing.mp3");
+        let err = open_error("local:///C:/definitely-not-here/auralis-source-missing.mp3");
         assert!(err.contains("本地音频文件不存在"), "错误文本: {err}");
     }
 
     #[test]
     fn reports_directory_as_not_a_file() {
-        let dir = std::env::temp_dir().join("amp-audio-source-dir");
+        let dir = std::env::temp_dir().join("auralis-audio-source-dir");
         fs::create_dir_all(&dir).unwrap();
         let url = format!("local:///{}", dir.display());
         let err = open_error(&url);
@@ -570,9 +570,9 @@ mod tests {
 
     #[test]
     fn local_wav_reaches_decoder_with_duration_and_seek() {
-        let dir = std::env::temp_dir().join("amp-audio-source-decode");
+        let dir = std::env::temp_dir().join("auralis-audio-source-decode");
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("amp-source-tone.wav");
+        let path = dir.join("auralis-source-tone.wav");
         write_test_wav(&path);
         let url = format!("local:///{}", path.display());
 

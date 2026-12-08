@@ -186,7 +186,7 @@ pub fn show_main_window(app: &AppHandle) {
     // 会让整个应用卡住、invoke 永不返回）。转一手线程后投递的是「排队任务」。
     let app_handle = app.clone();
     std::thread::Builder::new()
-        .name("amp-rebuild-main".into())
+        .name("auralis-rebuild-main".into())
         .spawn(move || {
             let app_for_closure = app_handle.clone();
             let _ = app_handle.run_on_main_thread(move || {

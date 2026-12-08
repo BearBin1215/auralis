@@ -1,12 +1,12 @@
-// 隔离配置启动应用后运行：CDP_PORT=9333，AMP_TEST_ROOT 指向测试目录。
-// 测试数据只在 AMP_TEST_ROOT 中创建，不读取真实账号或曲库。
+// 隔离配置启动应用后运行：CDP_PORT=9333，AURALIS_TEST_ROOT 指向测试目录。
+// 测试数据只在 AURALIS_TEST_ROOT 中创建，不读取真实账号或曲库。
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-const root = process.env.AMP_TEST_ROOT || join(tmpdir(), 'auralis-migration-regression');
+const root = process.env.AURALIS_TEST_ROOT || join(tmpdir(), 'auralis-migration-regression');
 const port = Number(process.env.CDP_PORT || 9333);
 const startupOnly = process.argv.includes('--startup-only');
 const webviewHost = startupOnly ? 'tauri.localhost' : '127.0.0.1:1420';
@@ -14,7 +14,7 @@ const playerCore = "document.querySelector('#app')?.__vue_app__?.config.globalPr
 const rendererReady = `!!document.querySelector('.app-container:not([inert])') && !!${playerCore}`;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const checked = [];
-const backgroundMode = process.env.AMP_BACKGROUND_MODE || 'destroy';
+const backgroundMode = process.env.AURALIS_BACKGROUND_MODE || 'destroy';
 const check = (name, value) => { assert.ok(value, name); checked.push(name); console.log('PASS ' + name); };
 const wave = Buffer.alloc(44 + 22050 * 2 * 40);
 wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
@@ -68,7 +68,7 @@ async function attach(lyric = false) {
 if (startupOnly) {
   const app = await attach();
   try {
-    assert.ok((await app.ev('window.__AMP_BOOTSTRAP__.appDataDir')).endsWith('com.amp.tauri.regression'), '必须使用隔离的应用标识');
+    assert.ok((await app.ev('window.__AURALIS_BOOTSTRAP__.appDataDir')).endsWith('com.auralis.app.regression'), '必须使用隔离的应用标识');
     assert.equal((await app.invoke('audio_status')).url, null, '请用空白 WebView profile 启动发布版');
     await app.invoke('settings_update', { patch: { autoPlay: false } });
     await app.ev(`
@@ -114,8 +114,8 @@ const server = createServer((req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   main = await attach();
-  const appData = await main.ev(`window.__AMP_BOOTSTRAP__.appDataDir`);
-  assert.ok(appData.endsWith('com.amp.tauri.regression'), '必须使用隔离的应用标识');
+  const appData = await main.ev(`window.__AURALIS_BOOTSTRAP__.appDataDir`);
+  assert.ok(appData.endsWith('com.auralis.app.regression'), '必须使用隔离的应用标识');
   await main.invoke('settings_update', {patch:{backgroundMode}});
   await main.invoke('audio_stop');
   await main.channel('sleep-timer:sync', { type: 'none', value: 0 });

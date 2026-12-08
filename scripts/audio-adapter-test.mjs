@@ -97,7 +97,7 @@ async function main() {
     cdp,
     `(async () => {
       const mod = await import('/services/audioService.ts');
-      window.__ampAudio = mod.audioService;
+      window.__auralisAudio = mod.audioService;
       return true;
     })()`
   );
@@ -106,7 +106,7 @@ async function main() {
   const playResult = await evaluate(
     cdp,
     `(async () => {
-      const svc = window.__ampAudio;
+      const svc = window.__auralisAudio;
       const track = {
         id: ${id},
         name: '内核联调曲目',
@@ -133,13 +133,13 @@ async function main() {
   await sleep(3000);
   const p1 = await evaluate(
     cdp,
-    `(() => { const s = window.__ampAudio; const snd = s.getCurrentSound();
+    `(() => { const s = window.__auralisAudio; const snd = s.getCurrentSound();
       return { pos: snd ? snd.seek() : -1, dur: snd ? snd.duration() : -1, playing: s.isActuallyPlaying() }; })()`
   );
   await sleep(2000);
   const p2 = await evaluate(
     cdp,
-    `(() => { const s = window.__ampAudio; const snd = s.getCurrentSound();
+    `(() => { const s = window.__auralisAudio; const snd = s.getCurrentSound();
       return { pos: snd ? snd.seek() : -1, dur: snd ? snd.duration() : -1, playing: s.isActuallyPlaying() }; })()`
   );
   const advanced = p2.pos - p1.pos;
@@ -150,38 +150,38 @@ async function main() {
   );
 
   // 4. seek
-  await evaluate(cdp, `window.__ampAudio.seek(20)`);
+  await evaluate(cdp, `window.__auralisAudio.seek(20)`);
   await sleep(1500);
   const seeked = await evaluate(
     cdp,
-    `(() => { const snd = window.__ampAudio.getCurrentSound(); return snd ? snd.seek() : -1; })()`
+    `(() => { const snd = window.__auralisAudio.getCurrentSound(); return snd ? snd.seek() : -1; })()`
   );
   report('seek 到 20s', seeked > 19.5 && seeked < 23.5, `实际 ${seeked.toFixed(2)}s`);
 
   // 5. 暂停后位置冻结
-  await evaluate(cdp, `window.__ampAudio.pause()`);
+  await evaluate(cdp, `window.__auralisAudio.pause()`);
   await sleep(1200);
   const paused1 = await evaluate(
     cdp,
-    `(() => { const snd = window.__ampAudio.getCurrentSound(); return snd ? snd.seek() : -1; })()`
+    `(() => { const snd = window.__auralisAudio.getCurrentSound(); return snd ? snd.seek() : -1; })()`
   );
   await sleep(1200);
   const paused2 = await evaluate(
     cdp,
-    `(() => { const snd = window.__ampAudio.getCurrentSound(); return snd ? snd.seek() : -1; })()`
+    `(() => { const snd = window.__auralisAudio.getCurrentSound(); return snd ? snd.seek() : -1; })()`
   );
   report(
     '暂停冻结位置',
-    Math.abs(paused2 - paused1) < 0.25 && !(await evaluate(cdp, 'window.__ampAudio.isActuallyPlaying()')),
+    Math.abs(paused2 - paused1) < 0.25 && !(await evaluate(cdp, 'window.__auralisAudio.isActuallyPlaying()')),
     `${paused1.toFixed(2)}s -> ${paused2.toFixed(2)}s`
   );
 
   // 6. 恢复
-  await evaluate(cdp, `window.__ampAudio.getCurrentSound().play()`);
+  await evaluate(cdp, `window.__auralisAudio.getCurrentSound().play()`);
   await sleep(2000);
   const resumed = await evaluate(
     cdp,
-    `(() => { const s = window.__ampAudio; const snd = s.getCurrentSound();
+    `(() => { const s = window.__auralisAudio; const snd = s.getCurrentSound();
       return { pos: snd ? snd.seek() : -1, playing: s.isActuallyPlaying() }; })()`
   );
   report(
@@ -194,7 +194,7 @@ async function main() {
   await evaluate(
     cdp,
     `(() => {
-      const s = window.__ampAudio;
+      const s = window.__auralisAudio;
       s.setEQEnabled(true);
       s.setEQFrequencyGain('31', 6);
       s.setEQFrequencyGain('16000', -4);
@@ -206,7 +206,7 @@ async function main() {
   await sleep(2000);
   const afterEq = await evaluate(
     cdp,
-    `(() => { const s = window.__ampAudio; const snd = s.getCurrentSound();
+    `(() => { const s = window.__auralisAudio; const snd = s.getCurrentSound();
       return { pos: snd ? snd.seek() : -1, playing: s.isActuallyPlaying() }; })()`
   );
   report(
@@ -218,7 +218,7 @@ async function main() {
   // 8. 设备列表（内核枚举）
   const devices = await evaluate(
     cdp,
-    `window.__ampAudio.getAudioOutputDevices().then((result) => result?.devices.slice(0, 5))`
+    `window.__auralisAudio.getAudioOutputDevices().then((result) => result?.devices.slice(0, 5))`
   );
   report(
     '设备枚举',
@@ -227,11 +227,11 @@ async function main() {
   );
 
   // 9. 停止
-  await evaluate(cdp, `window.__ampAudio.stop()`);
+  await evaluate(cdp, `window.__auralisAudio.stop()`);
   await sleep(800);
   const stopped = await evaluate(
     cdp,
-    `({ sound: window.__ampAudio.getCurrentSound(), playing: window.__ampAudio.isActuallyPlaying() })`
+    `({ sound: window.__auralisAudio.getCurrentSound(), playing: window.__auralisAudio.isActuallyPlaying() })`
   );
   report('停止后清空', stopped.sound === null && stopped.playing === false, JSON.stringify(stopped));
 

@@ -187,7 +187,7 @@ export function setAppShortcutsSuspended(suspended: boolean) {
  * 初始化应用内快捷键
  */
 export function initAppShortcuts() {
-  // AMP-PATCH: 播放动作只由主窗口执行，歌词窗使用原生 control-back。
+  // AURALIS-PATCH: 播放动作只由主窗口执行，歌词窗使用原生 control-back。
   if (!isElectron || isLyricWindow.value || appShortcutsInitialized) {
     return;
   }

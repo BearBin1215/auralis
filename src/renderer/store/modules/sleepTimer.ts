@@ -41,7 +41,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
   let kernelRevision = -1;
 
   /**
-   * 把定时状态同步给 Rust（AMP-PATCH）。
+   * 把定时状态同步给 Rust（AURALIS-PATCH）。
    *
    * Rust 统一执行到期暂停与曲数递减；渲染层只在用户修改时提交，收到状态后不再回传。
    */
@@ -73,7 +73,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', () => {
     }
   };
 
-  // AMP-PATCH: Rust 统一计时与计数，恢复窗口只读取状态，避免重新启用已完成的定时器。
+  // AURALIS-PATCH: Rust 统一计时与计数，恢复窗口只读取状态，避免重新启用已完成的定时器。
   if (nativeTimer) {
     window.electron.ipcRenderer.on('sleep-timer:state', (_, state) => applyKernelSleepTimer(state));
   }

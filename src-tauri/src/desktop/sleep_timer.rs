@@ -152,7 +152,7 @@ pub fn init(app: &AppHandle) {
     }
     let app = app.clone();
     let spawned = std::thread::Builder::new()
-        .name("amp-sleep-timer".into())
+        .name("auralis-sleep-timer".into())
         .spawn(move || loop {
             std::thread::sleep(CHECK_INTERVAL);
             check_deadline(&app);

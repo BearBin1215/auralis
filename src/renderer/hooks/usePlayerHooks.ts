@@ -114,15 +114,15 @@ export const getSongUrl = async (
       return await resolveCachedPlaybackUrl(songData.playMusicUrl, songData);
     }
     // 下载仍优先请求会员下载接口，保留上游返回的音质与文件信息。
-    if (isDownloaded && (window as any).__AMP_BOOTSTRAP__) {
+    if (isDownloaded && (window as any).__AURALIS_BOOTSTRAP__) {
       try {
         const response = await getMusicUrl(numericId, true);
         const detail = response.data?.data?.[0];
         if (detail?.url && !detail.freeTrialInfo) return detail;
       } catch { /* 下载接口不可用时继续使用共享解析链。 */ }
     }
-    // AMP-PATCH: 前台点播与后台切歌使用同一原生解析链。
-    if ((window as any).__AMP_BOOTSTRAP__) {
+    // AURALIS-PATCH: 前台点播与后台切歌使用同一原生解析链。
+    if ((window as any).__AURALIS_BOOTSTRAP__) {
       const { invoke } = await import('@tauri-apps/api/core');
       const sources = SongSourceConfigManager.getConfig(id)?.sources;
       const result = await invoke<{ url: string }>('resolve_track', {
@@ -251,8 +251,8 @@ export const getSongUrl = async (
     if ((error as Error).message === 'Request cancelled') {
       throw error;
     }
-    // AMP-PATCH: 原生链已执行全部备用音源，失败后不要再从浏览器启动另一轮解析。
-    if ((window as any).__AMP_BOOTSTRAP__) throw error;
+    // AURALIS-PATCH: 原生链已执行全部备用音源，失败后不要再从浏览器启动另一轮解析。
+    if ((window as any).__AURALIS_BOOTSTRAP__) throw error;
     console.error('官方API请求失败，进入内置备用解析流程:', error);
     const res = await getParsingMusicUrl(numericId, cloneDeep(songData));
     if (isDownloaded) return res?.data?.data as any;

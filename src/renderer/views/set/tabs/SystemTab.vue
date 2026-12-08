@@ -122,7 +122,7 @@ import { useDebounceFn } from '@vueuse/core';
 import { computed, inject, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
-// AMP-PATCH: 默认配置从主进程目录搬到 @shared
+// AURALIS-PATCH: 默认配置从主进程目录搬到 @shared
 import localData from '@shared/set.json';
 import ClearCacheSettings from '@/components/settings/ClearCacheSettings.vue';
 import { useFavoriteStore } from '@/store/modules/favorite';
@@ -437,7 +437,7 @@ const clearCache = async (selectedCacheTypes: string[]) => {
         userStore.handleLogout();
         break;
       case 'settings':
-        // AMP-PATCH: 重置设置复用有回复的设置保存队列。
+        // AURALIS-PATCH: 重置设置复用有回复的设置保存队列。
         await useSettingsStore().setSetData(localData);
         localStorage.removeItem('appSettings');
         localStorage.removeItem('theme');

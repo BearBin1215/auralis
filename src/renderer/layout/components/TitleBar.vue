@@ -1,5 +1,5 @@
 <template>
-  <!-- AMP-PATCH: WebView2 不认 -webkit-app-region，标题栏拖拽改用 data-tauri-drag-region -->
+  <!-- AURALIS-PATCH: WebView2 不认 -webkit-app-region，标题栏拖拽改用 data-tauri-drag-region -->
   <div
     id="title-bar"
     data-tauri-drag-region

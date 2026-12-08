@@ -61,7 +61,7 @@ export const usePlayerCoreStore = defineStore(
     const setIsPlay = (value: boolean) => {
       isPlay.value = value;
       play.value = value;
-      // AMP-PATCH: Tauri 的托盘播放态由内核维护，不再把渲染层状态回传给原生覆盖。
+      // AURALIS-PATCH: Tauri 的托盘播放态由内核维护，不再把渲染层状态回传给原生覆盖。
       if (!isTauri()) window.electron?.ipcRenderer.send('update-play-state', value);
     };
 
@@ -623,14 +623,14 @@ export const usePlayerCoreStore = defineStore(
      * 两种场景：
      * - 冷启动：按持久化的 playMusic 重新解析播放地址并播放（原逻辑）。
      * - 界面重建（后台策略销毁过）：Rust 内核可能已经播到别的歌，初始化脚本里的
-     *   `__AMP_BOOTSTRAP__.queue` / `audio` / `nowPlaying` 才是真相。此时以 Rust 的队列
+     *   `__AURALIS_BOOTSTRAP__.queue` / `audio` / `nowPlaying` 才是真相。此时以 Rust 的队列
      *   索引为准恢复，并直接接管仍在播放的内核（不重新 audio_play），避免把后台切到的歌顶掉。
      */
     const initializePlayState = async (resume = false) => {
       const { useSettingsStore } = await import('./settings');
       const settingStore = useSettingsStore();
 
-      const boot = ((window as any).__AMP_BOOTSTRAP__ || {}) as any;
+      const boot = ((window as any).__AURALIS_BOOTSTRAP__ || {}) as any;
       const kernelAudio = boot.audio || {};
       const kernelSong = boot.nowPlaying as SongResult | undefined;
       const queueSnapshot = boot.queue || {};
@@ -737,7 +737,7 @@ export const usePlayerCoreStore = defineStore(
         if (restoreSong) {
           try {
             console.log('恢复上次播放的音乐:', restoreSong.name);
-            // AMP-PATCH: 后台策略可能销毁过界面，此时内核还在播，界面要按播放态恢复。
+            // AURALIS-PATCH: 后台策略可能销毁过界面，此时内核还在播，界面要按播放态恢复。
             const kernelPlaying = !!(boot.audio?.playing);
             const isPlaying = settingStore.setData.autoPlay || kernelPlaying;
 
@@ -844,7 +844,7 @@ export const usePlayerCoreStore = defineStore(
     persist: {
       key: 'player-core-store',
       storage: localStorage,
-      // AMP-PATCH: isFmPlaying 也要持久化。界面被销毁重建后，队列镜像靠它告诉 Rust
+      // AURALIS-PATCH: isFmPlaying 也要持久化。界面被销毁重建后，队列镜像靠它告诉 Rust
       // 「现在播的是私人 FM」，否则后台会把 FM 当成普通单曲列表、播完停在最后一首。
       pick: [
         'playMusic',

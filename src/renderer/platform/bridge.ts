@@ -1,16 +1,16 @@
-// AMP-PATCH: 保留上游调用形状，底层只使用 Tauri 公开 SDK。
+// AURALIS-PATCH: 保留上游调用形状，底层只使用 Tauri 公开 SDK。
 import { invoke as tauriInvoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 /*
- * AMP Tauri 预加载兼容层
+ * Auralis 预加载兼容层
  *
  * 作为首个前端模块加载，事件与命令使用公开 SDK。
  * 目标：让上游 AlgerMusicPlayer 的渲染层代码在不改动调用点的前提下跑在 Tauri 里。
  *
  * 约定：
- *  - window.__AMP_BOOTSTRAP__ 由 Rust 注入，含配置、登录标记与播放快照。
+ *  - window.__AURALIS_BOOTSTRAP__ 由 Rust 注入，含配置、登录标记与播放快照。
  *  - 所有 Electron IPC 通道名保持不变，统一转成 Tauri 命令/事件：
  *      ipcRenderer.send(channel, ...args)  -> invoke('ipc_send', { channel, args })
  *      ipcRenderer.invoke(channel, ...args) -> invoke('ipc_invoke', { channel, args })
@@ -20,9 +20,9 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 (function () {
   'use strict';
 
-  if ((window as any).__AMP_SHIM__) return;
+  if ((window as any).__AURALIS_SHIM__) return;
 
-  const boot = (window as any).__AMP_BOOTSTRAP__ || {};
+  const boot = (window as any).__AURALIS_BOOTSTRAP__ || {};
   const hasTauri = isTauri();
   if (!hasTauri) return;
   const currentWindow = getCurrentWindow();
@@ -88,7 +88,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
    */
   function invoke(cmd, args: any = undefined): Promise<any> {
     return tauriInvoke(cmd, args).catch((err) => {
-      nativeConsoleError('[amp-shim] invoke 失败:', cmd, describeError(err));
+      nativeConsoleError('[auralis-shim] invoke 失败:', cmd, describeError(err));
       return null;
     });
   }
@@ -99,7 +99,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
    */
   function send(channel, ...args) {
     tauriInvoke(sendCommand, { channel, args }).catch((err) => {
-      nativeConsoleError('[amp-shim] send 失败:', channel, describeError(err));
+      nativeConsoleError('[auralis-shim] send 失败:', channel, describeError(err));
     });
   }
 
@@ -112,8 +112,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
     return tauriInvoke(invokeCommand, { channel: channel, args: args }).catch((err) => {
       const message = describeError(err);
       // 留一条脱敏日志方便排障，再把错误抛给业务方。
-      console.warn('[amp-shim] 通道调用失败:', channel, message);
-      throw new Error('[amp-shim] ' + channel + ': ' + message);
+      console.warn('[auralis-shim] 通道调用失败:', channel, message);
+      throw new Error('[auralis-shim] ' + channel + ': ' + message);
     });
   }
 
@@ -137,7 +137,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
     registration.ready = listen('ipc:' + channel, (event) => {
       if (registration.cancelled) return;
       channelListeners.get(channel)?.forEach((callback) => {
-        try { callback({}, event.payload); } catch (error) { console.error('[amp-bridge] listener', channel, error); }
+        try { callback({}, event.payload); } catch (error) { console.error('[auralis-bridge] listener', channel, error); }
       });
     }, { target: { kind: 'WebviewWindow', label: currentWindowLabel } })
       .then((unlisten) => {
@@ -146,7 +146,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
       })
       .catch((error) => {
         disposeRegistration(channel, registration);
-        console.warn('[amp-bridge] listen failed:', channel, describeError(error));
+        console.warn('[auralis-bridge] listen failed:', channel, describeError(error));
       });
   }
 
@@ -204,7 +204,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
       case 'get-arch':
         return 'x64';
       default:
-        console.debug('[amp-shim] sendSync 未处理:', channel, args);
+        console.debug('[auralis-shim] sendSync 未处理:', channel, args);
         return '';
     }
   }
@@ -221,14 +221,14 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
    * 表现为点了没反应；而 Tauri 里也不应该为外链再开一个 Tauri 窗口。
    * 返回 null 与原生 window.open 被拦截时的行为一致（调用点都没用返回值）。
    */
-  function ampOpenExternal(url: any) {
+  function auralisOpenExternal(url: any) {
     const raw = typeof url === 'string' ? url : url && url.href ? String(url.href) : '';
     const href = raw.trim();
 
     if (/^https?:\/\//i.test(href)) {
       // 失败只记日志：window.open 的调用方不会 await，抛出去就是 unhandledrejection。
       void invokeChannel('open-external', href).catch((err) => {
-        console.error('[amp-shim] 打开外链失败:', describeError(err));
+        console.error('[auralis-shim] 打开外链失败:', describeError(err));
       });
       return null;
     }
@@ -239,7 +239,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
     }
 
     // file: / javascript: / 自定义协议一律不交给系统：那等于把任意协议处理器当执行入口。
-    console.warn('[amp-shim] 拒绝 window.open 非 http(s) 地址:', String(redact(href)).slice(0, 200));
+    console.warn('[auralis-shim] 拒绝 window.open 非 http(s) 地址:', String(redact(href)).slice(0, 200));
     return null;
   }
 
@@ -247,12 +247,12 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
   // 这里失败也只是退化成原生 window.open（外链点了没反应），不该影响其它 shim 能力。
   try {
     Object.defineProperty(window, 'open', {
-      value: ampOpenExternal,
+      value: auralisOpenExternal,
       writable: true,
       configurable: true
     });
   } catch (err) {
-    console.warn('[amp-shim] 覆盖 window.open 失败:', describeError(err));
+    console.warn('[auralis-shim] 覆盖 window.open 失败:', describeError(err));
   }
 
   /* ------------------------------------------------------------------ */
@@ -350,18 +350,18 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
   Object.defineProperty(window, 'ipcRenderer', { value: ipcRenderer, writable: false, configurable: true });
   Object.defineProperty(window, 'api', { value: api, writable: false, configurable: true });
 
-  (window as any).__AMP_SHIM__ = {
+  (window as any).__AURALIS_SHIM__ = {
     version: boot.version || '0.0.0',
     isDev: !!boot.isDev,
     configPath: boot.appDataDir || ''
   };
 
-  console.info('[amp-bridge] ready', (window as any).__AMP_SHIM__);
+  console.info('[auralis-bridge] ready', (window as any).__AURALIS_SHIM__);
   // 给 Rust 侧一个端到端信号：页面脚本已执行且 invoke 通道可用。
   void invoke('shim_ready', {
     payload: {
-      version: (window as any).__AMP_SHIM__.version,
-      isDev: (window as any).__AMP_SHIM__.isDev,
+      version: (window as any).__AURALIS_SHIM__.version,
+      isDev: (window as any).__AURALIS_SHIM__.isDev,
       hasTauri: hasTauri,
       href: location.href
     }

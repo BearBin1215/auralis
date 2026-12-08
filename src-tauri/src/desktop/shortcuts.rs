@@ -81,7 +81,7 @@ pub fn init(app: &AppHandle) {
     let _ = CHANNEL.set(Mutex::new(tx));
     let app_handle = app.clone();
     thread::Builder::new()
-        .name("amp-hotkeys".into())
+        .name("auralis-hotkeys".into())
         .spawn(move || run(app_handle, rx))
         .expect("热键线程启动失败");
     thread::sleep(Duration::from_millis(60));

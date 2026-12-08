@@ -112,7 +112,7 @@ export const parseScriptInfo = (script: string): LxScriptInfo => {
 
 /**
  * 落雪音源脚本执行器
- * AMP-PATCH: 桌面端调用原生运行时，浏览器预览使用 Worker。
+ * AURALIS-PATCH: 桌面端调用原生运行时，浏览器预览使用 Worker。
  */
 export class LxMusicSourceRunner {
   private script: string;

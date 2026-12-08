@@ -47,7 +47,7 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --bin amp-tauri
+        run: cargo test --manifest-path src-tauri/Cargo.toml --bin auralis
 
       - name: Renderer bridge regression
         run: node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs
@@ -61,7 +61,7 @@ jobs:
       - name: Collect artifacts
         shell: pwsh
         run: |
-          $exe = "src-tauri/target/release/amp-tauri.exe"
+          $exe = "src-tauri/target/release/auralis.exe"
           $portable = "portable"
           New-Item -ItemType Directory -Force $portable | Out-Null
           Copy-Item $exe "$portable/Auralis.exe"
@@ -93,4 +93,4 @@ jobs:
           body: |
             Auralis 非官方版本，与上游 Alger Music Player 无隶属关系。
             未签名，Windows SmartScreen 会提示「未知发布者」。
-            从旧名 AMP Tauri 升级请先卸载旧版；配置目录不变。
+            从 0.1.5 及更早版本升级请先卸载旧版；应用标识已改为 `com.auralis.app`，旧配置与登录态不会迁移。

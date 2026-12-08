@@ -1,5 +1,5 @@
 /**
- * AMP-PATCH: 按 Tauri 兼容层（src/renderer/platform/bridge.ts）的实际形状重写桥接类型。
+ * AURALIS-PATCH: 按 Tauri 兼容层（src/renderer/platform/bridge.ts）的实际形状重写桥接类型。
  * 上游原本依赖 src/preload/index.d.ts 里的 Electron 类型；主进程移除后那份声明不再存在，
  * 这里只声明已经实现的接口，未知接口在编译和运行时都会报错。
  */
@@ -88,7 +88,7 @@ declare global {
     ipcRenderer: IpcRendererLike;
     api: IElectronAPI;
     /** Rust 注入的启动配置（见 docs/architecture.md） */
-    __AMP_BOOTSTRAP__?: {
+    __AURALIS_BOOTSTRAP__?: {
       set: Record<string, any>;
       shortcuts: Record<string, any>;
       authenticated: boolean;
@@ -98,7 +98,7 @@ declare global {
       appDataDir: string;
     };
     /** 公开 SDK 桥自报的运行时信息 */
-    __AMP_SHIM__?: { version: string; isDev: boolean; configPath: string };
+    __AURALIS_SHIM__?: { version: string; isDev: boolean; configPath: string };
     /** naive-ui 在 window 上挂的消息/对话框实例（上游写法） */
     $message?: any;
     $dialog?: any;

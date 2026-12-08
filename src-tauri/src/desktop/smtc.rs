@@ -75,7 +75,7 @@ pub struct ISystemMediaTransportControlsInterop_Vtbl {
 }
 
 /// 隐藏宿主窗口的类名。
-const HOST_CLASS: &str = "AmpSmtcHost";
+const HOST_CLASS: &str = "AuralisSmtcHost";
 
 static STARTED: OnceLock<()> = OnceLock::new();
 
@@ -86,7 +86,7 @@ pub fn init(app: &AppHandle, engine: Arc<AudioEngine>) {
     }
     let handle = app.clone();
     thread::Builder::new()
-        .name("amp-smtc".into())
+        .name("auralis-smtc".into())
         .spawn(move || run(handle, engine))
         .expect("SMTC 线程启动失败");
 }
@@ -148,7 +148,7 @@ fn create_host_window() -> Result<HWND, String> {
         };
         RegisterClassW(&wnd_class);
 
-        let title = wide("AMP SMTC Host");
+        let title = wide("Auralis SMTC Host");
         let hwnd = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),

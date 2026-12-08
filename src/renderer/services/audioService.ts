@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
-import type { AmpSound, AudioOutputDevice, PreloadedTrack } from '@/types/audio';
+import type { AuralisSound, AudioOutputDevice, PreloadedTrack } from '@/types/audio';
 import type { SongResult } from '@/types/music';
 
 /** Rust 内核 audio_play / audio_probe 的返回值 */
@@ -62,7 +62,7 @@ interface BootstrapSnapshot {
 }
 
 function readBootstrap(): BootstrapSnapshot {
-  return ((window as any).__AMP_BOOTSTRAP__ || {}) as BootstrapSnapshot;
+  return ((window as any).__AURALIS_BOOTSTRAP__ || {}) as BootstrapSnapshot;
 }
 
 /** EQ 频段顺序，必须与内核约定一致 */
@@ -72,10 +72,10 @@ const EQ_FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as
 const SEEK_SETTLE_MS = 400;
 
 /**
- * 原生内核适配出来的音频对象，实现 AmpSound 接口。
+ * 原生内核适配出来的音频对象，实现 AuralisSound 接口。
  * 位置、时长等状态由 AudioService 统一维护（内核只有一条解码链）。
  */
-class KernelAmpSound implements AmpSound {
+class KernelAuralisSound implements AuralisSound {
   public url: string;
 
   public stateValue: 'loaded' | 'loading' | 'unloaded' = 'loading';
@@ -160,7 +160,7 @@ class KernelAmpSound implements AmpSound {
 class AudioService {
   private rendererActive = !isTauri();
   public readonly kernelListenerReady: Promise<void>;
-  private currentSound: KernelAmpSound | null = null;
+  private currentSound: KernelAuralisSound | null = null;
 
   private currentTrack: SongResult | null = null;
 
@@ -316,7 +316,7 @@ class AudioService {
       }
       case 'end':
       case 'error': {
-        // AMP-PATCH: 结束时更新界面播放态，续播仍由原生队列处理。
+        // AURALIS-PATCH: 结束时更新界面播放态，续播仍由原生队列处理。
         const position = event.type === 'end' ? this.durationSecs : this.getCurrentPosition();
         this.updateFromKernel(position, this.durationSecs, false, this.rendererActive);
         break;
@@ -330,8 +330,8 @@ class AudioService {
     this.rendererActive = active;
   }
 
-  // AMP-PATCH: 窗口恢复或 resume 时直接接管最新快照，不重新启动解码链。
-  public adoptSnapshot(audio: BootstrapAudio, track: SongResult): AmpSound | null {
+  // AURALIS-PATCH: 窗口恢复或 resume 时直接接管最新快照，不重新启动解码链。
+  public adoptSnapshot(audio: BootstrapAudio, track: SongResult): AuralisSound | null {
     this.cancelPendingPlay();
     const boot = readBootstrap();
     boot.audio = audio;
@@ -458,7 +458,7 @@ class AudioService {
     try {
       if (!('mediaSession' in navigator)) return;
 
-      // AMP-PATCH: 上游假定 track.song / track.al 一定存在；本地音乐、外挂音源、
+      // AURALIS-PATCH: 上游假定 track.song / track.al 一定存在；本地音乐、外挂音源、
       // 队列里裁剪过的歌曲对象都可能缺字段，这里全部按可选处理，别让播放链抛错。
       const artists = track.ar?.length
         ? track.ar.map((a) => a.name)
@@ -696,7 +696,7 @@ class AudioService {
    * 接上仍在播放的内核（窗口重建场景）。
    * 只在重建后第一次 play 时尝试，且歌曲 id 必须与内核记录的一致。
    */
-  private tryAdoptKernel(track: SongResult | null): KernelAmpSound | null {
+  private tryAdoptKernel(track: SongResult | null): KernelAuralisSound | null {
     if (this.adoptChecked) return null;
     this.adoptChecked = true;
 
@@ -713,7 +713,7 @@ class AudioService {
       return null;
     }
 
-    const sound = new KernelAmpSound(this, audio.url);
+    const sound = new KernelAuralisSound(this, audio.url);
     sound.stateValue = 'loaded';
     sound.durationSecs = audio.durationSecs ?? 0;
     sound.lastPositionSecs = audio.positionSecs ?? 0;
@@ -754,7 +754,7 @@ class AudioService {
     isPlay: boolean = true,
     seekTime: number = 0,
     existingSound?: PreloadedTrack | null
-  ): Promise<AmpSound> {
+  ): Promise<AuralisSound> {
     // 如果没有提供新的 URL 和 track，且当前有音频实例，则继续播放当前音频
     if (this.currentSound && !url && !track) {
       this.currentSound.play();
@@ -811,7 +811,7 @@ class AudioService {
     const sequence = ++this.playSequence;
     ++this.seekRequestId;
 
-    const playPromise = new Promise<AmpSound>((resolve, reject) => {
+    const playPromise = new Promise<AuralisSound>((resolve, reject) => {
       let retryCount = 0;
 
       const finalize = () => {
@@ -863,14 +863,14 @@ class AudioService {
 
           this.currentTrack = track;
 
-          const newSound = new KernelAmpSound(this, url);
+          const newSound = new KernelAuralisSound(this, url);
           newSound.stateValue = 'loading';
           newSound.durationSecs = fallbackDuration;
           this.currentSound = newSound;
           this.durationSecs = fallbackDuration;
           this.pendingPlayReject = reject;
 
-          // AMP-PATCH: 初始音量、倍速、EQ 与暂停态随播放命令一起提交，不再在加载完成后补发。
+          // AURALIS-PATCH: 初始音量、倍速、EQ 与暂停态随播放命令一起提交，不再在加载完成后补发。
           const { lyric: _lyric, song: _song, ...metadata } = track;
           const args = { url, startSecs: targetPosition, track: metadata, options: {
             paused: !isPlay, volume: this.volumeValue, rate: this.playbackRate,
@@ -961,7 +961,7 @@ class AudioService {
     });
   }
 
-  public getCurrentSound(): AmpSound | null {
+  public getCurrentSound(): AuralisSound | null {
     return this.currentSound;
   }
 
@@ -1031,8 +1031,8 @@ class AudioService {
     }
   }
 
-  /** AmpSound.stop() 的实现入口：停止当前内核播放，但保留 sound 引用（与旧实现一致） */
-  public stopSound(sound: KernelAmpSound): void {
+  /** AuralisSound.stop() 的实现入口：停止当前内核播放，但保留 sound 引用（与旧实现一致） */
+  public stopSound(sound: KernelAuralisSound): void {
     if (this.currentSound !== sound) { sound.stateValue = 'unloaded'; return; }
     this.cancelPendingPlay();
     this.forceResetOperationLock();
@@ -1053,8 +1053,8 @@ class AudioService {
     }
   }
 
-  /** AmpSound.unload() 的实现入口：释放内核资源并清空当前引用 */
-  public unloadSound(sound: KernelAmpSound): void {
+  /** AuralisSound.unload() 的实现入口：释放内核资源并清空当前引用 */
+  public unloadSound(sound: KernelAuralisSound): void {
     this.stopSound(sound);
     sound.stateValue = 'unloaded';
     sound.durationSecs = 0;
@@ -1290,4 +1290,4 @@ class AudioService {
 }
 
 export const audioService = new AudioService();
-export type { AmpSound };
+export type { AuralisSound };

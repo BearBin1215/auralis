@@ -146,7 +146,7 @@ pub(crate) fn media_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
         .map(|dir| dir.join("media"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("amp-media"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("auralis-media"))
 }
 
 /// 取配置的内存快照。拿不到就返回 `Null`，调用点按缺省值处理。

@@ -66,48 +66,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "amp-tauri"
-version = "0.1.5"
-dependencies = [
- "aes",
- "axum",
- "base64 0.22.1",
- "cbc",
- "cfb-mode",
- "ctr",
- "ecb",
- "flate2",
- "lofty",
- "md-5",
- "ncm-api-rs",
- "ofb",
- "qrcode",
- "rand 0.8.8",
- "reqwest 0.12.28",
- "rfd",
- "rodio",
- "rquickjs",
- "rsa",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha1",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tauri-plugin-single-instance",
- "tokio",
- "tower",
- "urlencoding",
- "walkdir",
- "webview2-com",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "windows-future",
- "winreg",
-]
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -287,6 +245,48 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
+name = "auralis"
+version = "0.1.5"
+dependencies = [
+ "aes",
+ "axum",
+ "base64 0.22.1",
+ "cbc",
+ "cfb-mode",
+ "ctr",
+ "ecb",
+ "flate2",
+ "lofty",
+ "md-5",
+ "ncm-api-rs",
+ "ofb",
+ "qrcode",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "rfd",
+ "rodio",
+ "rquickjs",
+ "rsa",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha1",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-single-instance",
+ "tokio",
+ "tower",
+ "urlencoding",
+ "walkdir",
+ "webview2-com",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-future",
+ "winreg",
+]
 
 [[package]]
 name = "autocfg"

@@ -320,7 +320,7 @@ fn cursor_position() -> Option<(f64, f64)> {
 fn spawn_lock_poller(app: &AppHandle) {
     let poller_app = app.clone();
     let spawned = thread::Builder::new()
-        .name("amp-lyric-lock".into())
+        .name("auralis-lyric-lock".into())
         .spawn(move || {
             let mut ignore = false;
             loop {
@@ -467,7 +467,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         LYRIC_LABEL,
         WebviewUrl::App("index.html#/lyric".into()),
     )
-    .title("AMP Lyric")
+    .title("Auralis Lyric")
     .inner_size(width, height)
     .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
     .decorations(false)

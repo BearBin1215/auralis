@@ -71,7 +71,7 @@ async function setup({ savedSong = song(1), kernelSong = savedSong, translate } 
     setInterval: () => ++timerId,
     clearInterval() {},
     window: {
-      __AMP_BOOTSTRAP__: { audio: { url: 'test://audio' }, nowPlaying: kernelSong },
+      __AURALIS_BOOTSTRAP__: { audio: { url: 'test://audio' }, nowPlaying: kernelSong },
       addEventListener: (event, callback) => windowListeners.set(event, callback),
       setInterval: () => ++timerId,
       clearInterval() {},

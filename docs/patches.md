@@ -1,6 +1,6 @@
 # 上游代码与补丁
 
-`src/renderer`、`src/i18n`、`src/shared` 来自上游 [algerkong/AlgerMusicPlayer](https://github.com/algerkong/AlgerMusicPlayer)（MIT），本文件记录上游基线、导入范围、渲染层补丁清单与同步流程。每处补丁在代码里都有 `AMP-PATCH` 注释，逐条细节用 `git log` 查本仓库历史。
+`src/renderer`、`src/i18n`、`src/shared` 来自上游 [algerkong/AlgerMusicPlayer](https://github.com/algerkong/AlgerMusicPlayer)（MIT），本文件记录上游基线、导入范围、渲染层补丁清单与同步流程。每处补丁在代码里都有 `AURALIS-PATCH` 注释，逐条细节用 `git log` 查本仓库历史。
 
 ## 基线
 
@@ -82,7 +82,7 @@
 上游继续在 `main` 上迭代，同步流程：
 
 1. 取新版本 tag，按「导入范围」比对改动量（`git diff --stat v5.1.0 <new> -- src/renderer src/i18n src/shared`），整份替换 `src/renderer`、`src/i18n`、`src/shared`；
-2. 新建分支，用 `git diff` 检查覆盖有没有盖掉本项目的补丁，按上面清单逐组重放（`AMP-PATCH` 注释可 grep）；
+2. 新建分支，用 `git diff` 检查覆盖有没有盖掉本项目的补丁，按上面清单逐组重放（`AURALIS-PATCH` 注释可 grep）；
 3. 上游改动涉及 Electron 专属能力时，同时在 Rust 侧补充对应命令；
 4. 跑 `pnpm typecheck`、`pnpm build`，实测播放、歌词窗、托盘、下载页与设置页；
 5. 合并后更新本文件的基线表。

@@ -42,7 +42,7 @@ pub fn download_dir(app: &AppHandle, config: &Value) -> PathBuf {
 pub fn system_download_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .download_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("amp-downloads"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("auralis-downloads"))
 }
 
 /// 磁盘缓存根目录：配置优先，否则应用本地数据目录下的 `cache`。
@@ -67,7 +67,7 @@ pub fn default_cache_root(app: &AppHandle) -> PathBuf {
     app.path()
         .app_local_data_dir()
         .map(|dir| dir.join("cache"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("amp-cache"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("auralis-cache"))
 }
 
 /// 建目录，失败时把路径带上，便于日志定位。
@@ -450,7 +450,7 @@ mod tests {
 
     /// 测试用临时根目录；名字不同，避免并行测试互相踩。
     fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("amp-paths-test-{name}"));
+        let root = std::env::temp_dir().join(format!("auralis-paths-test-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -460,7 +460,7 @@ mod tests {
     fn unc_paths_are_recognized() {
         assert!(is_unc_path(r"\\server\share\a.mp3"));
         assert!(is_unc_path(r"\\?\C:\music\a.mp3"));
-        assert!(is_unc_path(r"\\.\pipe\amp"));
+        assert!(is_unc_path(r"\\.\pipe\auralis"));
         assert!(is_unc_path("//server/share/a.mp3"));
         assert!(!is_unc_path(r"C:\music\a.mp3"));
         assert!(!is_unc_path("/tmp/a.mp3"));

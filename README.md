@@ -24,7 +24,7 @@
 
 ## 安装
 
-从 Releases 下载 `Auralis_<版本>_x64-setup.exe`，安装时可选择当前用户（无需管理员权限）或所有用户（需要管理员权限）；未签名，SmartScreen 提示时选「仍要运行」。需要 Windows 10 1809+ 与 WebView2（Win11 自带）。配置在 `%APPDATA%\com.amp.tauri\`。
+从 Releases 下载 `Auralis_<版本>_x64-setup.exe`，安装时可选择当前用户（无需管理员权限）或所有用户（需要管理员权限）；未签名，SmartScreen 提示时选「仍要运行」。需要 Windows 10 1809+ 与 WebView2（Win11 自带）。配置在 `%APPDATA%\com.auralis.app\`。
 
 ## 从源码构建
 

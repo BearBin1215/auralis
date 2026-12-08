@@ -4,7 +4,7 @@ import config from '../../../package.json';
 import { APP_UPDATE_STATUS, type AppUpdateState } from '../../shared/appUpdate';
 
 /**
- * AMP-PATCH: 上游这份文件会去 GitHub release 与自家 CDN 拉「最新版本」，
+ * AURALIS-PATCH: 上游这份文件会去 GitHub release 与自家 CDN 拉「最新版本」，
  * 还内置了一串 GitHub 代理节点与上游仓库地址。本项目没有自己的发布仓库，
  * 也不该把用户导向上游 Electron 安装包，所以这里改成：
  *  - Electron/Tauri 下走 Rust 侧 `app-update:*` 通道（可在设置里配置更新仓库）；

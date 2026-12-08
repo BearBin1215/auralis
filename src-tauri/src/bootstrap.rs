@@ -1,4 +1,4 @@
-//! 启动期配置：读写 `%APPDATA%\com.amp.tauri\config.json`，形状与上游 electron-store 一致
+//! 启动期配置：读写 `%APPDATA%\com.auralis.app\config.json`，形状与上游 electron-store 一致
 //! （`{ set: {...}, shortcuts: {...} }`），方便直接复用上游渲染层代码。
 
 use std::fs;
@@ -99,7 +99,7 @@ fn fill_system_defaults(app: &AppHandle, config: &mut Value) {
 
 /// 先写临时文件再替换，规避 Windows 上被占用导致的半截文件。
 ///
-/// AMP-PATCH: 加一把进程级写锁 + 唯一临时文件名。配置的写者来自主线程、`amp-ipc-send`
+/// AURALIS-PATCH: 加一把进程级写锁 + 唯一临时文件名。配置的写者来自主线程、`auralis-ipc-send`
 /// 线程、tokio worker 与窗口事件线程，之前共用固定的 `config.json.tmp`：两个写者同时
 /// 写到一半时，一个 rename 可能把另一个的半截 JSON 提交成正式配置，下次启动解析失败
 /// 就回退默认值（用户设置全丢）。
@@ -126,7 +126,7 @@ mod tests {
     /// 并发写同一路径：每个线程写不同内容，最终文件必须是某一次完整写入的合法 JSON。
     #[test]
     fn write_atomic_survives_concurrent_writers() {
-        let dir = std::env::temp_dir().join(format!("amp-bootstrap-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("auralis-bootstrap-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("建临时目录失败");
         let path = dir.join("config.json");

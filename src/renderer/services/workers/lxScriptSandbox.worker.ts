@@ -102,7 +102,7 @@ const createLxApi = (scriptInfo: LxScriptInfo) => {
       request: 'request',
       updateAlert: 'updateAlert'
     },
-    // AMP-PATCH: 浏览器预览只验证初始化，播放解析由远程 API 处理。
+    // AURALIS-PATCH: 浏览器预览只验证初始化，播放解析由远程 API 处理。
     on: () => {},
     send: (eventName: string, data: any) => {
       if (eventName === 'inited') {

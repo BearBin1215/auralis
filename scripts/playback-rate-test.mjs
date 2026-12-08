@@ -98,7 +98,7 @@ function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHo
       removeItem: (key) => storage.delete(key)
     },
     window: {
-      __AMP_BOOTSTRAP__: { audio, nowPlaying: kernelRate === undefined ? null : song },
+      __AURALIS_BOOTSTRAP__: { audio, nowPlaying: kernelRate === undefined ? null : song },
       addEventListener() {}, dispatchEvent() {},
       electron: { ipcRenderer: { send() {} } }
     },

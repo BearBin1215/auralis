@@ -21,7 +21,7 @@ function shim() {
   const callbacks = new Map();
   const listens = [];
   const unlistens = [];
-  const window = { __AMP_BOOTSTRAP__: { set: {} }, addEventListener() {} };
+  const window = { __AURALIS_BOOTSTRAP__: { set: {} }, addEventListener() {} };
   const deps = {
     '@tauri-apps/api/core': { isTauri: () => true, invoke: async () => null },
     '@tauri-apps/api/window': { getCurrentWindow: () => ({ label: 'lyric' }) },

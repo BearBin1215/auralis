@@ -1148,7 +1148,7 @@ mod tests {
 
     /// 造一份指向临时目录的缓存配置；测试之间用不同名字避免互相踩。
     fn test_config(name: &str, enabled: bool, max_size_mb: u64) -> CacheConfig {
-        let root = std::env::temp_dir().join(format!("amp-cache-test-{name}"));
+        let root = std::env::temp_dir().join(format!("auralis-cache-test-{name}"));
         let _ = fs::remove_dir_all(&root);
         CacheConfig {
             enabled,

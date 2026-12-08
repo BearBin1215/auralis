@@ -1,6 +1,6 @@
 // 验证「后台重建输出流」不会打断播放（release/dev 都可跑）。
 //
-// 走排障通道 `debug-restart-output`（需要 AMP_DEBUG_IPC=1），
+// 走排障通道 `debug-restart-output`（需要 AURALIS_DEBUG_IPC=1），
 // 与内核设备恢复共用输出流重建逻辑。
 //
 // 前置：应用以 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333 启动，

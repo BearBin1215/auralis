@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn scan_reports_missing_folder() {
-        let value = scan(&json!(["D:/definitely-not-exists-amp-test"]), false);
+        let value = scan(&json!(["D:/definitely-not-exists-auralis-test"]), false);
         assert!(value.get("error").is_some());
     }
 
@@ -308,9 +308,9 @@ mod tests {
 
     #[test]
     fn parse_one_reads_real_wav_and_keeps_meta_shape() {
-        let dir = std::env::temp_dir().join("amp-media-test");
+        let dir = std::env::temp_dir().join("auralis-media-test");
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("amp-media-test-tone.wav");
+        let path = dir.join("auralis-media-test-tone.wav");
         write_test_wav(&path);
 
         let meta = parse_one(&path);
@@ -335,7 +335,7 @@ mod tests {
         // 没有标签时用文件名兜底。
         assert_eq!(
             meta.get("title").and_then(Value::as_str),
-            Some("amp-media-test-tone")
+            Some("auralis-media-test-tone")
         );
         assert!(meta.get("duration").and_then(Value::as_u64).unwrap() > 0);
         assert!(meta.get("cover").is_some_and(Value::is_null));
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn scan_finds_wav_and_reports_modified_time() {
-        let dir = std::env::temp_dir().join("amp-media-test-scan");
+        let dir = std::env::temp_dir().join("auralis-media-test-scan");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         let nested = dir.join("sub").join("nested.wav");

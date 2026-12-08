@@ -13,8 +13,8 @@ Unicode true
 !include MUI2.nsh
 !define AURALIS_REGISTRY_ROOT "Software\AuralisInstallerRegression"
 !include "@HOOK@"
-!define BUNDLEID "com.amp.tauri"
-!define MAINBINARYNAME "amp-tauri"
+!define BUNDLEID "com.auralis.app"
+!define MAINBINARYNAME "auralis"
 !define INSTALLMODE "currentUser"
 !define MANUPRODUCTKEY "Software\AuralisInstallerRegression\Product"
 Name "Auralis installer regression"
@@ -79,23 +79,23 @@ try {
 
   Invoke-InstallerTest @('/REGISTERDEFAULTS=1')
   Assert-Integration ($null -ne (Get-TestValue 'RegisteredApplications' 'Auralis')) 'Opt-in registration is missing'
-  Assert-Integration ((Get-TestValue 'Clients\Media\Auralis\Capabilities\URLAssociations' 'mswindowsmusic') -eq 'com.amp.tauri.Music') 'Music launch protocol is missing'
+  Assert-Integration ((Get-TestValue 'Clients\Media\Auralis\Capabilities\URLAssociations' 'mswindowsmusic') -eq 'com.auralis.app.Music') 'Music launch protocol is missing'
   foreach ($taskExt in @('mp3','flac','wav','ogg','m4a','aac')) {
-    Assert-Integration ((Get-TestValue 'Clients\Media\Auralis\Capabilities\FileAssociations' ".$taskExt") -eq 'com.amp.tauri.Audio') "Capability is missing: $taskExt"
+    Assert-Integration ((Get-TestValue 'Clients\Media\Auralis\Capabilities\FileAssociations' ".$taskExt") -eq 'com.auralis.app.Audio') "Capability is missing: $taskExt"
   }
-  $taskCommand = Get-TestValue 'Classes\com.amp.tauri.Audio\shell\open\command'
-  Assert-Integration ($taskCommand -match '^".+Program Files.+amp-tauri[.]exe" "%1"$') 'Executable and file argument must both be quoted'
+  $taskCommand = Get-TestValue 'Classes\com.auralis.app.Audio\shell\open\command'
+  Assert-Integration ($taskCommand -match '^".+Program Files.+auralis[.]exe" "%1"$') 'Executable and file argument must both be quoted'
 
   Invoke-InstallerTest @()
   Assert-Integration ((Get-TestValue 'Product' 'RegisterDefaultApps') -eq 1) 'Upgrade forgot the saved opt-in choice'
   Invoke-InstallerTest @('/REGISTERDEFAULTS=0')
   Assert-Integration ($null -eq (Get-TestValue 'RegisteredApplications' 'Auralis')) 'Opt-out did not remove default candidacy'
-  Assert-Integration (Test-Path -LiteralPath "$taskRegistryPath\Classes\com.amp.tauri.Audio") 'Opt-out removed Open With support'
+  Assert-Integration (Test-Path -LiteralPath "$taskRegistryPath\Classes\com.auralis.app.Audio") 'Opt-out removed Open With support'
 
   Invoke-InstallerTest @('/REGISTERDEFAULTS=1')
   Invoke-InstallerTest @('/UNREGISTER')
   Assert-Integration ($null -eq (Get-TestValue 'RegisteredApplications' 'Auralis')) 'Uninstall left default registration behind'
-  Assert-Integration (-not (Test-Path -LiteralPath "$taskRegistryPath\Classes\com.amp.tauri.Audio")) 'Uninstall left the audio ProgID behind'
+  Assert-Integration (-not (Test-Path -LiteralPath "$taskRegistryPath\Classes\com.auralis.app.Audio")) 'Uninstall left the audio ProgID behind'
   Assert-Integration (-not (Test-Path -LiteralPath "$taskRegistryPath\Classes\.flac")) 'Uninstall left empty extension keys behind'
   Assert-Integration ((Get-TestValue 'Classes\.mp3') -eq 'ExistingPlayer.MP3') 'Uninstall changed another player association'
   Write-Output 'PASS: Open With, optional defaults, saved upgrade choice, quoted paths and uninstall cleanup'

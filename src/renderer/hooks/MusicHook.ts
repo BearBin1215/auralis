@@ -6,7 +6,7 @@ import { computed, type ComputedRef, onUnmounted, ref, watch } from 'vue';
 import useIndexedDB from '@/hooks/IndexDBHook';
 import { audioService } from '@/services/audioService';
 import type { usePlayerStore } from '@/store';
-import type { AmpSound } from '@/types/audio';
+import type { AuralisSound } from '@/types/audio';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { isElectron, isLyricWindow } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
@@ -32,7 +32,7 @@ export const initMusicHook = (store: ReturnType<typeof usePlayerStore>) => {
   setupMusicWatchers();
   setupCorrectionTimeWatcher();
   setupPlayStateWatcher();
-  // AMP-PATCH: 接管内核快照前先注册播放状态监听。
+  // AURALIS-PATCH: 接管内核快照前先注册播放状态监听。
   setupAudioListeners();
 };
 
@@ -49,7 +49,7 @@ export const nowTime = ref(0); // 当前播放时间
 export const allTime = ref(0); // 总播放时间
 export const nowIndex = ref(0); // 当前播放歌词
 export const currentLrcProgress = ref(0); // 来存储当前歌词的进度
-export const sound = ref<AmpSound | null>(audioService.getCurrentSound());
+export const sound = ref<AuralisSound | null>(audioService.getCurrentSound());
 export const isLyricWindowOpen = ref(false); // 新增状态
 export const textColors = ref<any>(getTextColors());
 let parsedLyricSongId: SongResult['id'] | undefined;
@@ -152,7 +152,7 @@ const parseLyricsString = async (
 const setupMusicWatchers = () => {
   const store = getPlayerStore();
 
-  // AMP-PATCH: 恢复主窗口时，歌曲和歌词可能分两次回填；解析完成前保留桌面歌词。
+  // AURALIS-PATCH: 恢复主窗口时，歌曲和歌词可能分两次回填；解析完成前保留桌面歌词。
   watch(
     [() => store.playMusic.id, () => store.playMusic.lyric],
     async ([newId, lyricData], [oldId], onCleanup) => {
@@ -419,7 +419,7 @@ const setupAudioListeners = () => {
     }
   });
 
-  // AMP-PATCH: 重播、FM 续播与自然结束统一由原生队列推进。
+  // AURALIS-PATCH: 重播、FM 续播与自然结束统一由原生队列推进。
 
   audioService.on('previoustrack', () => {
     getPlayerStore().prevPlay();
@@ -637,8 +637,8 @@ export const sendLyricToWin = () => {
     return;
   }
 
-  // AMP-PATCH: 主窗口先恢复本地旧歌，再接管内核；只推送实际播放歌曲的歌词。
-  const boot = windowData.__AMP_BOOTSTRAP__;
+  // AURALIS-PATCH: 主窗口先恢复本地旧歌，再接管内核；只推送实际播放歌曲的歌词。
+  const boot = windowData.__AURALIS_BOOTSTRAP__;
   const currentSongId =
     audioService.getCurrentTrack()?.id ?? (boot?.audio?.url ? boot.nowPlaying?.id : undefined);
   if (currentSongId !== undefined && String(currentSongId) !== String(playMusic.value.id)) return;
@@ -806,7 +806,7 @@ if (isElectron && !isLyricWindow.value) {
     isLyricWindowOpen.value = true;
     sendLyricToWin();
   });
-  // AMP-PATCH: 主窗口重建时歌词窗可能还开着（后台策略只销毁主窗口）。
+  // AURALIS-PATCH: 主窗口重建时歌词窗可能还开着（后台策略只销毁主窗口）。
   // 这里直接问 Rust 真实状态：否则 isLyricWindowOpen 一直是 false，
   // 重建后的主窗口永远不会再给已有的歌词窗推歌词。
   void windowData.electron.ipcRenderer
@@ -899,7 +899,7 @@ window.addEventListener('audio-ready', ((event: CustomEvent) => {
     const { sound: newSound } = event.detail;
     if (newSound) {
       // 更新本地 sound 引用
-      sound.value = newSound as AmpSound;
+      sound.value = newSound as AuralisSound;
 
       // 设置音频监听器
       setupAudioListeners();

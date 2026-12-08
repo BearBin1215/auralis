@@ -8,7 +8,7 @@ export const APP_UPDATE_STATUS = {
   error: 'error'
 } as const;
 
-// AMP-PATCH: 上游默认指向它自己的 Electron 仓库，这里留空，避免把用户导向上游安装包。
+// AURALIS-PATCH: 上游默认指向它自己的 Electron 仓库，这里留空，避免把用户导向上游安装包。
 // 实际链接由 Rust 侧的 `DEFAULT_REPO` 决定（可被 `set.appUpdateRepo` 覆盖），检查更新的
 // 结果通过 `app-update:state` 下发；这里只是收到状态之前的初始值。
 export const APP_UPDATE_RELEASE_URL = '';

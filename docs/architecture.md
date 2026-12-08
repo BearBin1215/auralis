@@ -14,7 +14,7 @@
 
 ## 线程与窗口纪律（硬规则）
 
-1. **所有 rodio/cpal 对象只在一条 `amp-audio` 线程里**。命令通过 mpsc 送进去，每条命令有超时；窗口隐藏、销毁甚至崩溃都不影响播放。
+1. **所有 rodio/cpal 对象只在一条 `auralis-audio` 线程里**。命令通过 mpsc 送进去，每条命令有超时；窗口隐藏、销毁甚至崩溃都不影响播放。
 2. **不要在 UI 线程上同步创建 WebView2 窗口**。在界面线程上调用 `run_on_main_thread` 时，闭包会立即嵌套执行而不是排队，嵌套里建窗口会把消息泵锁死（历史上打开歌词窗/恢复主窗口都会卡死）。所有建窗都从别的线程投递。
 3. **播放与切歌统一由 Rust 执行**，前台按钮、托盘、媒体键和自然结束共用原生队列。收藏与音量在界面可用时更新 store，界面销毁或挂起时由 Rust 处理。
 4. **Rust 持有实际播放索引**：页面通过 `queue:sync` 同步列表、播放模式与 FM 标记；音质与全局音源直接读取原生设置；轻量更新不能用旧界面索引倒退原生状态。登录凭据不随队列传输。
@@ -29,14 +29,14 @@
 | `suspend` | 保留窗口并 `SetIsVisible(false)+TrySuspend` | 数百 MB，界面恢复较快 |
 | `keep` | 只隐藏窗口 | 与前台一致 |
 
-切换方式：改 `%APPDATA%\com.amp.tauri\config.json` 的 `set.backgroundMode`（暂无界面入口）。
+切换方式：改 `%APPDATA%\com.auralis.app\config.json` 的 `set.backgroundMode`（暂无界面入口）。
 
 ## 关键数据流
 
 - **播放**：渲染层 `audio_play` → 内核线程建解码链（数据源 → 解码器 → EQ/变速 → 输出流）→ 进度事件 `audio:event` 回流 → 渲染层/歌词窗更新。
 - **系统打开文件**：首次启动参数和单实例转交参数共用 `desktop/open_files.rs`，校验本地音频文件、解析标签后通过播放提交锁替换原生队列并播放，界面读取原生快照接管；音乐启动协议只唤起播放器。
 - **后台续播**：内核检出「播完/异常中止」→ `handle_track_end` 按播放模式与私人 FM 标记决定重播、顺序推进、停止，或向本地 API 请求私人 FM 的下一首 → 更新托盘与 SMTC。
-- **窗口重建**：建窗时把内核状态、队列快照、配置注入初始化脚本（`__AMP_BOOTSTRAP__`）供首屏使用；渲染层随后走「播放接管」流程与 Rust 对齐，避免用本地旧状态盖掉原生播放。
+- **窗口重建**：建窗时把内核状态、队列快照、配置注入初始化脚本（`__AURALIS_BOOTSTRAP__`）供首屏使用；渲染层随后走「播放接管」流程与 Rust 对齐，避免用本地旧状态盖掉原生播放。
 - **播放接管**：渲染层先暂停队列与收藏镜像、暂不处理内核事件，读取 `renderer:state` 快照，重建列表、定时器与播放状态，再携带内核 `revision` 调用 `renderer:ready`；对齐成功后重新启用镜像并合并收藏与历史变更；播放动作一直在原生执行，不移交给页面。
 - **输出设备恢复**：`audio/engine.rs` 统一处理前台、后台与暂停期间的设备变化，由输出错误回调或设备变化触发重建；系统默认输出每 2 秒检查一次，指定设备每 30 秒检查一次。重建期间保留歌曲、位置、倍速、音量和暂停状态，设备未就绪时重试；渲染层按 `recoveringOutput` 冻结进度，实际选择变化通过 `audio-output-changed` 同步。续播只同步内核实际状态，失败时不自动重新取址。
 - **后台能力兜底**：收藏（`desktop/favorite.rs`）和听歌历史（`desktop/play_history.rs`）在界面销毁/挂起期间由 Rust 接管，渲染层通过 `favorite:sync` 同步镜像、界面重建时用 `favorite:take-changes` / `background-history:take` 取回变更并合并。定时关闭（`desktop/sleep_timer.rs`）反过来常驻 Rust：渲染层只在用户修改时提交 `sleep-timer:sync`，平时接收 `sleep-timer:state`，到期与曲数递减都由 Rust 执行。

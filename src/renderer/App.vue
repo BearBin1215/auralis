@@ -77,7 +77,7 @@ const handleSetLanguage = (value: string) => {
   console.log('应用语言变更:', value);
   if (value) {
     locale.value = value;
-    // AMP-PATCH: 托盘修改语言后同步设置状态，后续保存沿用同一语言。
+    // AURALIS-PATCH: 托盘修改语言后同步设置状态，后续保存沿用同一语言。
     settingsStore.setData.language = value;
   }
 };
@@ -126,7 +126,7 @@ if (isElectron) {
 }
 
 // 后台策略会销毁界面进程，重建时用这里记录的路由回到原页面（迷你模式路由不参与）。
-const LAST_ROUTE_KEY = 'amp-last-route';
+const LAST_ROUTE_KEY = 'auralis-last-route';
 if (isElectron && !isLyricWindow.value) {
   router.afterEach((to) => {
     if (to.path !== '/mini') {
@@ -142,7 +142,7 @@ if (isElectron && !isLyricWindow.value) {
 // 使用应用内快捷键
 useAppShortcuts();
 
-// AMP-PATCH: 建窗快照只供首屏使用；接管前重新读取一份完整快照，监听与状态恢复完成后再交回控制权。
+// AURALIS-PATCH: 建窗快照只供首屏使用；接管前重新读取一份完整快照，监听与状态恢复完成后再交回控制权。
 let restoring: Promise<void> | null = null;
 let reconcileAgain = false;
 const reconcileRenderer = (resume = false): Promise<void> => {
@@ -158,7 +158,7 @@ const reconcileRenderer = (resume = false): Promise<void> => {
     let first = true;
     for (;;) {
       const snapshot = await ipc.invoke('renderer:state');
-      Object.assign((window as any).__AMP_BOOTSTRAP__, snapshot);
+      Object.assign((window as any).__AURALIS_BOOTSTRAP__, snapshot);
       Object.assign(settingsStore.setData, snapshot.set);
       await applyBackgroundFavorites(snapshot.favorites);
       await applyBackgroundHistory(snapshot.history);
@@ -167,7 +167,7 @@ const reconcileRenderer = (resume = false): Promise<void> => {
       else await sleepTimer.syncKernelSleepTimer();
       const resuming = resume || !first || !!snapshot.nowPlaying;
       if (!resuming && !snapshot.audio.url && snapshot.queue.songs.length === 0) {
-        // AMP-PATCH: 恢复上次曲目前先同步列表，避免 audio_play 在空队列中只写入当前一首。
+        // AURALIS-PATCH: 恢复上次曲目前先同步列表，避免 audio_play 在空队列中只写入当前一首。
         await syncSavedQueue();
       }
       await playerCoreStore.initializePlayState(resuming);

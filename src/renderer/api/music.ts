@@ -101,8 +101,8 @@ export const getParsingMusicUrl = async (
   id: number,
   data: SongResult
 ): Promise<MusicParseResult> => {
-  // AMP-PATCH: 手动重解析和下载备用音源同样使用原生解析链。
-  if ((window as any).__AMP_BOOTSTRAP__) {
+  // AURALIS-PATCH: 手动重解析和下载备用音源同样使用原生解析链。
+  if ((window as any).__AURALIS_BOOTSTRAP__) {
     const { invoke } = await import('@tauri-apps/api/core');
     const { SongSourceConfigManager } = await import('@/services/SongSourceConfigManager');
     const sources = SongSourceConfigManager.getConfig(id)?.sources;

@@ -149,7 +149,7 @@ const loginPhone = async () => {
 
 // 切换登录模式（带动画效果）
 const switchToMode = (mode: LoginMode) => {
-  // AMP-PATCH: 上游先置空内容、等 150ms 再切、再等 50ms 恢复，叠加 animate.css 后
+  // AURALIS-PATCH: 上游先置空内容、等 150ms 再切、再等 50ms 恢复，叠加 animate.css 后
   // 一次切 tab 要 0.8s 且中间有空白帧，看着卡。这里直接切换，交给 CSS 过渡。
   if (mode === activeMode.value) return;
   activeMode.value = mode;

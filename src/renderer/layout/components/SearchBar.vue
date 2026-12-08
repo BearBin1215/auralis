@@ -1,7 +1,7 @@
 <template>
   <div class="flex items-center gap-2 pb-4 pr-4 pl-1">
     <!-- ── LEFT: Tabs（搜索展开时隐藏）─────────────── -->
-    <!-- AMP-PATCH: 展开时 tabs 的离场动画要「立即结束」：否则它还会占约 0.2s 宽度，
+    <!-- AURALIS-PATCH: 展开时 tabs 的离场动画要「立即结束」：否则它还会占约 0.2s 宽度，
          搜索框动画走到一半突然被让出的空间一撑，看起来像跳一下。收起时保留入场淡入。 -->
     <transition name="tab-slide" :duration="{ enter: 200, leave: 0 }">
       <div
@@ -70,7 +70,7 @@
               @select="selectSearchType"
               @mousedown.prevent
             >
-              <!-- AMP-PATCH: 原来 trigger="hover" 且 chip 就在输入框里，鼠标划过搜索框右侧就会
+              <!-- AURALIS-PATCH: 原来 trigger="hover" 且 chip 就在输入框里，鼠标划过搜索框右侧就会
                    弹开类型菜单（误触）。改成点击展开，并阻止事件冒泡影响输入框焦点。 -->
               <div class="type-chip" @mousedown.prevent @click.stop>
                 <span>{{
@@ -569,7 +569,7 @@ onMounted(() => {
 }
 
 /* ── Search wrap ─────────────────────────────────────── */
-/* AMP-PATCH: 原来过渡 max-width: 240px → 9999px，像素值跨度过大导致"先窜到位再慢慢挪"的
+/* AURALIS-PATCH: 原来过渡 max-width: 240px → 9999px，像素值跨度过大导致"先窜到位再慢慢挪"的
    卡顿感；改成两个状态 flex-basis 相同、只让 flex-grow 在 0 与 1 之间插值，展开就顺了。 */
 .search-wrap {
   transition: flex-grow 0.24s cubic-bezier(0.4, 0, 0.2, 1);

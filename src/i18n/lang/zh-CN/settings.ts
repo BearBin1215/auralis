@@ -273,7 +273,7 @@ export default {
     latest: '当前已是最新版本',
     hasUpdate: '发现新版本',
     gotoUpdate: '前往更新',
-    // AMP-PATCH: 明确写清本版本与上游的关系（原版只有作者署名，看不出这是重写版）
+    // AURALIS-PATCH: 明确写清本版本与上游的关系（原版只有作者署名，看不出这是重写版）
     upstreamVersion: '界面与业务逻辑来自上游 AlgerMusicPlayer v5.1.0（本版本非上游官方发布）',
     relationTitle: '与上游的关系',
     relationDesc:

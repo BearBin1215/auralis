@@ -155,7 +155,7 @@ const openReleasePage = () => {
 
 
 
-// AMP-PATCH: 只保留上游项目的出处链接（MIT 归属），不再提供「官网下载/点个 star」这类推广入口。
+// AURALIS-PATCH: 只保留上游项目的出处链接（MIT 归属），不再提供「官网下载/点个 star」这类推广入口。
 const openUpstream = () => {
   window.open(setData.value.authorUrl);
 };

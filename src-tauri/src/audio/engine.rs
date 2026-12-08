@@ -1,7 +1,7 @@
 //! 播放内核：rodio 输出 + 自建解码链（HTTP Range 流 + symphonia + 10 段 EQ）。
 //!
 //! 线程模型：所有 rodio / cpal 对象（`OutputStream`、`Sink` 都不保证 Send）只活在
-//! 一条名为 `amp-audio` 的线程里，命令通过 mpsc 送进去、用一次性通道回收结果。
+//! 一条名为 `auralis-audio` 的线程里，命令通过 mpsc 送进去、用一次性通道回收结果。
 //! 渲染层只跟 `AudioEngine` 交互，因此窗口隐藏、WebView 挂起都不会打断播放。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,11 +163,11 @@ impl AudioEngine {
             next_output_check: Instant::now(),
             next_specific_check: Instant::now() + SPECIFIC_CHECK_INTERVAL,
             last_progress: Instant::now(),
-            status_file: std::env::var("AMP_AUDIO_STATUS_FILE").ok(),
+            status_file: std::env::var("AURALIS_AUDIO_STATUS_FILE").ok(),
         };
 
         thread::Builder::new()
-            .name("amp-audio".into())
+            .name("auralis-audio".into())
             .spawn(move || worker.run(rx))
             .expect("音频线程启动失败");
 
@@ -339,7 +339,7 @@ struct Worker {
     next_output_check: Instant,
     next_specific_check: Instant,
     last_progress: Instant,
-    /// 排障用：设置 AMP_AUDIO_STATUS_FILE 时，把播放状态按 250ms 写进该文件。
+    /// 排障用：设置 AURALIS_AUDIO_STATUS_FILE 时，把播放状态按 250ms 写进该文件。
     status_file: Option<String>,
 }
 
@@ -993,7 +993,7 @@ impl Worker {
         }));
     }
 
-    /// 排障用状态落盘（只在 AMP_AUDIO_STATUS_FILE 设置时生效）。
+    /// 排障用状态落盘（只在 AURALIS_AUDIO_STATUS_FILE 设置时生效）。
     fn dump_status(&self, position: f64) {
         let Some(path) = &self.status_file else {
             return;
@@ -1040,7 +1040,7 @@ fn open_output_device(device: rodio::Device, specific: bool) -> Result<OpenedOut
     let stream = OutputStreamBuilder::from_device(device)
         .map_err(|err| format!("读取音频输出配置失败: {err}"))?
         .with_error_callback(move |err| {
-            // WASAPI 在设备失效后可能终止输出线程；这里只置位，由 amp-audio 重建。
+            // WASAPI 在设备失效后可能终止输出线程；这里只置位，由 auralis-audio 重建。
             callback_flag.store(true, Ordering::Release);
             eprintln!("[audio] 输出流失效: {err}");
         })
@@ -1551,9 +1551,9 @@ mod tests {
     /// 播放流程根本到不了 `audio_play`）。本地歌曲必须也能返回真实时长与格式。
     #[test]
     fn probe_reads_local_wav_metadata() {
-        let dir = std::env::temp_dir().join("amp-audio-engine-probe");
+        let dir = std::env::temp_dir().join("auralis-audio-engine-probe");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("amp-probe-tone.wav");
+        let path = dir.join("auralis-probe-tone.wav");
         write_test_wav(&path);
         let url = format!("local:///{}", path.display());
 
@@ -1578,7 +1578,7 @@ mod tests {
 
     #[test]
     fn probe_reports_missing_local_file() {
-        let err = probe_blocking("local:///C:/definitely-not-here/amp-probe-missing.flac")
+        let err = probe_blocking("local:///C:/definitely-not-here/auralis-probe-missing.flac")
             .expect_err("不存在的本地文件应报错");
         assert!(err.contains("本地音频文件不存在"), "错误文本: {err}");
     }

@@ -17,7 +17,7 @@ use crate::ipc_util;
 use crate::AppState;
 
 /// 托盘 icon 的 id，见 `desktop/tray.rs` 的 TRAY_ID。
-const TRAY_ID: &str = "amp-tray";
+const TRAY_ID: &str = "auralis-tray";
 /// 降级通知在托盘上停留的时长。
 const NOTIFY_TOOLTIP_MS: u64 = 6_000;
 
@@ -130,7 +130,7 @@ fn show_notification(app: &AppHandle, args: &Value) {
     let title = payload
         .get("title")
         .and_then(Value::as_str)
-        .unwrap_or("AMP");
+        .unwrap_or("Auralis");
     let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
     notify(app, title, body);
 }

@@ -212,7 +212,7 @@ fn encode_form(form: &Map<String, Value>) -> String {
 
 /// `multipart/form-data` 编码。值都是字符串（脚本只会传文本字段）。
 fn encode_multipart(form: &Map<String, Value>) -> (Vec<u8>, String) {
-    let boundary = format!("----AmpBoundary{:016x}", rand::random::<u64>());
+    let boundary = format!("----AuralisBoundary{:016x}", rand::random::<u64>());
     let mut body: Vec<u8> = Vec::new();
     for (key, value) in form {
         let text = match value {
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn multipart_has_boundary_and_fields() {
         let mut form = Map::new();
-        form.insert("name".into(), json!("amp"));
+        form.insert("name".into(), json!("auralis"));
         let (body, boundary) = encode_multipart(&form);
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains(&format!("--{boundary}")));
@@ -332,7 +332,7 @@ mod tests {
             let mut buffer = [0u8; 4096];
             let read = stream.read(&mut buffer).expect("应能读到请求");
             let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-            let body = r#"{"ok":true,"name":"amp"}"#;
+            let body = r#"{"ok":true,"name":"auralis"}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -354,7 +354,7 @@ mod tests {
 
         assert_eq!(response["statusCode"], json!(200));
         assert_eq!(response["body"]["ok"], json!(true));
-        assert_eq!(response["body"]["name"], json!("amp"));
+        assert_eq!(response["body"]["name"], json!("auralis"));
         assert_eq!(response["isBase64"], json!(false));
 
         let request = server.join().expect("服务线程应正常结束").to_lowercase();

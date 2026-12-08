@@ -1,4 +1,4 @@
-// AMP-PATCH: Rust 依据镜像队列、播放模式和私人 FM 标记切歌。恢复窗口时暂停自动同步，等界面应用原生快照。
+// AURALIS-PATCH: Rust 依据镜像队列、播放模式和私人 FM 标记切歌。恢复窗口时暂停自动同步，等界面应用原生快照。
 import { throttle } from 'lodash';
 import { watch } from 'vue';
 

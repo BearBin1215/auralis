@@ -89,7 +89,7 @@ pub fn init(app: &AppHandle) {
         let worker_app = app.clone();
         let worker_receiver = Arc::clone(&receiver);
         let spawned = thread::Builder::new()
-            .name(format!("amp-download-{index}"))
+            .name(format!("auralis-download-{index}"))
             .spawn(move || worker_loop(worker_app, worker_receiver));
         if let Err(err) = spawned {
             eprintln!("[download] 下载线程启动失败: {err}");
@@ -517,7 +517,7 @@ fn client() -> &'static reqwest::blocking::Client {
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .user_agent("AMP-Tauri/0.1")
+            .user_agent("Auralis/0.1")
             .build()
             .unwrap_or_else(|err| {
                 eprintln!("[download] HTTP 客户端初始化失败，改用默认客户端: {err}");
@@ -1640,7 +1640,7 @@ mod tests {
 
     #[test]
     fn detect_extension_reads_real_file_header() {
-        let path = std::env::temp_dir().join("amp-media-test-ext.bin");
+        let path = std::env::temp_dir().join("auralis-media-test-ext.bin");
 
         std::fs::write(&path, b"fLaC\x00\x00\x00\x22payload").unwrap();
         // 文件头说了算：即使渲染层说这是 mp3，也要按 flac 落盘。
@@ -1680,7 +1680,7 @@ mod tests {
 
     #[test]
     fn detect_extension_falls_back_for_non_audio_type() {
-        let path = std::env::temp_dir().join("amp-media-test-ext-fallback.bin");
+        let path = std::env::temp_dir().join("auralis-media-test-ext-fallback.bin");
         std::fs::write(&path, b"not-an-audio-header").unwrap();
 
         // 白名单内的扩展名（大小写不敏感）照用。
@@ -1696,7 +1696,7 @@ mod tests {
 
     #[test]
     fn detect_extension_rejects_error_pages_and_empty_files() {
-        let path = std::env::temp_dir().join("amp-media-test-ext-html.bin");
+        let path = std::env::temp_dir().join("auralis-media-test-ext-html.bin");
 
         // CDN 错误页：HTTP 200 + HTML 正文，按旧逻辑会被改名成 .flac 记进「已下载」。
         std::fs::write(&path, b"<!DOCTYPE html><html><body>error</body></html>").unwrap();
@@ -1728,7 +1728,7 @@ mod tests {
 
     #[test]
     fn delete_target_allows_records_but_not_arbitrary_paths() {
-        let root = std::env::temp_dir().join("amp-media-test-delete-roots");
+        let root = std::env::temp_dir().join("auralis-media-test-delete-roots");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let inside = root.join("a.mp3");
@@ -1737,7 +1737,7 @@ mod tests {
         // 没有下载记录，即使位于下载目录也拒绝删除。
         assert!(delete_target(&inside.to_string_lossy(), false).is_err());
         // 记录里列出的文件可能在别的目录（换过下载目录），放行。
-        let elsewhere = std::env::temp_dir().join("amp-media-test-delete-elsewhere.mp3");
+        let elsewhere = std::env::temp_dir().join("auralis-media-test-delete-elsewhere.mp3");
         assert!(delete_target(&elsewhere.to_string_lossy(), true).is_ok());
         // 既不在记录里也不在下载目录内：拒绝。
         assert!(delete_target(&elsewhere.to_string_lossy(), false).is_err());
@@ -1749,7 +1749,7 @@ mod tests {
 
     #[test]
     fn recorded_file_allows_only_the_existing_download() {
-        let dir = std::env::temp_dir().join("amp-media-test-recorded-file");
+        let dir = std::env::temp_dir().join("auralis-media-test-recorded-file");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("download.mp3");
         let neighbor = dir.join("neighbor.mp3");
@@ -1856,8 +1856,8 @@ mod tests {
 
     #[test]
     fn task_registry_tracks_queue_progress_and_release() {
-        let filename = "amp-test-task - 测试";
-        mark_pending(filename, &json!({ "id": 7, "name": "amp-test-task" }));
+        let filename = "auralis-test-task - 测试";
+        mark_pending(filename, &json!({ "id": 7, "name": "auralis-test-task" }));
         assert!(is_pending(filename));
 
         let snapshot = tasks_snapshot();
@@ -1897,7 +1897,7 @@ mod tests {
 
     #[test]
     fn latest_downloaded_path_prefers_newest_existing_file() {
-        let dir = std::env::temp_dir().join("amp-media-test-lookup");
+        let dir = std::env::temp_dir().join("auralis-media-test-lookup");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let older = dir.join("old.mp3");
@@ -1935,7 +1935,7 @@ mod tests {
 
     #[test]
     fn downloaded_ids_skip_missing_files_and_dedupe() {
-        let dir = std::env::temp_dir().join("amp-media-test-ids");
+        let dir = std::env::temp_dir().join("auralis-media-test-ids");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let first = dir.join("a.mp3");
@@ -1968,7 +1968,7 @@ mod tests {
 
     #[test]
     fn garbage_record_files_are_detected() {
-        let dir = std::env::temp_dir().join("amp-media-test-garbage");
+        let dir = std::env::temp_dir().join("auralis-media-test-garbage");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -2000,7 +2000,7 @@ mod tests {
 
     #[test]
     fn finalize_replaces_garbage_target_but_keeps_valid_files() {
-        let dir = std::env::temp_dir().join("amp-media-test-finalize");
+        let dir = std::env::temp_dir().join("auralis-media-test-finalize");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -2034,7 +2034,7 @@ mod tests {
 
     #[test]
     fn align_missing_paths_relinks_moved_files() {
-        let root = std::env::temp_dir().join("amp-media-test-align");
+        let root = std::env::temp_dir().join("auralis-media-test-align");
         let _ = fs::remove_dir_all(&root);
         let old_dir = root.join("old");
         let new_dir = root.join("new");
@@ -2075,7 +2075,7 @@ mod tests {
 
     #[test]
     fn restore_from_history_recovers_moved_files_only() {
-        let root = std::env::temp_dir().join("amp-media-test-restore");
+        let root = std::env::temp_dir().join("auralis-media-test-restore");
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("music");
         fs::create_dir_all(&dir).unwrap();
@@ -2116,7 +2116,7 @@ mod tests {
 
     #[test]
     fn download_store_round_trips_songs_and_history() {
-        let dir = std::env::temp_dir().join("amp-media-test-store");
+        let dir = std::env::temp_dir().join("auralis-media-test-store");
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("downloads.json");
 
