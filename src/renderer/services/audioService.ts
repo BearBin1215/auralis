@@ -267,7 +267,7 @@ class AudioService {
     if (typeof kernelVolume === 'number') {
       this.volumeValue = Math.max(0, Math.min(1, kernelVolume));
       localStorage.setItem('volume', this.volumeValue.toString());
-    } else if (!(window.location?.hash || '').includes('/lyric')) {
+    } else {
       invoke('audio_set_volume', { volume: this.volumeValue }).catch((error) => {
         console.warn('初始化内核音量失败:', error);
       });

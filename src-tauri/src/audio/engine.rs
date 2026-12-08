@@ -897,13 +897,15 @@ impl Worker {
 
         if !self.paused && self.last_progress.elapsed() >= PROGRESS_INTERVAL {
             self.last_progress = Instant::now();
-            self.emit(&json!({
+            let status = json!({
                 "type": "progress",
                 "positionSecs": position,
                 "durationSecs": duration,
                 "playing": true,
                 "rate": self.rate,
-            }));
+            });
+            self.emit(&status);
+            crate::desktop::lyric::on_audio_progress(&self.app, &status);
             self.dump_status(position);
         }
     }
@@ -936,6 +938,13 @@ impl Worker {
             return;
         };
 
+        crate::desktop::lyric::on_playback_changed(
+            &self.app,
+            &json!({
+                "type":"finished","positionSecs":final_position,"durationSecs":duration,
+                "rate":self.rate,"playing":false,"paused":false,"recoveringOutput":false
+            }),
+        );
         match kind {
             StopKind::Finished => {
                 self.emit(&json!({ "type": "end" }));
@@ -982,7 +991,7 @@ impl Worker {
                     .run_on_main_thread(move || crate::desktop::tray::refresh(&app));
             }
         }
-        self.emit(&json!({
+        let status = json!({
             "type": "state",
             "rate": self.rate,
             "playing": self.sink.is_some() && !self.paused && !self.recovering_output,
@@ -990,7 +999,9 @@ impl Worker {
             "recoveringOutput": self.recovering_output,
             "positionSecs": position,
             "durationSecs": self.duration_secs(),
-        }));
+        });
+        self.emit(&status);
+        crate::desktop::lyric::on_playback_changed(&self.app, &status);
     }
 
     /// 排障用状态落盘（只在 AURALIS_AUDIO_STATUS_FILE 设置时生效）。
@@ -1173,8 +1184,9 @@ pub async fn audio_play(
             crate::desktop::queue::note_played(&track);
             let state = app.state::<crate::AppState>();
             if let Ok(mut slot) = state.now_playing.lock() {
-                *slot = Some(track);
+                *slot = Some(track.clone());
             }
+            crate::desktop::lyric::on_song_changed(&app, &track);
             crate::desktop::tray::refresh(&app);
         }
         Ok(serde_json::to_value(info).unwrap_or(Value::Null))

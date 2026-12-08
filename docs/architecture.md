@@ -8,7 +8,7 @@
 | 平台桥 | `src/renderer/platform` | 使用 Tauri 公开 SDK 适配上游 IPC 调用；同步读取启动快照与设置镜像 |
 | 桥接/命令 | `src-tauri/src/main.rs` | 命令注册、IPC 分发、启动流程、外链校验 |
 | 播放内核 | `src-tauri/src/audio` | rodio + symphonia，HTTP Range 流或本地文件读取、EQ、变速 |
-| 桌面外壳 | `src-tauri/src/desktop` | 窗口、托盘、快捷键、SMTC、桌面歌词窗、后台队列 |
+| 桌面外壳 | `src-tauri/src/desktop` | 窗口、托盘、快捷键、SMTC、Win32 原生桌面歌词窗、后台队列 |
 | 媒体层 | `src-tauri/src/media` | 下载队列、本地曲库、磁盘缓存、路径校验 |
 | 扩展层 | `src-tauri/src/ext` | LX 音源代理、插件导入、登录窗、更新、远程控制 |
 
@@ -37,6 +37,8 @@
 - **系统打开文件**：首次启动参数和单实例转交参数共用 `desktop/open_files.rs`，校验本地音频文件、解析标签后通过播放提交锁替换原生队列并播放，界面读取原生快照接管；音乐启动协议只唤起播放器。
 - **后台续播**：内核检出「播完/异常中止」→ `handle_track_end` 按播放模式与私人 FM 标记决定重播、顺序推进、停止，或向本地 API 请求私人 FM 的下一首 → 更新托盘与 SMTC。
 - **窗口重建**：建窗时把内核状态、队列快照、配置注入初始化脚本（`__AURALIS_BOOTSTRAP__`）供首屏使用；渲染层随后走「播放接管」流程与 Rust 对齐，避免用本地旧状态盖掉原生播放。
+- **桌面歌词**：歌词窗由 `desktop/lyric_native.rs` 在独立 Win32 线程创建为分层原生窗口，使用 Direct2D/DirectWrite 绘制；歌词文本、翻译、逐字高亮、播放进度和控制动作均由 Rust 侧维护，主窗口销毁后仍可继续显示。歌词窗不创建 WebView。
+  歌词模型和 LRC/YRC 解析位于 `desktop/lyric_model.rs`，时间戳统一为毫秒。内核状态通过原生队列更新歌词时钟，播放期间按倍速插值，暂停、停止和输出恢复期间冻结进度。取词请求绑定窗口和歌曲版本，主窗口推送的已翻译歌词使旧请求失效；布局只缓存可见行，暂停后仅在内容或窗口状态变化时重绘。
 - **播放接管**：渲染层先暂停队列与收藏镜像、暂不处理内核事件，读取 `renderer:state` 快照，重建列表、定时器与播放状态，再携带内核 `revision` 调用 `renderer:ready`；对齐成功后重新启用镜像并合并收藏与历史变更；播放动作一直在原生执行，不移交给页面。
 - **输出设备恢复**：`audio/engine.rs` 统一处理前台、后台与暂停期间的设备变化，由输出错误回调或设备变化触发重建；系统默认输出每 2 秒检查一次，指定设备每 30 秒检查一次。重建期间保留歌曲、位置、倍速、音量和暂停状态，设备未就绪时重试；渲染层按 `recoveringOutput` 冻结进度，实际选择变化通过 `audio-output-changed` 同步。续播只同步内核实际状态，失败时不自动重新取址。
 - **后台能力兜底**：收藏（`desktop/favorite.rs`）和听歌历史（`desktop/play_history.rs`）在界面销毁/挂起期间由 Rust 接管，渲染层通过 `favorite:sync` 同步镜像、界面重建时用 `favorite:take-changes` / `background-history:take` 取回变更并合并。定时关闭（`desktop/sleep_timer.rs`）反过来常驻 Rust：渲染层只在用户修改时提交 `sleep-timer:sync`，平时接收 `sleep-timer:state`，到期与曲数递减都由 Rust 执行。
@@ -45,7 +47,7 @@
 
 ## 安全边界
 
-- 主窗口与歌词窗使用独立 Tauri capability；歌词窗只允许播放控制、歌词和自身窗口操作，远程登录窗没有本地命令权限。
+- 主窗口使用 Tauri capability；桌面歌词是进程内 Win32 原生窗口，不暴露 WebView 命令面；远程登录窗没有本地命令权限。
 - 文件目录授权保存在独立的 `directory-grants.json`。首次升级迁移已有配置，后续只由原生选择框授权；页面改设置不能扩大范围。读文件兼容已有下载记录，删除要求精确下载记录；拒绝 UNC 与目录穿越。
 - 系统打开的音频文件由原生参数入口授权，精确文件路径保存在 `opened-files.json`，支持下次恢复播放；不授予父目录或相邻文件的读取权限，也不增加删除权限。
 - 外链只允许 http/https，统一交给系统浏览器；主窗口拦截非本地源导航。

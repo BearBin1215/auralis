@@ -27,8 +27,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
   if (!hasTauri) return;
   const currentWindow = getCurrentWindow();
   const currentWindowLabel = currentWindow.label;
-  const sendCommand = currentWindowLabel === 'lyric' ? 'lyric_send' : 'ipc_send';
-  const invokeCommand = currentWindowLabel === 'lyric' ? 'lyric_invoke' : 'ipc_invoke';
+  const sendCommand = 'ipc_send';
+  const invokeCommand = 'ipc_invoke';
 
   // 下面会把 console.error 换成「同时上报 Rust」的版本；先留一份原生的，
   // 给 shim 自己的 IPC 失败日志用，避免日志→上报→失败→再打日志的死循环。

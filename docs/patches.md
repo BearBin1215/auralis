@@ -38,13 +38,12 @@
 - `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断；初始音量、倍速、EQ 与暂停态随播放命令一并提交，已失效的请求与旧音频对象不再干扰当前歌曲。
 - 输出设备恢复统一由 Rust 内核处理；前端同步 `audio-output-changed` 的实际选择，按 `recoveringOutput` 冻结失效输出的进度，避免设备恢复失败时重新取址或跳歌。窗口恢复沿用内核倍速，不再延迟重设。
 - `hooks/MusicHook.ts`：切歌、歌词推送与媒体会话元数据改为读取内核状态；内核数据缺失的字段按可选值处理。统一监听歌曲与歌词回填，解析完成且属于实际播放歌曲后才推送；主窗口重建期间保留桌面歌词已有内容，避免被「暂无歌词」或本地旧歌的歌词覆盖而闪烁。
-- `views/lyric/index.vue`：歌词窗订阅内核进度事件，初次读取快照并按倍速插值（`lrcTimeArray` 按秒比较），主窗口销毁后仍继续滚动；停播时保留已有歌词位置，避免零进度使歌词跳回首行；主界面不在时按 `lyric:state` 的当前曲目自行取词（后台打开歌词窗、后台切歌都能加载）。
-- `services/lyricLoader.ts`（新增）：歌词取用与解析（磁盘缓存 / 本地 API、逐字歌词、翻译行对齐），主窗口 `loadLrc` 与桌面歌词窗共用，避免两套解析规则走样。
+- `desktop/lyric_native.rs`、`desktop/lyric_model.rs`（新增）：桌面歌词改为独立 Win32 分层窗口，使用 Direct2D/DirectWrite 绘制歌词、翻译和逐字高亮；歌词取用、解析、校正、播放进度和控制动作均由 Rust 维护，主窗口销毁后仍可运行。
 - `services/queueMirror.ts`：把队列/索引/播放模式/私人 FM 标记同步给 Rust；音质与全局音源读取原生设置，列表未变时只发轻量字段；发送串行化，收到成功回复才记录已同步内容。镜像队列时保留未过期的在线播放地址（自定义 API / 外挂直链 / 缓存地址）并同步每首歌单独指定的 `enabledSources`，供后台切歌解析。
 - `store/modules/sleepTimer.ts`：用户修改定时时通过 `sleep-timer:sync` 提交，Rust 统一执行到期暂停与曲数递减，通过 `sleep-timer:state` 同步结果；恢复窗口读取原生状态，避免重新启用已完成的定时器。
 - `services/favoriteMirror.ts`（新增）：收藏集合同步给 Rust；界面重建时取回后台收藏变更。
 - `services/backgroundHistory.ts`（新增）：把后台切歌期间记下的歌曲合并进本地听歌历史。
-- `App.vue`：启动或恢复时先暂停镜像与界面操作，通过 `renderer:state` / `renderer:ready` 接管最新播放快照，合并后台收藏与播放记录，再恢复同步。冷启动时如果原生队列为空，先同步保存的播放列表，再恢复上次播放的曲目。桌面歌词窗忽略迷你模式事件，避免歌词页被导航到迷你播放器。
+- `App.vue`：启动或恢复时先暂停镜像与界面操作，通过 `renderer:state` / `renderer:ready` 接管最新播放快照，合并后台收藏与播放记录，再恢复同步。冷启动时如果原生队列为空，先同步保存的播放列表，再恢复上次播放的曲目；将旧 localStorage 中的桌面歌词设置、字号与校正记录一次性迁入原生配置。
 - `store/modules/playerCore.ts`：`isFmPlaying` 加入持久化，界面重建后后台仍能识别正在播放私人 FM。
 - `store/modules/settings.ts`：初始化不回写整份配置，保存时串行提交变化字段，防止旧回复覆盖新修改；Rust 确认写盘后返回并广播结果，曲库目录由原生维护。
 
@@ -52,9 +51,8 @@
 
 - `layout/components/TitleBar.vue`：无边框窗口的拖拽与窗口按钮走 Tauri 命令。
 - 迷你模式、桌面歌词窗、登录窗、快捷键设置、更新检查等界面能力改为调用 Tauri 命令（`utils/update.ts` 走 `app-update:*` 通道）。
-- `shared/shortcuts.ts`、`components/settings/ShortcutSettings.vue`、`utils/appShortcuts.ts`：添加桌面歌词开关动作，默认全局 `Ctrl+Alt+D`；应用内模式调用同一原生开关通道。`views/lyric/index.vue`：锁按钮在锁定时保持可见，支持从托盘解锁并保存状态。
-- `views/lyric/index.vue`：拖动时检查主鼠标键是否仍按下，并在释放、失焦和卸载时移除监听器；原生端同步检查系统按键状态，防止遗漏释放事件后继续跟随鼠标。锁按钮常驻后移除旧悬停状态和鼠标离开通知，显示由 CSS 控制。
-- `components/lyric/ThemeColorPanel.vue`：阻止面板内的鼠标按下事件冒泡，关闭、选色和输入时不再触发外层窗口拖动。
+- `shared/shortcuts.ts`、`components/settings/ShortcutSettings.vue`、`utils/appShortcuts.ts`：添加桌面歌词开关动作，默认全局 `Ctrl+Alt+D`；应用内模式调用同一原生开关通道。原生歌词窗提供锁定、置顶、拖动、缩放和托盘解锁。
+- 删除 `views/lyric/index.vue`、`ThemeColorPanel.vue`、歌词路由及专用 WebView IPC/权限；颜色选择使用 Win32 对话框。主窗口仅在歌词解析完成、窗口就绪或播放接管后提交歌词文本，进度由 Rust 内核直接提供。
 - `views/set/tabs/AboutTab.vue`、`ServerSetting.vue`：外链统一走系统浏览器，不再用 `window.open`。
 
 ### 4. 界面行为与性能

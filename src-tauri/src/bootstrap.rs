@@ -126,7 +126,8 @@ mod tests {
     /// 并发写同一路径：每个线程写不同内容，最终文件必须是某一次完整写入的合法 JSON。
     #[test]
     fn write_atomic_survives_concurrent_writers() {
-        let dir = std::env::temp_dir().join(format!("auralis-bootstrap-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("auralis-bootstrap-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("建临时目录失败");
         let path = dir.join("config.json");

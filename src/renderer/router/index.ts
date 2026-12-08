@@ -42,10 +42,6 @@ const routes = [
     children: [...homeRouter, loginRouter, ...otherRouter]
   },
   {
-    path: '/lyric',
-    component: () => import('@/views/lyric/index.vue')
-  },
-  {
     path: '/mini',
     component: MiniLayout
   }

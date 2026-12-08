@@ -134,32 +134,6 @@ async fn settings_update(app: tauri::AppHandle, patch: Value) -> Result<Value, S
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-async fn lyric_send(
-    window: tauri::WebviewWindow,
-    channel: String,
-    args: Option<Value>,
-) -> Result<(), String> {
-    access::check("lyric", &channel, true)?;
-    let app = window.app_handle().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        ipc_send_blocking(window, app.state::<AppState>(), channel, args)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn lyric_invoke(
-    window: tauri::WebviewWindow,
-    state: State<'_, AppState>,
-    channel: String,
-    args: Option<Value>,
-) -> Result<Value, String> {
-    access::check("lyric", &channel, false)?;
-    ipc_invoke(window, state, channel, args).await
-}
-
 fn renderer_snapshot(app: &tauri::AppHandle, state: &AppState) -> Value {
     json!({
         "audio": app.state::<std::sync::Arc<AudioEngine>>().status(),
@@ -514,7 +488,10 @@ fn ipc_send_blocking(
         "update-current-song" => {
             let song = args.as_array().and_then(|a| a.first()).cloned();
             if let Ok(mut slot) = state.now_playing.lock() {
-                *slot = song;
+                *slot = song.clone();
+            }
+            if let Some(song) = song.as_ref() {
+                desktop::lyric::on_song_changed(window.app_handle(), song);
             }
             desktop::tray::refresh(&window.app_handle().clone());
         }
@@ -869,6 +846,7 @@ fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
 }
 
 fn main() {
+    let context = tauri::generate_context!();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             desktop::open_files::another_instance(app, argv, cwd);
@@ -878,14 +856,11 @@ fn main() {
             ipc_invoke,
             settings_update,
             api_server::ncm_request,
-            api_server::lyric_ncm_request,
             session::session_set,
             session::session_status,
             session::session_validate,
             ext::lx_runtime::lx_execute,
             desktop::queue::resolve_track,
-            lyric_send,
-            lyric_invoke,
             shim_ready,
             ui_probe,
             ui_error,
@@ -1013,7 +988,7 @@ fn main() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build Auralis");
 
     app.run(|handle, event| {
