@@ -4,6 +4,7 @@
  * 这里只声明已经实现的接口，未知接口在编译和运行时都会报错。
  */
 import type { LocalMusicMeta } from './localMusic';
+import type { ILyric, SongResult } from './music';
 
 /** Electron ipcRenderer 的兼容实现（由前端公开 SDK 桥提供） */
 export interface IpcRendererLike {
@@ -48,8 +49,7 @@ export interface IElectronAPI {
   onWindowFullScreenState: (callback: (fullscreen: boolean) => void) => void;
 
   // 歌词窗
-  openLyric: () => void;
-  sendLyric: (data: any) => void;
+  sendLyric: (data: ILyric & { playMusic: Pick<SongResult, 'id'> }) => void;
   sendSong: (data: any) => void;
   onLyricWindowClosed: (callback: () => void) => void;
   onLyricWindowReady: (callback: () => void) => void;

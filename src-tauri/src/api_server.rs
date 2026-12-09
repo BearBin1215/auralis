@@ -224,19 +224,6 @@ pub async fn ncm_request(app: tauri::AppHandle, request: ApiRequest) -> Result<V
     self::request(&app, request).await
 }
 
-#[tauri::command]
-pub async fn lyric_ncm_request(
-    app: tauri::AppHandle,
-    request: ApiRequest,
-) -> Result<Value, String> {
-    if !matches!(request.path.as_str(), "/lyric" | "/lyric/new")
-        || !request.method.eq_ignore_ascii_case("GET")
-    {
-        return Err("歌词窗口只能读取歌词接口".into());
-    }
-    self::request(&app, request).await
-}
-
 /// 音质等级换算成 v0 接口需要的码率。
 fn br_for_level(level: &str) -> i64 {
     match level {

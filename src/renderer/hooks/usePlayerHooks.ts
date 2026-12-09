@@ -271,8 +271,7 @@ export const useSongUrl = () => {
 /**
  * 使用新的 yrcParser 解析歌词（独立函数）
  *
- * 解析实现放在 `services/lyricLoader.ts`：桌面歌词窗在后台自取歌词时用的是同一份，
- * 逐字歌词与翻译行对齐的规则不会两边走样。
+ * AURALIS-PATCH: 主窗口使用 services/lyricLoader.ts 解析逐字歌词并对齐翻译行。
  */
 const parseLyrics = parseLyricSection;
 

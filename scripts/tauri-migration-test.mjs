@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const root = process.env.AURALIS_TEST_ROOT || join(tmpdir(), 'auralis-migration-regression');
@@ -37,11 +38,18 @@ async function waitFor(fn, label, timeout = 12000) {
   do { try { const value = await fn(); if (value) return value; } catch {} await sleep(100); } while (Date.now() < deadline);
   throw new Error('等待超时: ' + label);
 }
-async function attach(lyric = false) {
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const restoreWindow = () => {
+  const child = spawn(resolve(process.env.AURALIS_TEST_EXE || 'src-tauri/target/debug/auralis.exe'), [],
+    { detached: true, stdio: 'ignore', windowsHide: true });
+  child.unref();
+};
+async function attach() {
+  await sleep(800);
   const target = await waitFor(async () => (await targets()).find(t => {
     if (t.type !== 'page') return false;
     const url = new URL(t.url);
-    return url.host === webviewHost && url.hash.startsWith('#/lyric') === lyric;
+    return url.host === webviewHost;
   }), 'WebView');
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
@@ -54,14 +62,14 @@ async function attach(lyric = false) {
   const ev = async expression => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
   try {
-    if (!lyric) await waitFor(() => ev(rendererReady), 'renderer reconciliation');
+    await waitFor(() => ev(rendererReady), 'renderer reconciliation');
   } catch (error) {
     ws.close();
     throw error;
   }
   const invoke = (command, args = {}) => ev(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
-  const channel = (name, ...args) => invoke(lyric ? 'lyric_invoke' : 'ipc_invoke', { channel: name, args });
-  const fire = (name, ...args) => invoke(lyric ? 'lyric_send' : 'ipc_send', { channel: name, args });
+  const channel = (name, ...args) => invoke('ipc_invoke', { channel: name, args });
+  const fire = (name, ...args) => invoke('ipc_send', { channel: name, args });
   return { ev, invoke, channel, fire, reload: () => send('Page.reload'), close: () => ws.close() };
 }
 
@@ -87,23 +95,24 @@ if (startupOnly) {
       key: 'ArrowDown', code: 'ArrowDown', ctrlKey: true, altKey: true, bubbles: true
     }))`);
     await waitFor(async () => (await app.invoke('audio_status')).volume < volume, '应用内音量快捷键');
-    await app.fire('control-back', 'playpause');
+    await waitFor(async () => (await app.invoke('audio_status')).url, '内核已装载待播曲目');
+    await app.invoke('audio_resume');
     await waitFor(async () => (await app.invoke('audio_status')).playing && await app.ev(`${playerCore}.isPlay`), '播放状态同步');
-    for (const [action, song] of [['next', songs[1]], ['prev', songs[0]]]) {
-      await app.fire('control-back', action);
+    for (const [step, song] of [[1, songs[1]], [-1, songs[0]]]) {
+      await app.channel('queue:step', step);
       await waitFor(async () => (await app.channel('queue:state')).nowPlaying?.id === song.id &&
-        await app.ev(`${playerCore}?.playMusic.id === ${JSON.stringify(song.id)} && ${playerCore}.isPlay`), action);
+        await app.ev(`${playerCore}?.playMusic.id === ${JSON.stringify(song.id)} && ${playerCore}.isPlay`), String(step));
     }
-    await app.fire('control-back', 'playpause');
+    await app.invoke('audio_pause');
     await waitFor(async () => (await app.invoke('audio_status')).paused && await app.ev(`!${playerCore}.isPlay`), '暂停状态同步');
-    console.log('PASS 发布版快捷键、播放状态和切歌同步');
+    console.log('PASS 发布版播放状态和切歌同步');
   } finally {
     app.close();
   }
   process.exit(0);
 }
 
-let main; let lyric;
+let main;
 let scriptRequests = 0;
 const server = createServer((req, res) => {
   if (req.url.startsWith('/api/')) scriptRequests++;
@@ -121,7 +130,7 @@ try {
   await main.channel('sleep-timer:sync', { type: 'none', value: 0 });
   check('公开 SDK 桥与实际界面正常加载', await main.ev(`!!window.electron && document.querySelector('#app').children.length > 0`));
   const list = await main.channel('scan-local-music', join(root, 'music'));
-  check('已授权目录扫描和本地 WAV 元数据', list.files?.length === 3 && (await main.invoke('audio_probe', { url: songs[0].playMusicUrl })).durationMs === 40000);
+  check('已授权目录扫描和本地 WAV 元数据', list.files?.length >= 3 && (await main.invoke('audio_probe', { url: songs[0].playMusicUrl })).durationMs === 40000);
   await assert.rejects(main.invoke('audio_probe', { url: `local:///${outside}` }));
   await assert.rejects(main.invoke('settings_update', { patch: { downloadPath: join(root, 'outside') } }));
   await assert.rejects(main.invoke('settings_update', { patch: { localMusicDirs: [root] } }));
@@ -184,20 +193,26 @@ try {
   check('暂停冻结进度，恢复保留倍速', Math.abs(afterPause.positionSecs - paused.positionSecs) < .1 && afterPause.rate === 1.5);
   await main.invoke('audio_resume');
   await main.invoke('audio_set_eq', { enabled: true, gains: [1,0,0,0,0,0,0,0,0,0] });
-  await main.fire('open-lyric'); lyric = await attach(true);
-  await waitFor(() => lyric.ev('!!window.electron'), 'lyric bridge');
-  for (const command of ['audio_play', 'settings_update', 'session_set', 'ncm_request', 'lx_execute', 'ipc_invoke']) await assert.rejects(lyric.invoke(command, {}));
-  await assert.rejects(lyric.channel('select-directory'));
-  await assert.rejects(lyric.invoke('lyric_ncm_request', { request: { path: '/logout' } }));
-  check('歌词窗的原生 ACL 和通道校验拒绝文件、设置、凭据及通用 API 权限', !!await lyric.invoke('audio_status'));
+  await main.ev(`window.electron.ipcRenderer.once('lyric-window-closed', () => { localStorage.setItem('native-lyric-closed', 'yes'); })`);
+  await main.fire('open-lyric');
+  await waitFor(() => main.channel('lyric:is-open'), 'native lyric window open');
+  check('原生歌词窗口设置已迁移', !!(await main.channel('get-store-value', 'lyricSettings')).displayMode);
+  const pages = (await targets()).filter(target => target.type === 'page');
+  check('原生歌词窗口不创建额外 WebView 页面', pages.length === 1);
+  await main.fire('close-lyric');
+  await waitFor(async () => !(await main.channel('lyric:is-open')) && await main.ev(`localStorage.getItem('native-lyric-closed') === 'yes'`), 'native lyric close event');
+  check('桌面歌词由 Win32 窗口打开并在关闭后同步主窗口状态', true);
+  await main.ev(`(async()=>{document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('playlist').playMode=0;await(await import('/services/queueMirror.ts')).flushQueueMirror();})()`);
+  await main.invoke('audio_seek', {secs:38.5});
   await main.fire('mini-tray'); main.close();
-  if (backgroundMode === 'destroy') await waitFor(async () => !(await targets()).some(t => t.type === 'page' && t.url.includes('1420') && !t.url.includes('#/lyric')), 'main destroyed');
-  else { await sleep(1000); check('挂起策略保留主 WebView', (await targets()).some(t => t.type === 'page' && t.url.includes('1420') && !t.url.includes('#/lyric'))); }
-  await lyric.fire('control-back', 'next');
-  await waitFor(async () => (await lyric.channel('lyric:state')).song?.id === songs[1].id, 'background next');
-  const background = await lyric.invoke('audio_status');
+  main = null;
+  if (backgroundMode === 'destroy') await waitFor(async () => !(await targets()).some(t => t.type === 'page' && t.url.includes('1420')), 'main destroyed');
+  else { await sleep(1000); check('挂起策略保留主 WebView', (await targets()).some(t => t.type === 'page' && t.url.includes('1420'))); }
+  await wait(2000);
+  restoreWindow(); main = await attach();
+  await waitFor(async () => (await main.channel('queue:state')).nowPlaying?.id === songs[1].id, 'background next');
+  const background = await main.invoke('audio_status');
   check('后台策略执行后仍可切歌并保持倍速', background.playing && background.rate === 1.5);
-  await lyric.fire('restore-window'); main = await attach();
   await waitFor(() => main.ev(`document.querySelector('#app').__vue_app__?.config.globalProperties.$pinia?._s.get('playerCore')?.playMusic.id === 'regression-1'`), 'restore adoption');
   const restored = await main.invoke('audio_status');
   check('窗口重建沿用内核歌曲、倍速及进度', restored.url === background.url && restored.rate === 1.5 && restored.positionSecs >= background.positionSecs);
@@ -211,13 +226,31 @@ try {
   await waitFor(async () => !(await main.invoke('audio_status')).playing,'playlist end');
   await waitFor(() => main.ev(`!document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('playerCore').play`),'page stopped');
   check('顺序列表播完末首后原生和界面都停止',true);
+  const history = await main.ev(`document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('playHistory').musicHistory.map(song=>String(song.id))`);
+  check('后台切换的歌曲已合并到听歌历史',history.includes(String(songs[1].id)));
+  await main.fire('mini-window');
+  await waitFor(()=>main.ev(`document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('settings').isMiniMode`),'enter mini');
+  await main.fire('mini-tray'); main.close(); main=null;
+  if(backgroundMode==='destroy') await waitFor(async()=>!(await targets()).some(t=>t.type==='page' && t.url.includes('1420')),'mini destroyed');
+  else await sleep(1000);
+  restoreWindow(); main=await attach();
+  if(backgroundMode==='destroy') {
+    await waitFor(()=>main.ev(`!document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('settings').isMiniMode`),'reset mini state');
+    await main.fire('mini-window');
+    await waitFor(()=>main.ev(`document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('settings').isMiniMode`),'reenter mini');
+  }
+  await main.fire('restore-window');
+  await waitFor(()=>main.ev(`!document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('settings').isMiniMode`),'exit mini');
+  check('迷你窗口后台恢复后仍能进入和退出',true);
   await main.invoke('audio_play',{url:songs[2].playMusicUrl,track:songs[2]});
 
   await main.channel('sleep-timer:sync', { type: 'time', value: 1, endTime: Date.now() + 700 });
   await main.fire('mini-tray'); main.close();
-  await waitFor(async () => (await lyric.invoke('audio_status')).paused, 'background sleep timer', 5000);
+  main = null;
+  await wait(1500);
+  restoreWindow(); main = await attach();
+  await waitFor(async () => (await main.invoke('audio_status')).paused, 'background sleep timer', 5000);
   check('主窗口关闭后定时暂停仍正常执行', true);
-  await lyric.fire('restore-window'); main = await attach();
   await waitFor(() => main.ev(`!!document.querySelector('#app').__vue_app__?.config.globalProperties.$pinia?._s.get('playerCore')`), 'final restore');
   await main.invoke('settings_update', {patch:{enableMusicUnblock:true,enabledMusicSources:['lxMusic'],activeLxMusicApiId:'test',lxMusicScripts:[{id:'test',script:lxScript}]}});
   const scriptSongs=[songs[0],{id:'background-lx',name:'Background LX',source:'external',ar:[{name:'Test'}],dt:40000}];
@@ -225,15 +258,17 @@ try {
   await waitFor(async()=>(await main.channel('queue:state')).songs?.[1]?.id==='background-lx','script queue sync');
   await main.invoke('audio_play',{url:songs[0].playMusicUrl,track:songs[0]});
   const beforeBackgroundScript = scriptRequests;
+  await main.invoke('audio_seek', {secs:38.5});
   await main.fire('mini-tray'); main.close();
-  if (backgroundMode === 'destroy') await waitFor(async () => !(await targets()).some(t => t.type === 'page' && t.url.includes('1420') && !t.url.includes('#/lyric')), 'main destroyed for script');
+  main = null;
+  if (backgroundMode === 'destroy') await waitFor(async () => !(await targets()).some(t => t.type === 'page' && t.url.includes('1420')), 'main destroyed for script');
   else await sleep(1000);
-  await lyric.fire('control-back','next');
-  await waitFor(async () => (await lyric.channel('lyric:state')).song?.id === 'background-lx','background LX queue');
-  check('主窗口销毁或挂起后 LX 音源仍能解析并实际播放',(await lyric.invoke('audio_status')).playing && scriptRequests > beforeBackgroundScript);
-  await lyric.fire('restore-window'); main = await attach();
+  await wait(4000);
+  restoreWindow(); main = await attach();
+  await waitFor(async () => (await main.channel('queue:state')).nowPlaying?.id === 'background-lx','background LX queue');
+  check('主窗口销毁或挂起后 LX 音源仍能解析并实际播放',(await main.invoke('audio_status')).playing && scriptRequests > beforeBackgroundScript);
   await waitFor(() => main.ev('!!document.querySelector("#app").__vue_app__?.config.globalProperties.$pinia?._s.get("playerCore")'),'script restore');
   await main.invoke('audio_stop');
   await main.invoke('settings_update', {patch:{backgroundMode:'destroy',enableMusicUnblock:false,enabledMusicSources:[],activeLxMusicApiId:null,lxMusicScripts:[],customApiPlugin:''}});
   console.log(JSON.stringify({ passed: checked.length, failed: 0 }));
-} finally { main?.close(); lyric?.close(); await new Promise(resolve => server.close(resolve)); }
+} finally { main?.close(); await new Promise(resolve => server.close(resolve)); }

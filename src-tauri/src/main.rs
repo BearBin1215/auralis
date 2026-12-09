@@ -33,7 +33,7 @@ pub(crate) struct AppState {
     pub config_path: PathBuf,
     /// 未实现通道只提示一次，避免刷屏。
     pub seen_unknown: Mutex<HashSet<String>>,
-    /// 渲染层 `update-current-song` 推上来的歌曲信息，托盘菜单与提示用。
+    /// 当前曲目供桌面歌词、托盘及渲染层接管使用。
     pub now_playing: Mutex<Option<Value>>,
     /// 托盘使用的播放状态。
     pub playing: Mutex<bool>,
@@ -132,32 +132,6 @@ async fn settings_update(app: tauri::AppHandle, patch: Value) -> Result<Value, S
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn lyric_send(
-    window: tauri::WebviewWindow,
-    channel: String,
-    args: Option<Value>,
-) -> Result<(), String> {
-    access::check("lyric", &channel, true)?;
-    let app = window.app_handle().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        ipc_send_blocking(window, app.state::<AppState>(), channel, args)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn lyric_invoke(
-    window: tauri::WebviewWindow,
-    state: State<'_, AppState>,
-    channel: String,
-    args: Option<Value>,
-) -> Result<Value, String> {
-    access::check("lyric", &channel, false)?;
-    ipc_invoke(window, state, channel, args).await
 }
 
 fn renderer_snapshot(app: &tauri::AppHandle, state: &AppState) -> Value {
@@ -326,11 +300,10 @@ fn apply_webview_flags(config: &Value) {
 
 /// `ipc_send` 兜底通道的作业队列。
 ///
-/// 为什么不在原地处理：这些通道里有建窗口（桌面歌词窗、登录窗）、原生文件夹对话框、
-/// 删文件等操作。Tauri 的 `run_on_main_thread` 在界面线程上调用时会**直接嵌套执行**，
-/// 嵌套里再建窗口会把 WebView2 的消息泵卡死（实测整个界面挂住、invoke 永不返回）。
-/// 所以统一丢给一条专用线程按到达顺序处理：既不占界面线程，又保住「open-lyric 先于
-/// send-lyric」这类先后关系。
+/// 为什么不在原地处理：这些通道里有建窗口（登录窗）、原生文件夹对话框、删文件等操作。
+/// Tauri 的 `run_on_main_thread` 在界面线程上调用时会**直接嵌套执行**，嵌套里再建窗口
+/// 会把 WebView2 的消息泵卡死（实测整个界面挂住、invoke 永不返回）。所以统一丢给一条
+/// 专用线程按到达顺序处理，既不占界面线程，也保住同类通道之间的先后关系。
 type SendJob = (tauri::AppHandle, String, Value);
 
 static SEND_JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<SendJob>> =
@@ -344,7 +317,8 @@ fn send_jobs() -> &'static std::sync::mpsc::Sender<SendJob> {
             .spawn(move || {
                 while let Ok((app, channel, args)) = rx.recv() {
                     let state = app.state::<AppState>();
-                    let handled = desktop::lyric::handle_send(&app, state.inner(), &channel, &args)
+                    let handled = desktop::handle_send(&app, &channel, &args)
+                        || desktop::lyric::handle_send(&app, &channel, &args)
                         || media::handle_send(&app, state.inner(), &channel, &args)
                         || ext::handle_send(&app, state.inner(), &channel, &args)
                         || source::handle_send(&app, state.inner(), &channel, &args);
@@ -516,6 +490,7 @@ fn ipc_send_blocking(
             if let Ok(mut slot) = state.now_playing.lock() {
                 *slot = song;
             }
+            desktop::lyric::on_song_changed(window.app_handle());
             desktop::tray::refresh(&window.app_handle().clone());
         }
         "disable-shortcuts" => desktop::shortcuts::disable(),
@@ -531,7 +506,7 @@ fn ipc_send_blocking(
                 println!("[debug] debug-dispatch 未开放（需要 AURALIS_DEBUG_IPC=1）");
             }
         }
-        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力）。
+        // 其余通道交给各功能域自己认领（后台镜像 / 歌词 / 下载与曲库 / 扩展能力）。
         other => {
             let job = (window.app_handle().clone(), other.to_string(), args.clone());
             if send_jobs().send(job).is_err() {
@@ -598,6 +573,20 @@ async fn ipc_invoke(
         "queue:sync" => {
             desktop::queue::handle_sync(ipc_util::at(&args, 0).unwrap_or(&Value::Null));
             Value::Null
+        }
+        "queue:state" => desktop::queue::snapshot(window.app_handle()),
+        // 界面重建时取回后台期间的收藏与听歌历史变更，取走后原生侧清空；两者都读文件。
+        "favorite:take-changes" => {
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || desktop::favorite::take_changes(&app))
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        "background-history:take" => {
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || desktop::play_history::take(&app))
+                .await
+                .map_err(|error| error.to_string())?
         }
         "sleep-timer:sync" => {
             desktop::sleep_timer::handle_sync(
@@ -782,7 +771,7 @@ async fn ipc_invoke(
                 }
             }
         }
-        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力 / 外挂音源）。
+        // 其余通道交给各功能域自己认领（歌词 / 下载与曲库 / 扩展能力 / 外挂音源）。
         // 这些通道里可能有秒级的网络等待（外挂音源最多 3 个平台 × 8 秒预算）、
         // 整目录扫描与磁盘清理，所以丢到阻塞线程池，别占着界面线程。
         other => {
@@ -878,14 +867,11 @@ fn main() {
             ipc_invoke,
             settings_update,
             api_server::ncm_request,
-            api_server::lyric_ncm_request,
             session::session_set,
             session::session_status,
             session::session_validate,
             ext::lx_runtime::lx_execute,
             desktop::queue::resolve_track,
-            lyric_send,
-            lyric_invoke,
             shim_ready,
             ui_probe,
             ui_error,
@@ -932,6 +918,8 @@ fn main() {
                 app_data_dir,
             });
 
+            desktop::lyric::init(&handle);
+
             // 原生播放内核：独立音频线程，窗口隐藏/销毁都不影响播放。
             let audio_engine = std::sync::Arc::new(AudioEngine::start(handle.clone()));
             app.manage(audio_engine.clone());
@@ -953,8 +941,7 @@ fn main() {
                 eprintln!("[tray] 初始化失败: {err}");
             }
             desktop::shortcuts::init(&handle);
-            // 各功能域的初始化：歌词窗事件、下载/曲库目录、扩展与更新状态。
-            desktop::lyric::init(&handle);
+            // 初始化下载、曲库目录、扩展与更新状态。
             media::init(&handle);
             ext::init(&handle);
             source::init(&handle);

@@ -1,14 +1,7 @@
 /**
- * 歌词文本的获取与解析（AURALIS-PATCH，主窗口与桌面歌词窗共用）。
- *
- * 背景：歌词文本一直由主界面渲染层取好、解析好再推给桌面歌词窗。后台 `destroy` /
- * `suspend` 策略下主界面已被销毁或冻结，歌词窗没有推送来源（托盘新开是空的、后台
- * 切歌停在上首）。歌词窗要自己取，但解析规则（逐字歌词、翻译行按时间戳对齐）不能
- * 和主窗口两套，所以把这块从 `hooks/usePlayerHooks.ts` 抽到这里共用。
+ * 主窗口歌词解析（AURALIS-PATCH）。原生桌面歌词由 Rust 解析；主窗口可推送已翻译的歌词。
  */
 import type { ILyricText } from '@/types/music';
-import { isElectron } from '@/utils';
-import request from '@/utils/request';
 import { parseLyrics } from '@/utils/yrcParser';
 
 export interface LoadedLyric {
@@ -112,44 +105,4 @@ export const parseLyricDocument = (data: any): LoadedLyric => {
   }
 
   return { lrcTimeArray: times, lrcArray: lyrics, hasWordByWord };
-};
-
-/**
- * 取歌词原始对象：先读磁盘缓存，再请求本地 API，成功后回写磁盘缓存。
- *
- * 与主窗口 `getMusicLrc` 的 IndexedDB 缓存互不影响；命中磁盘缓存就不会重复请求。
- */
-export const fetchLyricDocument = async (id: number): Promise<any> => {
-  if (!Number.isFinite(id) || id <= 0) return {};
-  let lyricData: any = null;
-
-  if (isElectron) {
-    try {
-      lyricData = await window.electron.ipcRenderer.invoke('get-cached-lyric', id);
-    } catch (error) {
-      console.warn('读取磁盘歌词缓存失败:', error);
-    }
-  }
-
-  if (lyricData) return lyricData;
-
-  const response = await request.get('/lyric/new', { params: { id } });
-  lyricData = response?.data;
-  if (isElectron && lyricData) {
-    void window.electron.ipcRenderer
-      .invoke('cache-lyric', id, lyricData)
-      .catch((error) => console.warn('写入磁盘歌词缓存失败:', error));
-  }
-  return lyricData;
-};
-
-/**
- * 取并解析一首歌的歌词。
- *
- * 取歌词失败（网络/接口错误）会向上抛，让调用方决定是否重试；只有「接口正常返回但
- * 确实没有歌词」才返回空歌词。
- */
-export const loadLyricText = async (id: number): Promise<LoadedLyric> => {
-  const lyricData = await fetchLyricDocument(id);
-  return parseLyricDocument(lyricData ?? {});
 };

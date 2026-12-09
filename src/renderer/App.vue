@@ -25,10 +25,10 @@ import { usePlayerCoreStore } from '@/store/modules/playerCore';
 import { useSettingsStore } from '@/store/modules/settings';
 import { useSleepTimerStore } from '@/store/modules/sleepTimer';
 import { useUserStore } from '@/store/modules/user';
-import { isElectron, isLyricWindow } from '@/utils';
+import { isElectron } from '@/utils';
 import { checkLoginStatus } from '@/utils/auth';
 
-import { initAudioListeners, initMusicHook } from './hooks/MusicHook';
+import { initAudioListeners, initMusicHook, syncLyricWindow } from './hooks/MusicHook';
 import { audioService } from './services/audioService';
 import { applyBackgroundHistory } from './services/backgroundHistory';
 import { applyBackgroundFavorites, initFavoriteMirror, pauseFavoriteMirror } from './services/favoriteMirror';
@@ -43,7 +43,7 @@ const playerStore = usePlayerStore();
 const playerCoreStore = usePlayerCoreStore();
 const userStore = useUserStore();
 const router = useRouter();
-const rendererRestoring = ref(isTauri() && !isLyricWindow.value);
+const rendererRestoring = ref(isTauri());
 
 // 监听语言变化
 watch(
@@ -82,20 +82,18 @@ const handleSetLanguage = (value: string) => {
   }
 };
 
-if (!isLyricWindow.value) {
-  settingsStore.initializeSettings();
-  settingsStore.initializeTheme();
-  settingsStore.initializeSystemFonts();
+settingsStore.initializeSettings();
+settingsStore.initializeTheme();
+settingsStore.initializeSystemFonts();
 
-  // 初始化登录状态 - 从 localStorage 恢复用户信息和登录类型
-  const loginInfo = checkLoginStatus();
-  if (loginInfo.isLoggedIn) {
-    if (loginInfo.user && !userStore.user) {
-      userStore.setUser(loginInfo.user);
-    }
-    if (loginInfo.loginType && !userStore.loginType) {
-      userStore.setLoginType(loginInfo.loginType);
-    }
+// 初始化登录状态 - 从 localStorage 恢复用户信息和登录类型
+const loginInfo = checkLoginStatus();
+if (loginInfo.isLoggedIn) {
+  if (loginInfo.user && !userStore.user) {
+    userStore.setUser(loginInfo.user);
+  }
+  if (loginInfo.loginType && !userStore.loginType) {
+    userStore.setLoginType(loginInfo.loginType);
   }
 }
 
@@ -105,8 +103,6 @@ handleSetLanguage(settingsStore.setData.language);
 if (isElectron) {
   window.api.onLanguageChanged(handleSetLanguage);
   window.electron.ipcRenderer.on('mini-mode', (_, value) => {
-    // 桌面歌词窗不参与迷你模式：以前这里会把歌词页导航到 /mini，歌词直接消失。
-    if (isLyricWindow.value) return;
     settingsStore.setMiniMode(value);
     if (value) {
       // 存储当前路由
@@ -127,7 +123,7 @@ if (isElectron) {
 
 // 后台策略会销毁界面进程，重建时用这里记录的路由回到原页面（迷你模式路由不参与）。
 const LAST_ROUTE_KEY = 'auralis-last-route';
-if (isElectron && !isLyricWindow.value) {
+if (isElectron) {
   router.afterEach((to) => {
     if (to.path !== '/mini') {
       localStorage.setItem(LAST_ROUTE_KEY, to.fullPath);
@@ -184,6 +180,7 @@ const reconcileRenderer = (resume = false): Promise<void> => {
     pauseQueueMirror(false);
     pauseFavoriteMirror(false);
     rendererRestoring.value = false;
+    void syncLyricWindow().catch((error) => console.error('同步桌面歌词窗口状态失败:', error));
   })().finally(() => {
     restoring = null;
     if (reconcileAgain) {
@@ -194,7 +191,7 @@ const reconcileRenderer = (resume = false): Promise<void> => {
   return restoring;
 };
 
-if (isElectron && !isLyricWindow.value && isTauri()) {
+if (isElectron && isTauri()) {
   window.electron.ipcRenderer.on('queue:changed', () => {
     void reconcileRenderer(true).catch((error) => console.error('同步原生队列失败:', error));
   });
@@ -203,12 +200,30 @@ if (isElectron && !isLyricWindow.value && isTauri()) {
   });
 }
 
-onMounted(async () => {
-  if (isLyricWindow.value) {
-    // 歌词窗不持有播放状态：这里不能像主窗口一样把 playing 置 false，
-    // 否则会把 Rust 侧真实的播放状态（托盘菜单、系统媒体卡片都靠它）覆盖掉。
-    return;
+/** AURALIS-PATCH: 把旧 WebView 歌词窗的 localStorage 设置迁入原生配置。Rust 记录版本号，重复调用无副作用。 */
+const migrateLegacyLyricSettings = async () => {
+  if (!isTauri()) return;
+  const readLegacy = (key: string) => {
+    try {
+      return JSON.parse(localStorage.getItem(key) || '{}');
+    } catch {
+      return {};
+    }
+  };
+  try {
+    const result = await window.electron.ipcRenderer.invoke('lyric-legacy-migrate', {
+      settings: readLegacy('lyricData'),
+      fontSize: Number(localStorage.getItem('lyricFontSize') || '') || undefined,
+      corrections: readLegacy('lyric-correction-map')
+    });
+    if (!result?.ok) throw new Error('原生歌词设置迁移未完成');
+  } catch (error) {
+    console.warn('[lyric] 旧设置迁移跳过:', error);
   }
+};
+
+onMounted(async () => {
+  await migrateLegacyLyricSettings();
   playerStore.setIsPlay(false);
 
   // 检查网络状态，离线时自动跳转到本地音乐页面

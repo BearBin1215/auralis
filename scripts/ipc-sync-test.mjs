@@ -24,7 +24,7 @@ function shim() {
   const window = { __AURALIS_BOOTSTRAP__: { set: {} }, addEventListener() {} };
   const deps = {
     '@tauri-apps/api/core': { isTauri: () => true, invoke: async () => null },
-    '@tauri-apps/api/window': { getCurrentWindow: () => ({ label: 'lyric' }) },
+    '@tauri-apps/api/window': { getCurrentWindow: () => ({ label: 'main' }) },
     '@tauri-apps/api/event': { listen: (event, callback, options) => {
       const id = ++nextId; callbacks.set(id, callback);
       return new Promise((resolve, reject) => listens.push({ args: { event, target: options.target, handler: id },
@@ -34,7 +34,7 @@ function shim() {
   };
   runInNewContext(compile(read('src/renderer/platform/bridge.ts')), { exports: {},
     require: (name) => deps[name], window, console: quiet,
-    location: { href: 'http://tauri.localhost/#/lyric' }, navigator: {},
+    location: { href: 'http://tauri.localhost/' }, navigator: {},
     document: { readyState: 'loading', addEventListener() {} }, setTimeout() {}, URL });
   // 配置和登录状态是常驻订阅，不参与每个业务通道的资源计数。
   for (const entry of listens.splice(0)) { entry.resolve(0); callbacks.delete(entry.args.handler); }
@@ -48,7 +48,7 @@ test('同一通道同时订阅只注册一次，两个回调各收到一次，�
   ipc.on('download', () => count++);
   assert.equal(listens.length, 1);
   assert.equal(listens[0].args.target.kind, 'WebviewWindow');
-  assert.equal(listens[0].args.target.label, 'lyric');
+  assert.equal(listens[0].args.target.label, 'main');
   listens[0].resolve(10);
   await ipc.ready();
   callbacks.get(listens[0].args.handler)({ payload: 'done' });
@@ -171,95 +171,6 @@ test('曲库目录由原生维护，设置页整份保存不能提交目录授�
   await store.setSetData({ language:'ja', localMusicDirs:['C:/'] });
   assert.equal(calls.length,1);
   assert.deepEqual(calls[0][1].patch,{language:'ja'});
-});
-
-test('歌词窗旧翻译完成后不能覆盖主窗口已推送的新歌曲', async () => {
-  const source = read('src/renderer/views/lyric/index.vue');
-  const begin = source.indexOf('const selfLoadLyric = async');
-  const end = source.indexOf('/** 问 Rust', begin);
-  let finishTranslation;
-  const sandbox = {
-    exports: {}, require: (name) => name.endsWith('lyricLoader')
-      ? { loadLyricText: async () => ({ lrcArray: [{ text: 'old' }], lrcTimeArray: [0] }) }
-      : { translateLyrics: () => new Promise((resolve) => { finishTranslation = resolve; }) },
-    console: quiet, SELF_RETRY_DELAY: 5000, canPollKernel: false,
-    songKey: (song) => String(song?.id ?? ''), hostLyricSongId: '', selfLoadingSongId: '',
-    selfLoadedSongId: '', selfRetryAt: 0, selfLoadGeneration: 0, kernelSong: { id: 1 },
-    staticData: { value: { allTime: 100 } }
-  };
-  runInNewContext(compile(source.slice(begin, end) + '; exports.load = selfLoadLyric;'), sandbox);
-  const pending = sandbox.exports.load({ id: 1 });
-  await settle();
-  sandbox.kernelSong = { id: 2 };
-  sandbox.hostLyricSongId = '2';
-  sandbox.selfLoadGeneration++;
-  sandbox.staticData.value = { lrcArray: [{ text: 'new' }] };
-  finishTranslation([{ text: 'old translated' }]);
-  await pending;
-  assert.equal(sandbox.staticData.value.lrcArray[0].text, 'new');
-});
-
-async function lyricKernelSync() {
-  const source = read('src/renderer/views/lyric/index.vue');
-  const begin = source.indexOf('const syncIndexFromKernelTime =');
-  const end = source.indexOf('// 只放在开发构建里', begin);
-  let listener;
-  let status = { url: 'local:///song.wav', positionSecs: 25, durationSecs: 100, playing: true, paused: false, rate: 1 };
-  const dynamicData = ref({ nowTime: 0, isPlay: false });
-  const currentIndex = ref(0);
-  const exports = {};
-  runInNewContext(compile(source.slice(begin, end) + `
-    exports.start = startKernelSync;
-    exports.poll = pollKernelStatus;
-    exports.time = () => lastKernelTime;
-    exports.rate = () => kernelRate;
-  `), { exports, dynamicData, currentIndex, canPollKernel: true,
-    staticData: ref({ lrcTimeArray: [0, 10, 20, 30], allTime: 100 }),
-    invoke: async () => status,
-    listen: async (_, callback) => { listener = callback; return () => {}; } });
-  await exports.start();
-  return {
-    emit: (payload) => listener({ payload }),
-    poll: async (snapshot) => { status = snapshot; await exports.poll(); },
-    state: () => ({ nowTime: dynamicData.value.nowTime, isPlay: dynamicData.value.isPlay,
-      index: currentIndex.value, lastKernelTime: exports.time(), rate: exports.rate() })
-  };
-}
-
-test('歌词窗收到停止事件或空音源快照时冻结当前行，播完后调音量也不回到首行', async () => {
-  const lyric = await lyricKernelSync();
-  const stopped = { positionSecs: 0, durationSecs: 0, playing: false, paused: false, rate: 1 };
-  const frozen = { ...lyric.state(), isPlay: false };
-  lyric.emit({ type: 'state', ...stopped });
-  assert.deepEqual(lyric.state(), frozen);
-  await lyric.poll({ ...stopped, url: null });
-  assert.deepEqual(lyric.state(), frozen);
-
-  lyric.emit({ type: 'progress', positionSecs: 40, durationSecs: 100, playing: true, rate: 1 });
-  lyric.emit({ type: 'end' });
-  const ended = lyric.state();
-  lyric.emit({ type: 'state', ...stopped, durationSecs: 100 });
-  assert.deepEqual(lyric.state(), ended);
-  assert.equal(lyric.state().index, 3);
-});
-
-test('歌词窗仍同步暂停中的定位和新歌从零播放', async () => {
-  const lyric = await lyricKernelSync();
-  lyric.emit({ type: 'state', positionSecs: 0, durationSecs: 100, playing: false, paused: true, rate: 1 });
-  assert.deepEqual(lyric.state(), { nowTime: 0, isPlay: false, index: 0, lastKernelTime: 0, rate: 1 });
-  await lyric.poll({ url: 'local:///song.wav', positionSecs: 35, durationSecs: 100, playing: false, paused: true, rate: 1 });
-  assert.equal(lyric.state().index, 3);
-  lyric.emit({ type: 'state', positionSecs: 0, durationSecs: 80, playing: true, paused: false, rate: 1.5 });
-  assert.deepEqual(lyric.state(), { nowTime: 0, isPlay: true, index: 0, lastKernelTime: 0, rate: 1.5 });
-});
-
-test('歌词窗保留输出恢复中的有效位置，错误事件只停止动画', async () => {
-  const lyric = await lyricKernelSync();
-  lyric.emit({ type: 'state', positionSecs: 35, durationSecs: 100, playing: false, paused: false, recoveringOutput: true, rate: 1.5 });
-  const recovering = { nowTime: 35, isPlay: false, index: 3, lastKernelTime: 35, rate: 1.5 };
-  assert.deepEqual(lyric.state(), recovering);
-  lyric.emit({ type: 'error' });
-  assert.deepEqual(lyric.state(), recovering);
 });
 
 test('队列索引只发送轻量更新，音源设置不重复镜像，首次失败后重发列表', async (t) => {

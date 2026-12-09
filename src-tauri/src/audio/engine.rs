@@ -426,6 +426,9 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Cmd::Stop => {
+                if self.url.is_some() {
+                    self.update_lyric_final_position(self.position_secs());
+                }
                 self.stop_playback();
                 self.emit_state();
             }
@@ -897,13 +900,15 @@ impl Worker {
 
         if !self.paused && self.last_progress.elapsed() >= PROGRESS_INTERVAL {
             self.last_progress = Instant::now();
-            self.emit(&json!({
+            let status = json!({
                 "type": "progress",
                 "positionSecs": position,
                 "durationSecs": duration,
                 "playing": true,
                 "rate": self.rate,
-            }));
+            });
+            self.emit(&status);
+            crate::desktop::lyric::on_playback_changed(&self.app, &status);
             self.dump_status(position);
         }
     }
@@ -936,6 +941,7 @@ impl Worker {
             return;
         };
 
+        self.update_lyric_final_position(final_position);
         match kind {
             StopKind::Finished => {
                 self.emit(&json!({ "type": "end" }));
@@ -950,6 +956,13 @@ impl Worker {
             }
         }
         self.dump_status(final_position);
+    }
+
+    fn update_lyric_final_position(&self, position: f64) {
+        crate::desktop::lyric::on_playback_changed(
+            &self.app,
+            &json!({"type": "finished", "positionSecs": position, "rate": self.rate}),
+        );
     }
 
     /// 通知「一首歌结束」的回调；没有注册时什么都不做。
@@ -982,7 +995,7 @@ impl Worker {
                     .run_on_main_thread(move || crate::desktop::tray::refresh(&app));
             }
         }
-        self.emit(&json!({
+        let status = json!({
             "type": "state",
             "rate": self.rate,
             "playing": self.sink.is_some() && !self.paused && !self.recovering_output,
@@ -990,7 +1003,9 @@ impl Worker {
             "recoveringOutput": self.recovering_output,
             "positionSecs": position,
             "durationSecs": self.duration_secs(),
-        }));
+        });
+        self.emit(&status);
+        crate::desktop::lyric::on_playback_changed(&self.app, &status);
     }
 
     /// 排障用状态落盘（只在 AURALIS_AUDIO_STATUS_FILE 设置时生效）。
@@ -1175,6 +1190,7 @@ pub async fn audio_play(
             if let Ok(mut slot) = state.now_playing.lock() {
                 *slot = Some(track);
             }
+            crate::desktop::lyric::on_song_changed(&app);
             crate::desktop::tray::refresh(&app);
         }
         Ok(serde_json::to_value(info).unwrap_or(Value::Null))
@@ -1340,6 +1356,7 @@ mod tests {
         rate: f32,
         paused: bool,
     ) -> (Worker, rodio::queue::SourcesQueueOutput) {
+        crate::desktop::lyric::init(app);
         let (sink, mut samples) = Sink::new();
         sink.append(SamplesBuffer::new(1, 8_000, vec![0.5; 80_000]));
         for _ in 0..4_000 {

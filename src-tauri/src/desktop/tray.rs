@@ -131,7 +131,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?)?;
-    // 桌面歌词开关：勾选状态跟着「歌词窗是否真的存在」走，关闭后由 lyric::close 触发重建菜单。
+    // 勾选状态由歌词窗实际可见状态决定，窗口线程在打开或关闭后通知托盘。
     let lyric_item = CheckMenuItem::with_id(
         app,
         "toggle-lyric",
@@ -145,7 +145,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         app,
         "unlock-lyric",
         labels.unlock_lyric,
-        lyric::is_open(app) && lyric::is_locked(),
+        lyric::is_open(app) && lyric::is_locked(app),
         None::<&str>,
     )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;

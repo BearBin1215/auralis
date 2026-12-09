@@ -13,9 +13,25 @@ pub mod window;
 
 use std::sync::Arc;
 
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::audio::AudioEngine;
+
+/// 后台能力镜像通道。这些通道与歌词、媒体通道共用 `ipc_send` 工作队列，
+/// 保证同一类全量镜像按到达顺序落盘。
+pub fn handle_send(app: &AppHandle, channel: &str, args: &Value) -> bool {
+    match channel {
+        "sleep-timer:sync" => {
+            sleep_timer::handle_sync(app, crate::ipc_util::at(args, 0).unwrap_or(&Value::Null))
+        }
+        "favorite:sync" => {
+            favorite::handle_sync(crate::ipc_util::at(args, 0).unwrap_or(&Value::Null))
+        }
+        _ => return false,
+    }
+    true
+}
 
 /// 桌面切歌与播放控制直接操作原生队列/内核；收藏与音量沿用界面 store，后台由 Rust 处理。
 pub fn dispatch_action(app: &AppHandle, action: &str) {

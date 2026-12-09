@@ -1,6 +1,5 @@
 import axios, { AxiosError, type AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useSettingsStore } from '@/store/modules/settings';
 
 import { useUserStore } from '@/store/modules/user';
@@ -23,10 +22,9 @@ const request = axios.create({
   ...(isTauri() ? { adapter: async (config) => {
     const params = config.params || {};
     const data = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
-    const command = getCurrentWindow().label === 'lyric' ? 'lyric_ncm_request' : 'ncm_request';
     let result: { status: number; data: any };
     try {
-      result = await invoke(command, { request: { path: config.url, method: config.method, params, data, timeoutMs: config.timeout } });
+      result = await invoke('ncm_request', { request: { path: config.url, method: config.method, params, data, timeoutMs: config.timeout } });
     } catch (error) { throw new AxiosError(String(error), 'ERR_NETWORK', config); }
     const response: AxiosResponse = { ...result, statusText: String(result.status), headers: {}, config };
     if (config.validateStatus && !config.validateStatus(result.status)) {

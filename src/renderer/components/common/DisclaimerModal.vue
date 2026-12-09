@@ -86,7 +86,7 @@
 import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 
-import { isElectron, isLyricWindow } from '@/utils';
+import { isElectron } from '@/utils';
 
 const { t } = useI18n();
 
@@ -109,8 +109,6 @@ const handleDisagree = () => {
 };
 
 onMounted(() => {
-  // 歌词窗是独立窗口，不要弹免责声明。
-  if (isLyricWindow.value) return;
   if (!localStorage.getItem(DISCLAIMER_AGREED_KEY)) {
     showDisclaimer.value = true;
   }

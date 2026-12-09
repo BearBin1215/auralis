@@ -691,6 +691,7 @@ fn commit(app: AppHandle, index: usize, song: Value, counts_as_track_change: boo
         // 「按歌曲数」定时：后台每次切歌递减，减到 0 暂停（与渲染层语义一致）。
         super::sleep_timer::on_background_track_changed(&app);
     }
+    super::lyric::on_song_changed(&app);
     crate::ipc_util::emit_to(&app, crate::MAIN_LABEL, "queue:changed", snapshot(&app));
 }
 

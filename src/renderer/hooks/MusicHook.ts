@@ -1,18 +1,16 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { cloneDeep } from 'lodash';
 import { createDiscreteApi } from 'naive-ui';
-import { computed, type ComputedRef, onUnmounted, ref, watch } from 'vue';
+import { computed, type ComputedRef, ref, watch } from 'vue';
 
 import useIndexedDB from '@/hooks/IndexDBHook';
 import { audioService } from '@/services/audioService';
+import { parseLyricSection } from '@/services/lyricLoader';
 import type { usePlayerStore } from '@/store';
 import type { AuralisSound } from '@/types/audio';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
-import { isElectron, isLyricWindow } from '@/utils';
+import { isElectron } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
-import { parseLyrics } from '@/utils/yrcParser';
-
-const windowData = window as any;
 
 // 全局 playerStore 引用，通过 initMusicHook 函数注入
 let playerStore: ReturnType<typeof usePlayerStore> | null = null;
@@ -31,7 +29,6 @@ export const initMusicHook = (store: ReturnType<typeof usePlayerStore>) => {
   setupKeyboardListeners();
   setupMusicWatchers();
   setupCorrectionTimeWatcher();
-  setupPlayStateWatcher();
   // AURALIS-PATCH: 接管内核快照前先注册播放状态监听。
   setupAudioListeners();
 };
@@ -50,7 +47,7 @@ export const allTime = ref(0); // 总播放时间
 export const nowIndex = ref(0); // 当前播放歌词
 export const currentLrcProgress = ref(0); // 来存储当前歌词的进度
 export const sound = ref<AuralisSound | null>(audioService.getCurrentSound());
-export const isLyricWindowOpen = ref(false); // 新增状态
+export const isLyricWindowOpen = ref(false);
 export const textColors = ref<any>(getTextColors());
 let parsedLyricSongId: SongResult['id'] | undefined;
 
@@ -93,61 +90,6 @@ const { message } = createDiscreteApi(['message']);
 
 let audioListenersInitialized = false;
 
-/**
- * 解析歌词字符串并转换为ILyricText格式
- * @param lyricsStr 歌词字符串
- * @returns 解析后的歌词数据
- */
-const parseLyricsString = async (
-  lyricsStr: string
-): Promise<{ lrcArray: ILyricText[]; lrcTimeArray: number[]; hasWordByWord: boolean }> => {
-  if (!lyricsStr || typeof lyricsStr !== 'string') {
-    return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-  }
-
-  try {
-    const parseResult = parseLyrics(lyricsStr);
-    console.log('parseResult', parseResult);
-
-    if (!parseResult.success) {
-      console.error('歌词解析失败:', parseResult.error.message);
-      return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-    }
-
-    const { lyrics } = parseResult.data;
-    const lrcArray: ILyricText[] = [];
-    const lrcTimeArray: number[] = [];
-    let hasWordByWord = false;
-
-    for (const line of lyrics) {
-      // 检查是否有逐字歌词
-      const hasWords = line.words && line.words.length > 0;
-      if (hasWords) {
-        hasWordByWord = true;
-      }
-
-      lrcArray.push({
-        text: line.fullText,
-        trText: '', // 翻译文本稍后处理
-        words: hasWords
-          ? line.words.map((word) => ({
-              ...word
-            }))
-          : undefined,
-        hasWordByWord: hasWords,
-        startTime: line.startTime,
-        duration: line.duration
-      });
-
-      lrcTimeArray.push(line.startTime);
-    }
-    return { lrcArray, lrcTimeArray, hasWordByWord };
-  } catch (error) {
-    console.error('解析歌词时发生错误:', error);
-    return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-  }
-};
-
 // 设置音乐相关的监听器
 const setupMusicWatchers = () => {
   const store = getPlayerStore();
@@ -178,9 +120,9 @@ const setupMusicWatchers = () => {
       let lines: ILyricText[];
       let times: number[];
       if (typeof lyricData === 'string') {
-        const parsed = await parseLyricsString(lyricData);
-        lines = parsed.lrcArray;
-        times = parsed.lrcTimeArray;
+        const parsed = parseLyricSection(lyricData);
+        lines = parsed.lyrics;
+        times = parsed.times;
       } else {
         const rawLrc = lyricData.lrcArray || [];
         times = lyricData.lrcTimeArray || [];
@@ -213,7 +155,6 @@ const setupAudioListeners = () => {
   let interval: number | null = null;
   // 播放状态恢复定时器：当 interval 因异常被清除时，自动恢复
   let recoveryTimer: number | null = null;
-  let lyricThrottleCounter = 0;
   let lastSavedProgress = 0;
 
   const clearInterval = () => {
@@ -269,9 +210,6 @@ const setupAudioListeners = () => {
         if (newIndex !== nowIndex.value) {
           nowIndex.value = newIndex;
           currentLrcProgress.value = 0; // 换行时重置进度
-          if (isElectron && !isTauri() && isLyricWindowOpen.value) {
-            sendLyricToWin();
-          }
         }
 
         // === 逐字歌词行内进度 ===
@@ -281,23 +219,6 @@ const setupAudioListeners = () => {
           const duration = end - start;
           const progress = (elapsed / duration) * 100;
           currentLrcProgress.value = Math.min(Math.max(progress, 0), 100);
-        }
-
-        // === 节流发送轻量歌词进度更新（每 ~200ms / 约每 4 个 tick）===
-        lyricThrottleCounter++;
-        if (isElectron && !isTauri() && isLyricWindowOpen.value && lyricThrottleCounter % 4 === 0) {
-          try {
-            window.api.sendLyric(
-              JSON.stringify({
-                type: 'update',
-                nowIndex: nowIndex.value,
-                nowTime: nowTime.value,
-                isPlay: getPlayerStore().play
-              })
-            );
-          } catch {
-            // 忽略发送失败
-          }
         }
 
         // === localStorage 进度保存（每 ~2 秒）===
@@ -368,9 +289,6 @@ const setupAudioListeners = () => {
           const newIndex = getLrcIndex(nowTime.value);
           if (newIndex !== nowIndex.value) {
             nowIndex.value = newIndex;
-            if (isElectron && !isTauri() && isLyricWindowOpen.value) {
-              sendLyricToWin();
-            }
           }
         }
       }
@@ -414,9 +332,6 @@ const setupAudioListeners = () => {
     console.log('音频暂停事件触发');
     getPlayerStore().setPlayMusic(false);
     clearInterval();
-    if (isElectron && !isTauri() && isLyricWindowOpen.value) {
-      sendLyricToWin();
-    }
   });
 
   // AURALIS-PATCH: 重播、FM 续播与自然结束统一由原生队列推进。
@@ -513,6 +428,14 @@ export const adjustCorrectionTime = (delta: number) => {
   correctionTime.value = newVal;
   correctionTimeMap.value[id] = newVal;
   saveCorrectionMap();
+  // AURALIS-PATCH: 桌面歌词校正由原生保存，后台播放沿用相同偏移。
+  if (isTauri()) {
+    void window.electron.ipcRenderer.invoke('lyric:correction', id, newVal)
+      .then((result: { ok: boolean; error?: string }) => {
+        if (!result.ok) throw new Error(result.error || '歌词校正保存失败');
+      })
+      .catch((error: unknown) => console.error('同步桌面歌词校正失败:', error));
+  }
 };
 
 // 获取当前播放歌词
@@ -621,204 +544,47 @@ export const getLrcTimeRange = (index: number) => ({
   nextTime: lrcTimeArray.value[index + 1]
 });
 
-// 发送歌词更新数据
-const lyricSongMetadata = () => {
-  const { lyric: _lyric, song: _song, backgroundColor: _background, primaryColor: _primary, ...song } = playMusic.value;
-  return song;
-};
+// AURALIS-PATCH: 主窗口只补充已解析的歌词，播放状态和进度由原生内核维护。
+const sendLyricToWin = () => {
+  // `lrcArray` 只由 initMusicHook 之后的 watcher 填充，非空即代表 store 已初始化。
+  if (!isElectron || !isLyricWindowOpen.value || !lrcArray.value.length) return;
+  const id = playMusic?.value?.id;
+  if (!id || String(parsedLyricSongId) !== String(id)) return;
 
-export const sendLyricToWin = () => {
-  if (!isElectron || !isLyricWindowOpen.value || !playerStore) {
-    return;
-  }
-
-  // 检查是否有播放的歌曲
-  if (!playMusic.value?.id || parsedLyricSongId !== playMusic.value.id) {
-    return;
-  }
-
-  // AURALIS-PATCH: 主窗口先恢复本地旧歌，再接管内核；只推送实际播放歌曲的歌词。
-  const boot = windowData.__AURALIS_BOOTSTRAP__;
+  // 主窗口可能先恢复旧曲目，再接管原生播放状态。
+  const boot = (window as any).__AURALIS_BOOTSTRAP__;
   const currentSongId =
     audioService.getCurrentTrack()?.id ?? (boot?.audio?.url ? boot.nowPlaying?.id : undefined);
-  if (currentSongId !== undefined && String(currentSongId) !== String(playMusic.value.id)) return;
-
-  try {
-    // 记录歌词发送状态
-    if (lrcArray.value && lrcArray.value.length > 0) {
-      const nowIndex = getLrcIndex(nowTime.value);
-      // 构建完整的歌词更新数据
-      const updateData = {
-        type: 'full',
-        nowIndex,
-        nowTime: nowTime.value,
-        startCurrentTime: lrcTimeArray.value[nowIndex] || 0,
-        nextTime: lrcTimeArray.value[nowIndex + 1] || 0,
-        isPlay: getPlayerStore().play,
-        lrcArray: lrcArray.value,
-        lrcTimeArray: lrcTimeArray.value,
-        allTime: allTime.value,
-        playMusic: lyricSongMetadata()
-      };
-
-      // 发送数据到歌词窗口
-      window.api.sendLyric(JSON.stringify(updateData));
-    } else {
-      console.log('No lyric data available, sending empty lyric message');
-
-      // 发送没有歌词的提示
-      const emptyLyricData = {
-        type: 'empty',
-        nowIndex: 0,
-        nowTime: nowTime.value,
-        startCurrentTime: 0,
-        nextTime: 0,
-        isPlay: getPlayerStore().play,
-        lrcArray: [{ text: '当前歌曲暂无歌词', trText: '' }],
-        lrcTimeArray: [0],
-        allTime: allTime.value,
-        playMusic: lyricSongMetadata()
-      };
-      window.api.sendLyric(JSON.stringify(emptyLyricData));
-    }
-  } catch (error) {
-    console.error('Error sending lyric update:', error);
-  }
-};
-
-// 歌词同步定时器
-let lyricSyncInterval: any = null;
-
-// 开始歌词同步
-const startLyricSync = () => {
-  if (isTauri()) return;
-  // 清除已有的定时器
-  if (lyricSyncInterval) {
-    clearInterval(lyricSyncInterval);
-  }
-
-  // 每秒同步一次歌词数据
-  lyricSyncInterval = setInterval(() => {
-    if (isElectron && isLyricWindowOpen.value && getPlayerStore().play && playMusic.value?.id) {
-      // 发送当前播放进度的更新
-      try {
-        const updateData = {
-          type: 'update',
-          nowIndex: getLrcIndex(nowTime.value),
-          nowTime: nowTime.value,
-          isPlay: getPlayerStore().play
-        };
-        window.api.sendLyric(JSON.stringify(updateData));
-      } catch (error) {
-        console.error('发送歌词进度更新失败:', error);
-      }
-    }
-  }, 1000);
-};
-
-// 停止歌词同步
-const stopLyricSync = () => {
-  if (lyricSyncInterval) {
-    clearInterval(lyricSyncInterval);
-    lyricSyncInterval = null;
-  }
-};
-
-// 修改openLyric函数，添加定时同步
-export const openLyric = () => {
-  if (!isElectron) return;
-
-  // 检查是否有播放中的歌曲
-  if (!playMusic.value || !playMusic.value.id) {
-    console.log('没有正在播放的歌曲，无法打开歌词窗口');
-    return;
-  }
-
-  console.log('Opening lyric window with current song:', playMusic.value?.name);
-
-  isLyricWindowOpen.value = !isLyricWindowOpen.value;
-  if (isLyricWindowOpen.value) {
-    // 立即打开窗口
-    window.api.openLyric();
-
-    sendLyricToWin();
-
-    // 启动歌词同步
-    startLyricSync();
-  } else {
-    closeLyric();
-    // 停止歌词同步
-    stopLyricSync();
-  }
-};
-
-// 修改closeLyric函数，确保停止定时同步
-export const closeLyric = () => {
-  if (!isElectron) return;
-  isLyricWindowOpen.value = false; // 确保状态更新
-  windowData.electron.ipcRenderer.send('close-lyric');
-
-  // 停止歌词同步
-  stopLyricSync();
-};
-
-// 设置播放状态监听器
-const setupPlayStateWatcher = () => {
-  // 在组件挂载时设置对播放状态的监听
-  watch(
-    () => getPlayerStore().play,
-    (isPlaying) => {
-      // 如果歌词窗口打开，根据播放状态控制同步
-      if (isElectron && !isTauri() && isLyricWindowOpen.value) {
-        if (isPlaying) {
-          startLyricSync();
-        } else {
-          // 如果暂停播放，发送一次暂停状态的更新
-          const pauseData = {
-            type: 'update',
-            isPlay: false
-          };
-          window.api.sendLyric(JSON.stringify(pauseData));
-        }
-      }
-    }
-  );
-};
-
-// 在组件卸载时清理资源
-onUnmounted(() => {
-  stopLyricSync();
-});
-
-// 导出歌词解析函数供外部使用
-export { parseLyricsString };
-
-// 歌词窗事件：注册在模块级而不是 initAudioListeners 里。
-// 原因：initAudioListeners 只在「挂载时已经有歌曲」才被调用；托盘在没有歌曲时也能打开
-// 歌词窗，之后第一首歌开始播放时同样要把歌词推过去，所以这里常驻监听。
-if (isElectron && !isLyricWindow.value) {
-  window.api.onLyricWindowClosed(() => {
-    isLyricWindowOpen.value = false;
+  if (currentSongId !== undefined && String(currentSongId) !== String(id)) return;
+  window.api.sendLyric({
+    lrcArray: lrcArray.value,
+    lrcTimeArray: lrcTimeArray.value,
+    playMusic: { id }
   });
-  // 收到 ready 说明歌词窗确实开着（可能是托盘菜单打开的，本地状态还是 false），
-  // 先同步状态再推数据，否则这里永远不发、歌词窗一直是空的。
-  window.api.onLyricWindowReady(() => {
-    isLyricWindowOpen.value = true;
-    sendLyricToWin();
-  });
-  // AURALIS-PATCH: 主窗口重建时歌词窗可能还开着（后台策略只销毁主窗口）。
-  // 这里直接问 Rust 真实状态：否则 isLyricWindowOpen 一直是 false，
-  // 重建后的主窗口永远不会再给已有的歌词窗推歌词。
-  void windowData.electron.ipcRenderer
-    .invoke('lyric:is-open')
-    .then((open: boolean) => {
-      if (!open) return;
-      isLyricWindowOpen.value = true;
-      sendLyricToWin();
-    })
-    .catch(() => {
-      // 非 Tauri 环境或通道未注册，忽略
-    });
+};
+
+export const toggleDesktopLyric = () => {
+  if (isElectron) {
+    window.electron.ipcRenderer.send('toggle-lyric');
+  }
+};
+
+let lyricWindowRevision = 0;
+const applyLyricWindowState = (open: boolean) => {
+  lyricWindowRevision++;
+  isLyricWindowOpen.value = open;
+  if (open) sendLyricToWin();
+};
+
+export const syncLyricWindow = async () => {
+  const revision = lyricWindowRevision;
+  const open: boolean = await window.electron.ipcRenderer.invoke('lyric:is-open');
+  if (revision === lyricWindowRevision) applyLyricWindowState(open);
+};
+
+if (isElectron) {
+  window.api.onLyricWindowClosed(() => applyLyricWindowState(false));
+  window.api.onLyricWindowReady(() => applyLyricWindowState(true));
 }
 
 // 在组件挂载时设置监听器

@@ -27,8 +27,6 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
   if (!hasTauri) return;
   const currentWindow = getCurrentWindow();
   const currentWindowLabel = currentWindow.label;
-  const sendCommand = currentWindowLabel === 'lyric' ? 'lyric_send' : 'ipc_send';
-  const invokeCommand = currentWindowLabel === 'lyric' ? 'lyric_invoke' : 'ipc_invoke';
 
   // 下面会把 console.error 换成「同时上报 Rust」的版本；先留一份原生的，
   // 给 shim 自己的 IPC 失败日志用，避免日志→上报→失败→再打日志的死循环。
@@ -98,7 +96,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
    * 所以失败只记一条脱敏日志（至少不要静默吞掉）。
    */
   function send(channel, ...args) {
-    tauriInvoke(sendCommand, { channel, args }).catch((err) => {
+    tauriInvoke('ipc_send', { channel, args }).catch((err) => {
       nativeConsoleError('[auralis-shim] send 失败:', channel, describeError(err));
     });
   }
@@ -109,7 +107,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
    * 以前失败返回 null 让这些 catch 全成了死代码。
    */
   function invokeChannel(channel, ...args) {
-    return tauriInvoke(invokeCommand, { channel: channel, args: args }).catch((err) => {
+    return tauriInvoke('ipc_invoke', { channel: channel, args: args }).catch((err) => {
       const message = describeError(err);
       // 留一条脱敏日志方便排障，再把错误抛给业务方。
       console.warn('[auralis-shim] 通道调用失败:', channel, message);
@@ -287,7 +285,6 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
     invoke: (channel, ...args) => invokeChannel(channel, ...args),
     onWindowMaximizedState: (cb) => onChannel('window-maximized-state', (_e, v) => cb(v)),
     onWindowFullScreenState: (cb) => onChannel('window-fullscreen-state', (_e, v) => cb(v)),
-    openLyric: () => send('open-lyric'),
     sendLyric: (data) => send('send-lyric', data),
     sendSong: (data) => send('update-current-song', data),
     onLyricWindowClosed: (cb) => onChannel('lyric-window-closed', (_e, v) => cb(v)),

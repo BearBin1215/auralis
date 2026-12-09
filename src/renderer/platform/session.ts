@@ -22,7 +22,7 @@ export async function saveSession(cookie: string | null): Promise<void> {
 }
 
 export async function migrateSession(): Promise<void> {
-  if (!isTauri() || window.location.hash.includes('/lyric')) return;
+  if (!isTauri()) return;
   const legacy = localStorage.getItem('token');
   if (legacy) { await saveSession(legacy); }
 }
