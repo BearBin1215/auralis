@@ -45,7 +45,7 @@ pnpm typecheck
 
 运行 `node scripts/tauri-migration-test.mjs`；设置 `AURALIS_BACKGROUND_MODE=suspend` 再运行可测挂起。`AURALIS_TEST_ROOT` 默认是临时目录中的 `auralis-migration-regression`。脚本验证界面、目录/命令权限、加密会话、进程内 API、音源解析与前后台播放；外部 API 检查需要网络。默认忽略的输出恢复测试可用 `cargo test --bin auralis recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。
 
-原生歌词回归使用 `node scripts/native-lyric-test.mjs`。启动应用时额外设置 `AURALIS_LYRIC_STATUS_FILE=<testRoot>/lyric-status.json`、`AURALIS_AUDIO_STATUS_FILE=<testRoot>/audio-status.json`，脚本侧设置相同的 `AURALIS_TEST_ROOT`。默认测试目录为临时目录中的 `auralis-native-lyric-regression`。脚本验证歌词与译文加载、主窗口开关同步、暂停定位、校正、关闭重开时保留进度和锁定状态，以及后台自然切歌与定时暂停。分别以 `destroy` 与 `suspend` 运行。状态文件仅在设置对应环境变量时写入。Rust 测试还通过 Win32 窗口消息验证拖动、缩放和关闭，并检查 Direct2D 输出中的透明度与逐字高亮。
+原生歌词回归使用 debug 构建并设置 `AURALIS_DEBUG_IPC=1`，运行 `node scripts/native-lyric-test.mjs`。启动应用时额外设置 `AURALIS_LYRIC_STATUS_FILE=<testRoot>/lyric-status.json`、`AURALIS_AUDIO_STATUS_FILE=<testRoot>/audio-status.json`，脚本侧设置相同的 `AURALIS_TEST_ROOT`。默认测试目录为临时目录中的 `auralis-native-lyric-regression`。脚本验证歌词与译文加载、主窗口开关同步、暂停定位、校正、关闭重开时保留进度和锁定状态，以及后台自然切歌与定时暂停。分别以 `destroy` 与 `suspend` 运行。歌词状态文件与 `debug-lyric-lock` 测试通道仅编译进 debug 构建；音频状态文件仅在设置对应环境变量时写入。Rust 测试还通过 Win32 窗口消息验证拖动、缩放和关闭，并检查 Direct2D 输出中的透明度与逐字高亮。
 
 后台测试通过再次启动同一程序触发单实例恢复。测试程序不是默认 debug 路径时，设置 `AURALIS_TEST_EXE`；发布版启动检查使用空白 profile。
 

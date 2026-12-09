@@ -38,7 +38,7 @@
 - `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断；初始音量、倍速、EQ 与暂停态随播放命令一并提交，已失效的请求与旧音频对象不再干扰当前歌曲。
 - 输出设备恢复统一由 Rust 内核处理；前端同步 `audio-output-changed` 的实际选择，按 `recoveringOutput` 冻结失效输出的进度，避免设备恢复失败时重新取址或跳歌。窗口恢复沿用内核倍速，不再延迟重设。
 - `hooks/MusicHook.ts`：切歌、歌词推送与媒体会话元数据改为读取内核状态；内核数据缺失的字段按可选值处理。统一监听歌曲与歌词回填，解析完成且属于实际播放歌曲后才推送；主窗口重建期间保留桌面歌词已有内容，避免被「暂无歌词」或本地旧歌的歌词覆盖而闪烁。
-- `desktop/lyric_native.rs`、`desktop/lyric_model.rs`（新增）：桌面歌词改为独立 Win32 分层窗口，使用 Direct2D/DirectWrite 绘制歌词、翻译和逐字高亮；歌词取用、解析、校正、播放进度和控制动作均由 Rust 维护，主窗口销毁后仍可运行。
+- `desktop/lyric/`：桌面歌词改为独立 Win32 分层窗口，线程调度、歌词模型、窗口输入与 Direct2D/DirectWrite 绘制分别位于对应子模块；歌词取用、解析、校正、播放进度和控制动作均由 Rust 维护，主窗口销毁后仍可运行。
 - `services/queueMirror.ts`：把队列/索引/播放模式/私人 FM 标记同步给 Rust；音质与全局音源读取原生设置，列表未变时只发轻量字段；发送串行化，收到成功回复才记录已同步内容。镜像队列时保留未过期的在线播放地址（自定义 API / 外挂直链 / 缓存地址）并同步每首歌单独指定的 `enabledSources`，供后台切歌解析。
 - `store/modules/sleepTimer.ts`：用户修改定时时通过 `sleep-timer:sync` 提交，Rust 统一执行到期暂停与曲数递减，通过 `sleep-timer:state` 同步结果；恢复窗口读取原生状态，避免重新启用已完成的定时器。
 - `services/favoriteMirror.ts`（新增）：收藏集合同步给 Rust；界面重建时取回后台收藏变更。

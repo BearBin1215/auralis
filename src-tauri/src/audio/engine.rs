@@ -1356,6 +1356,7 @@ mod tests {
         rate: f32,
         paused: bool,
     ) -> (Worker, rodio::queue::SourcesQueueOutput) {
+        crate::desktop::lyric::init(app);
         let (sink, mut samples) = Sink::new();
         sink.append(SamplesBuffer::new(1, 8_000, vec![0.5; 80_000]));
         for _ in 0..4_000 {

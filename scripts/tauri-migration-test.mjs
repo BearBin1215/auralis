@@ -196,7 +196,7 @@ try {
   await main.ev(`window.electron.ipcRenderer.once('lyric-window-closed', () => { localStorage.setItem('native-lyric-closed', 'yes'); })`);
   await main.fire('open-lyric');
   await waitFor(() => main.channel('lyric:is-open'), 'native lyric window open');
-  check('原生歌词窗口设置可读取', !!(await main.channel('lyric:settings')).displayMode);
+  check('原生歌词窗口设置已迁移', !!(await main.channel('get-store-value', 'lyricSettings')).displayMode);
   const pages = (await targets()).filter(target => target.type === 'page');
   check('原生歌词窗口不创建额外 WebView 页面', pages.length === 1);
   await main.fire('close-lyric');

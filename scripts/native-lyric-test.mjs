@@ -1,4 +1,4 @@
-// 隔离实例回归：设置 AURALIS_TEST_ROOT、AURALIS_LYRIC_STATUS_FILE、AURALIS_AUDIO_STATUS_FILE。
+// 隔离 debug 实例回归：设置 AURALIS_DEBUG_IPC=1、AURALIS_TEST_ROOT、AURALIS_LYRIC_STATUS_FILE、AURALIS_AUDIO_STATUS_FILE。
 // 应用标识必须为 com.auralis.app.regression；后台阶段通过再次启动同一程序恢复主窗口。
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -95,7 +95,7 @@ try {
   await delay(200);
   assert.equal(read('lyric-status.json').index,2);
   console.log('PASS 暂停定位、校正和停止后保留歌词位置');
-  await app.send('lyric-lock-state',true);
+  await app.send('debug-lyric-lock',true);
   await until(()=>read('lyric-status.json').settings.isLock,'锁定');
   await app.send('close-lyric');
   await until(async()=>!(await app.channel('lyric:is-open')),'关闭');
@@ -103,7 +103,7 @@ try {
   await app.send('open-lyric');
   await until(async()=>await app.channel('lyric:is-open')
     && read('lyric-status.json').settings.isLock && read('lyric-status.json').index===2,'重开保留设置及进度');
-  await app.send('lyric-lock-state',false);
+  await app.send('debug-lyric-lock',false);
   await until(()=>!read('lyric-status.json').settings.isLock,'解锁');
   console.log('PASS 歌词窗口关闭重开和锁定设置持久化');
   await app.invoke('audio_play',{url:songs[0].playMusicUrl,track:songs[0],options:{volume:0,paused:false,rate:1,eqEnabled:false,eqGains:[]}});

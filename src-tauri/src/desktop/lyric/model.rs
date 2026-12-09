@@ -5,17 +5,17 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 /// 原生歌词配置键；`lyric` 模块读写同一组字段。
-pub const SETTINGS_KEY: &str = "lyricSettings";
-pub const CORRECTION_KEY: &str = "lyricCorrectionMap";
-pub const SETTINGS_VERSION_KEY: &str = "lyricSettingsVersion";
+pub(super) const SETTINGS_KEY: &str = "lyricSettings";
+pub(super) const CORRECTION_KEY: &str = "lyricCorrectionMap";
+pub(super) const SETTINGS_VERSION_KEY: &str = "lyricSettingsVersion";
 
-pub fn song_key(id: &Value) -> String {
+pub(super) fn song_key(id: &Value) -> String {
     id.as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| id.to_string())
 }
 
-pub fn accepts_document(
+pub(super) fn accepts_document(
     current: &Value,
     incoming: &Value,
     generation: u64,
@@ -28,10 +28,10 @@ pub fn accepts_document(
 
 /// 歌词时钟仅在有效播放、暂停定位或输出恢复时采用内核位置；停止后保留最后一行。
 #[derive(Clone, Copy)]
-pub struct Playback {
-    pub position: f64,
-    pub rate: f64,
-    pub playing: bool,
+pub(super) struct Playback {
+    pub(super) position: f64,
+    pub(super) rate: f64,
+    pub(super) playing: bool,
     sampled: Instant,
 }
 impl Default for Playback {
@@ -45,7 +45,7 @@ impl Default for Playback {
     }
 }
 impl Playback {
-    pub fn apply(&mut self, status: &Value) {
+    pub(super) fn apply(&mut self, status: &Value) {
         let playing = status["playing"].as_bool().unwrap_or(false);
         let paused = status["paused"].as_bool().unwrap_or(false);
         let recovering = status["recoveringOutput"].as_bool().unwrap_or(false);
@@ -67,7 +67,7 @@ impl Playback {
         self.playing = playing && !paused && !recovering;
         self.sampled = Instant::now();
     }
-    pub fn current_time(&self) -> f64 {
+    pub(super) fn current_time(&self) -> f64 {
         self.position
             + if self.playing {
                 self.sampled.elapsed().as_secs_f64() * self.rate
@@ -78,54 +78,73 @@ impl Playback {
 }
 
 #[derive(Default)]
-pub struct Word {
-    pub text: String,
-    pub start_time: f64,
-    pub duration: f64,
+pub(super) struct Word {
+    pub(super) text: String,
+    pub(super) start_time: f64,
+    pub(super) duration: f64,
 }
 
 #[derive(Default)]
-pub struct Line {
-    pub text: String,
-    pub tr_text: String,
-    pub words: Vec<Word>,
-    pub start_time: f64,
-    pub duration: f64,
+pub(super) struct Line {
+    pub(super) text: String,
+    pub(super) tr_text: String,
+    pub(super) words: Vec<Word>,
+    pub(super) start_time: f64,
+    pub(super) duration: f64,
 }
 
 #[derive(Default)]
-pub struct Document {
-    pub lines: Vec<Line>,
+pub(super) struct Document {
+    pub(super) lines: Vec<Line>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct Settings {
-    pub is_top: bool,
-    pub theme: String,
-    pub is_lock: bool,
-    pub highlight_color: String,
-    pub show_translation: bool,
-    pub display_mode: String,
-    pub font_size: f32,
+pub(super) struct Settings {
+    pub(super) is_top: bool,
+    pub(super) theme: Theme,
+    pub(super) is_lock: bool,
+    pub(super) highlight_color: String,
+    pub(super) show_translation: bool,
+    pub(super) display_mode: DisplayMode,
+    pub(super) font_size: f32,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Theme {
+    Light,
+    #[default]
+    #[serde(other)]
+    Dark,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum DisplayMode {
+    Single,
+    Double,
+    #[default]
+    #[serde(other)]
+    Scroll,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             is_top: true,
-            theme: "dark".into(),
+            theme: Theme::Dark,
             is_lock: false,
             highlight_color: "#1ed760".into(),
             show_translation: true,
-            display_mode: "scroll".into(),
+            display_mode: DisplayMode::Scroll,
             font_size: 24.0,
         }
     }
 }
 
 impl Settings {
-    pub fn from_config(config: &Value) -> Self {
+    pub(super) fn from_config(config: &Value) -> Self {
         let mut settings: Self = config
             .get(SETTINGS_KEY)
             .and_then(|value| serde_json::from_value(value.clone()).ok())
@@ -134,13 +153,7 @@ impl Settings {
         settings
     }
 
-    pub fn validate(&mut self) {
-        if !matches!(self.theme.as_str(), "light" | "dark") {
-            self.theme = "dark".into();
-        }
-        if !matches!(self.display_mode.as_str(), "scroll" | "single" | "double") {
-            self.display_mode = "scroll".into();
-        }
+    pub(super) fn validate(&mut self) {
         if !self.font_size.is_finite() {
             self.font_size = 24.0;
         }
@@ -150,11 +163,11 @@ impl Settings {
         }
     }
 
-    pub fn migrated(legacy: &Value, font_size: Option<f32>) -> Self {
+    pub(super) fn migrated(legacy: &Value, font_size: Option<f32>) -> Self {
         let mut settings = Self::default();
         // 旧版界面没有置顶开关，localStorage 中的 isTop 与实际置顶状态无关。
-        if let Some(value) = legacy.get("theme").and_then(Value::as_str) {
-            settings.theme = value.into();
+        if let Some(value) = legacy.get("theme") {
+            settings.theme = serde_json::from_value(value.clone()).unwrap_or_default();
         }
         if let Some(value) = legacy.get("isLock").and_then(Value::as_bool) {
             settings.is_lock = value;
@@ -165,8 +178,8 @@ impl Settings {
         if let Some(value) = legacy.get("showTranslation").and_then(Value::as_bool) {
             settings.show_translation = value;
         }
-        if let Some(value) = legacy.get("displayMode").and_then(Value::as_str) {
-            settings.display_mode = value.into();
+        if let Some(value) = legacy.get("displayMode") {
+            settings.display_mode = serde_json::from_value(value.clone()).unwrap_or_default();
         }
         if let Some(value) = font_size {
             settings.font_size = value;
@@ -176,7 +189,7 @@ impl Settings {
     }
 }
 
-pub fn parse_host_payload(payload: &Value) -> Option<(Document, Value)> {
+pub(super) fn parse_host_payload(payload: &Value) -> Option<(Document, Value)> {
     let parsed;
     let payload = if let Some(text) = payload.as_str() {
         parsed = serde_json::from_str::<Value>(text).ok()?;
@@ -225,7 +238,7 @@ pub fn parse_host_payload(payload: &Value) -> Option<(Document, Value)> {
     Some((Document { lines }, song))
 }
 
-pub fn parse_api_document(data: &Value) -> Document {
+pub(super) fn parse_api_document(data: &Value) -> Document {
     let mut lines = data
         .pointer("/yrc/lyric")
         .and_then(Value::as_str)
@@ -267,7 +280,7 @@ pub fn parse_api_document(data: &Value) -> Document {
     Document { lines }
 }
 
-pub fn parse_embedded_document(lyric: &Value) -> Option<Document> {
+pub(super) fn parse_embedded_document(lyric: &Value) -> Option<Document> {
     let document = parse_host_payload(lyric)
         .map(|(document, _)| document)
         .or_else(|| {
@@ -287,16 +300,6 @@ fn parse_section(source: &str) -> Vec<Line> {
         .lines()
         .flat_map(|raw| {
             let raw = raw.trim();
-            if raw.is_empty()
-                || raw.starts_with("{\"t\":")
-                || raw.starts_with("[ar:")
-                || raw.starts_with("[ti:")
-                || raw.starts_with("[al:")
-                || raw.starts_with("[by:")
-                || raw.starts_with("[offset:")
-            {
-                return Vec::new();
-            }
             if let Some(line) = parse_yrc_line(raw) {
                 vec![line]
             } else {
@@ -371,10 +374,6 @@ fn parse_yrc_line(raw: &str) -> Option<Line> {
 }
 
 fn parse_lrc_lines(raw: &str) -> Vec<Line> {
-    parse_lrc_times(raw).unwrap_or_default()
-}
-
-fn parse_lrc_times(raw: &str) -> Option<Vec<Line>> {
     let mut rest = raw;
     let mut times = Vec::new();
     while let Some((timestamp, text)) = rest.strip_prefix('[').and_then(|rest| rest.split_once(']'))
@@ -391,23 +390,18 @@ fn parse_lrc_times(raw: &str) -> Option<Vec<Line>> {
         times.push(minutes as f64 * 60_000.0 + seconds * 1000.0);
         rest = text;
     }
-    if times.is_empty() {
-        return None;
-    }
     let text = rest.trim().to_string();
-    Some(
-        times
-            .into_iter()
-            .map(|start_time| Line {
-                text: text.clone(),
-                start_time,
-                ..Line::default()
-            })
-            .collect(),
-    )
+    times
+        .into_iter()
+        .map(|start_time| Line {
+            text: text.clone(),
+            start_time,
+            ..Line::default()
+        })
+        .collect()
 }
 
-pub fn parse_color(color: &str) -> Option<(f32, f32, f32, f32)> {
+pub(super) fn parse_color(color: &str) -> Option<(f32, f32, f32, f32)> {
     let hex = color.trim().strip_prefix('#')?;
     let channels = if hex.len() == 3 || hex.len() == 4 {
         hex.chars()
@@ -433,7 +427,7 @@ pub fn parse_color(color: &str) -> Option<(f32, f32, f32, f32)> {
     ))
 }
 
-pub fn migrate_config(
+pub(super) fn migrate_config(
     config: &mut Value,
     legacy: Value,
     font_size: Option<f32>,
@@ -444,7 +438,7 @@ pub fn migrate_config(
     }
     if !config.get(SETTINGS_KEY).is_some_and(Value::is_object) {
         let settings = Settings::migrated(&legacy, font_size);
-        config[SETTINGS_KEY] = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+        config[SETTINGS_KEY] = json!(settings);
     }
     if let Value::Object(legacy) = corrections {
         if !config[CORRECTION_KEY].is_object() {
@@ -578,9 +572,27 @@ mod tests {
             &json!({"theme":"light","displayMode":"double","showTranslation":false}),
             Some(30.0),
         );
-        assert_eq!(settings.theme, "light");
-        assert_eq!(settings.display_mode, "double");
+        assert_eq!(settings.theme, Theme::Light);
+        assert_eq!(settings.display_mode, DisplayMode::Double);
         assert_eq!(settings.font_size, 30.0);
         assert!(!settings.show_translation);
+    }
+
+    #[test]
+    fn unknown_modes_preserve_other_saved_settings_and_serialize_as_strings() {
+        let settings = Settings::from_config(&json!({
+            "lyricSettings": {
+                "theme": "obsolete", "displayMode": "obsolete",
+                "fontSize": 32, "isLock": true, "highlightColor": "#abc"
+            }
+        }));
+        assert_eq!(settings.theme, Theme::Dark);
+        assert_eq!(settings.display_mode, DisplayMode::Scroll);
+        assert_eq!(settings.font_size, 32.0);
+        assert!(settings.is_lock);
+        assert_eq!(settings.highlight_color, "#abc");
+        let serialized = json!(settings);
+        assert_eq!(serialized["theme"], "dark");
+        assert_eq!(serialized["displayMode"], "scroll");
     }
 }

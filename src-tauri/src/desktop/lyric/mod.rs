@@ -1,17 +1,20 @@
 //! 原生桌面歌词的生命周期、设置与数据加载。
 //!
-//! 歌词窗是进程内的 Win32 分层窗口（`lyric_native.rs`），不创建 WebView；歌词模型与
-//! LRC/YRC 解析位于 `lyric_model.rs`。这里负责配置读写、窗口开关通知，以及接收主窗口
-//! 推送的已翻译歌词。
+//! native 负责线程与取词调度，window 负责 Win32 输入，render 负责绘制，
+//! model 负责歌词解析。此模块统一提供桌面歌词的应用入口。
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
-#[path = "lyric_model.rs"]
+#[cfg(debug_assertions)]
+mod diagnostics;
 mod model;
-#[path = "lyric_native.rs"]
 mod native;
-use self::model::{Settings, CORRECTION_KEY, SETTINGS_KEY, SETTINGS_VERSION_KEY};
+mod render;
+mod window;
+use self::model::{
+    DisplayMode, Settings, Theme, CORRECTION_KEY, SETTINGS_KEY, SETTINGS_VERSION_KEY,
+};
 use crate::{ipc_util, AppState, MAIN_LABEL};
 
 const BOUNDS_KEY: &str = "lyricWindowBounds";
@@ -69,12 +72,12 @@ pub fn handle_send(app: &AppHandle, channel: &str, args: &Value) -> bool {
             }
         }
         "close-lyric" => close(app),
-        "top-lyric" => {
-            update_settings(app, |s| {
-                s.is_top = ipc_util::bool_at(args, 0).unwrap_or(true)
-            });
+        #[cfg(debug_assertions)]
+        "debug-lyric-lock" if crate::debug_ipc_enabled() => {
+            if let Some(locked) = ipc_util::bool_at(args, 0) {
+                set_locked(app, locked);
+            }
         }
-        "lyric-lock-state" => set_locked(app, ipc_util::bool_at(args, 0).unwrap_or(false)),
         _ => return false,
     }
     true
@@ -88,7 +91,6 @@ pub fn handle_invoke(
 ) -> Option<Value> {
     match channel {
         "lyric:is-open" => Some(json!(is_open(app))),
-        "lyric:settings" => Some(json!(read_settings(app))),
         "lyric:correction" => {
             let id = ipc_util::at(args, 0)?;
             let correction = ipc_util::at(args, 1)?.as_f64()?.clamp(-10.0, 10.0);
@@ -149,28 +151,30 @@ fn set_locked(app: &AppHandle, locked: bool) {
     update_settings(app, |s| s.is_lock = locked);
 }
 
-pub fn cycle_mode(app: &AppHandle) {
+fn cycle_mode(app: &AppHandle) {
     update_settings(app, |s| {
-        s.display_mode = match s.display_mode.as_str() {
-            "scroll" => "single",
-            "single" => "double",
-            _ => "scroll",
-        }
-        .into();
+        s.display_mode = match s.display_mode {
+            DisplayMode::Scroll => DisplayMode::Single,
+            DisplayMode::Single => DisplayMode::Double,
+            DisplayMode::Double => DisplayMode::Scroll,
+        };
     });
 }
-pub fn adjust_font_size(app: &AppHandle, delta: f32) {
+fn adjust_font_size(app: &AppHandle, delta: f32) {
     update_settings(app, |s| s.font_size += delta);
 }
-pub fn cycle_theme(app: &AppHandle) {
+fn cycle_theme(app: &AppHandle) {
     update_settings(app, |s| {
-        s.theme = if s.theme == "light" { "dark" } else { "light" }.into();
+        s.theme = match s.theme {
+            Theme::Light => Theme::Dark,
+            Theme::Dark => Theme::Light,
+        };
     });
 }
-pub fn toggle_translation(app: &AppHandle) {
+fn toggle_translation(app: &AppHandle) {
     update_settings(app, |s| s.show_translation = !s.show_translation);
 }
-pub fn toggle_lock(app: &AppHandle) {
+fn toggle_lock(app: &AppHandle) {
     update_settings(app, |s| s.is_lock = !s.is_lock);
 }
 fn set_color(app: &AppHandle, color: String) {
