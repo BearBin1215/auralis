@@ -170,6 +170,10 @@ fn load_cached_or_api(app: &AppHandle, id: i64) -> Option<Document> {
     Some(model::parse_api_document(&data))
 }
 
+/// 保存逻辑坐标与当时的缩放比例。
+///
+/// `scaleFactor` 用于下次启动按保存时的 DPI 还原物理位置；
+/// 旧版 WebView 歌词窗写入的 `displayId` 仍可读取，但新配置不再写入。
 fn capture_bounds(hwnd: HWND) -> Option<Value> {
     unsafe {
         let mut rect = RECT::default();
@@ -602,7 +606,7 @@ unsafe fn run(
     sender: &ActionSender,
     action_rx: mpsc::Receiver<Action>,
 ) -> WinResult<()> {
-    let _old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     let _apartment = ComApartment;
     let config = app.state::<crate::AppState>().config_copy();
@@ -1489,6 +1493,11 @@ impl View {
     }
 }
 
+/// 还原窗口位置与尺寸。
+///
+/// 配置可能来自旧版 WebView 歌词窗：只有逻辑坐标与 `displayId`（`available_monitors()`
+/// 的下标），没有 `scaleFactor`。有 `scaleFactor` 时按保存时的 DPI 反算物理坐标，再找
+/// 包含该点的显示器；没有时先试旧配置的 `displayId`，最后退到主显示器。
 fn initial_bounds(app: &AppHandle, bounds: &Value) -> (i32, i32, i32, i32) {
     let size = |key: &str, default: i32, min: f32, max: f32| {
         bounds[key]

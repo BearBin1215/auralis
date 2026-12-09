@@ -1,4 +1,6 @@
-﻿# 按程序路径与进程 ID 采样应用进程树的内存和 CPU。
+﻿# 采样指定程序路径的进程树内存与 CPU。
+# 用法：pwsh -File scripts/measure-memory.ps1 -ExePath src-tauri\target\release\auralis.exe
+# 同路径有多个进程时用 -TargetProcessId 指定；-OutputPath 额外保存 JSON 结果。
 param(
   [Parameter(Mandatory = $true)][string]$ExePath,
   [int]$TargetProcessId,

@@ -12,8 +12,6 @@ import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
 
-const windowData = window as any;
-
 // 全局 playerStore 引用，通过 initMusicHook 函数注入
 let playerStore: ReturnType<typeof usePlayerStore> | null = null;
 
@@ -548,12 +546,13 @@ export const getLrcTimeRange = (index: number) => ({
 
 // AURALIS-PATCH: 主窗口只补充已解析的歌词，播放状态和进度由原生内核维护。
 const sendLyricToWin = () => {
-  if (!isElectron || !isLyricWindowOpen.value || !playerStore || !lrcArray.value.length) return;
-  const id = playMusic.value?.id;
+  // `lrcArray` 只由 initMusicHook 之后的 watcher 填充，非空即代表 store 已初始化。
+  if (!isElectron || !isLyricWindowOpen.value || !lrcArray.value.length) return;
+  const id = playMusic?.value?.id;
   if (!id || String(parsedLyricSongId) !== String(id)) return;
 
   // 主窗口可能先恢复旧曲目，再接管原生播放状态。
-  const boot = windowData.__AURALIS_BOOTSTRAP__;
+  const boot = (window as any).__AURALIS_BOOTSTRAP__;
   const currentSongId =
     audioService.getCurrentTrack()?.id ?? (boot?.audio?.url ? boot.nowPlaying?.id : undefined);
   if (currentSongId !== undefined && String(currentSongId) !== String(id)) return;

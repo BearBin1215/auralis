@@ -300,11 +300,10 @@ fn apply_webview_flags(config: &Value) {
 
 /// `ipc_send` 兜底通道的作业队列。
 ///
-/// 为什么不在原地处理：这些通道里有建窗口（桌面歌词窗、登录窗）、原生文件夹对话框、
-/// 删文件等操作。Tauri 的 `run_on_main_thread` 在界面线程上调用时会**直接嵌套执行**，
-/// 嵌套里再建窗口会把 WebView2 的消息泵卡死（实测整个界面挂住、invoke 永不返回）。
-/// 所以统一丢给一条专用线程按到达顺序处理：既不占界面线程，又保住「open-lyric 先于
-/// send-lyric」这类先后关系。
+/// 为什么不在原地处理：这些通道里有建窗口（登录窗）、原生文件夹对话框、删文件等操作。
+/// Tauri 的 `run_on_main_thread` 在界面线程上调用时会**直接嵌套执行**，嵌套里再建窗口
+/// 会把 WebView2 的消息泵卡死（实测整个界面挂住、invoke 永不返回）。所以统一丢给一条
+/// 专用线程按到达顺序处理，既不占界面线程，也保住同类通道之间的先后关系。
 type SendJob = (tauri::AppHandle, String, Value);
 
 static SEND_JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<SendJob>> =
@@ -318,7 +317,8 @@ fn send_jobs() -> &'static std::sync::mpsc::Sender<SendJob> {
             .spawn(move || {
                 while let Ok((app, channel, args)) = rx.recv() {
                     let state = app.state::<AppState>();
-                    let handled = desktop::lyric::handle_send(&app, &channel, &args)
+                    let handled = desktop::handle_send(&app, &channel, &args)
+                        || desktop::lyric::handle_send(&app, &channel, &args)
                         || media::handle_send(&app, state.inner(), &channel, &args)
                         || ext::handle_send(&app, state.inner(), &channel, &args)
                         || source::handle_send(&app, state.inner(), &channel, &args);
@@ -506,7 +506,7 @@ fn ipc_send_blocking(
                 println!("[debug] debug-dispatch 未开放（需要 AURALIS_DEBUG_IPC=1）");
             }
         }
-        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力）。
+        // 其余通道交给各功能域自己认领（后台镜像 / 歌词 / 下载与曲库 / 扩展能力）。
         other => {
             let job = (window.app_handle().clone(), other.to_string(), args.clone());
             if send_jobs().send(job).is_err() {
@@ -573,6 +573,20 @@ async fn ipc_invoke(
         "queue:sync" => {
             desktop::queue::handle_sync(ipc_util::at(&args, 0).unwrap_or(&Value::Null));
             Value::Null
+        }
+        "queue:state" => desktop::queue::snapshot(window.app_handle()),
+        // 界面重建时取回后台期间的收藏与听歌历史变更，取走后原生侧清空；两者都读文件。
+        "favorite:take-changes" => {
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || desktop::favorite::take_changes(&app))
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        "background-history:take" => {
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || desktop::play_history::take(&app))
+                .await
+                .map_err(|error| error.to_string())?
         }
         "sleep-timer:sync" => {
             desktop::sleep_timer::handle_sync(
@@ -757,7 +771,7 @@ async fn ipc_invoke(
                 }
             }
         }
-        // 其余通道交给各功能域自己认领（歌词窗 / 下载与曲库 / 扩展能力 / 外挂音源）。
+        // 其余通道交给各功能域自己认领（歌词 / 下载与曲库 / 扩展能力 / 外挂音源）。
         // 这些通道里可能有秒级的网络等待（外挂音源最多 3 个平台 × 8 秒预算）、
         // 整目录扫描与磁盘清理，所以丢到阻塞线程池，别占着界面线程。
         other => {
@@ -844,7 +858,6 @@ fn build_init_script(app: &tauri::AppHandle, state: &AppState) -> String {
 }
 
 fn main() {
-    let context = tauri::generate_context!();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             desktop::open_files::another_instance(app, argv, cwd);
@@ -987,7 +1000,7 @@ fn main() {
 
             Ok(())
         })
-        .build(context)
+        .build(tauri::generate_context!())
         .expect("failed to build Auralis");
 
     app.run(|handle, event| {

@@ -200,24 +200,30 @@ if (isElectron && isTauri()) {
   });
 }
 
-onMounted(async () => {
-  // AURALIS-PATCH: 迁移旧 WebView 的歌词设置，Rust 记录版本以避免覆盖后续原生修改。
-  if (isTauri()) {
+/** AURALIS-PATCH: 把旧 WebView 歌词窗的 localStorage 设置迁入原生配置。Rust 记录版本号，重复调用无副作用。 */
+const migrateLegacyLyricSettings = async () => {
+  if (!isTauri()) return;
+  const readLegacy = (key: string) => {
     try {
-      const readLegacy = (key: string) => {
-        try { return JSON.parse(localStorage.getItem(key) || '{}'); } catch { return {}; }
-      };
-      const legacy = {
-        settings: readLegacy('lyricData'),
-        fontSize: Number(localStorage.getItem('lyricFontSize') || '') || undefined,
-        corrections: readLegacy('lyric-correction-map')
-      };
-      const result = await (window.electron.ipcRenderer as any).invoke('lyric-legacy-migrate', legacy);
-      if (!result?.ok) throw new Error('原生歌词设置迁移未完成');
-    } catch (error) {
-      console.warn('[lyric] 旧设置迁移跳过:', error);
+      return JSON.parse(localStorage.getItem(key) || '{}');
+    } catch {
+      return {};
     }
+  };
+  try {
+    const result = await window.electron.ipcRenderer.invoke('lyric-legacy-migrate', {
+      settings: readLegacy('lyricData'),
+      fontSize: Number(localStorage.getItem('lyricFontSize') || '') || undefined,
+      corrections: readLegacy('lyric-correction-map')
+    });
+    if (!result?.ok) throw new Error('原生歌词设置迁移未完成');
+  } catch (error) {
+    console.warn('[lyric] 旧设置迁移跳过:', error);
   }
+};
+
+onMounted(async () => {
+  await migrateLegacyLyricSettings();
   playerStore.setIsPlay(false);
 
   // 检查网络状态，离线时自动跳转到本地音乐页面

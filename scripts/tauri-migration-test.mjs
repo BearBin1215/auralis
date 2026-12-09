@@ -95,16 +95,17 @@ if (startupOnly) {
       key: 'ArrowDown', code: 'ArrowDown', ctrlKey: true, altKey: true, bubbles: true
     }))`);
     await waitFor(async () => (await app.invoke('audio_status')).volume < volume, '应用内音量快捷键');
-    await app.fire('control-back', 'playpause');
+    await waitFor(async () => (await app.invoke('audio_status')).url, '内核已装载待播曲目');
+    await app.invoke('audio_resume');
     await waitFor(async () => (await app.invoke('audio_status')).playing && await app.ev(`${playerCore}.isPlay`), '播放状态同步');
-    for (const [action, song] of [['next', songs[1]], ['prev', songs[0]]]) {
-      await app.fire('control-back', action);
+    for (const [step, song] of [[1, songs[1]], [-1, songs[0]]]) {
+      await app.channel('queue:step', step);
       await waitFor(async () => (await app.channel('queue:state')).nowPlaying?.id === song.id &&
-        await app.ev(`${playerCore}?.playMusic.id === ${JSON.stringify(song.id)} && ${playerCore}.isPlay`), action);
+        await app.ev(`${playerCore}?.playMusic.id === ${JSON.stringify(song.id)} && ${playerCore}.isPlay`), String(step));
     }
-    await app.fire('control-back', 'playpause');
+    await app.invoke('audio_pause');
     await waitFor(async () => (await app.invoke('audio_status')).paused && await app.ev(`!${playerCore}.isPlay`), '暂停状态同步');
-    console.log('PASS 发布版快捷键、播放状态和切歌同步');
+    console.log('PASS 发布版播放状态和切歌同步');
   } finally {
     app.close();
   }
@@ -196,8 +197,8 @@ try {
   await main.fire('open-lyric');
   await waitFor(() => main.channel('lyric:is-open'), 'native lyric window open');
   check('原生歌词窗口设置可读取', !!(await main.channel('lyric:settings')).displayMode);
-  const lyricPages = (await targets()).filter(target => target.type === 'page');
-  check('原生歌词窗口不创建额外 WebView 页面', lyricPages.length === 1);
+  const pages = (await targets()).filter(target => target.type === 'page');
+  check('原生歌词窗口不创建额外 WebView 页面', pages.length === 1);
   await main.fire('close-lyric');
   await waitFor(async () => !(await main.channel('lyric:is-open')) && await main.ev(`localStorage.getItem('native-lyric-closed') === 'yes'`), 'native lyric close event');
   check('桌面歌词由 Win32 窗口打开并在关闭后同步主窗口状态', true);

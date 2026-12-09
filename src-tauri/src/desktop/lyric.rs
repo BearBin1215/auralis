@@ -1,18 +1,19 @@
 //! 原生桌面歌词的生命周期、设置与数据加载。
+//!
+//! 歌词窗是进程内的 Win32 分层窗口（`lyric_native.rs`），不创建 WebView；歌词模型与
+//! LRC/YRC 解析位于 `lyric_model.rs`。这里负责配置读写、窗口开关通知，以及接收主窗口
+//! 推送的已翻译歌词。
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
-use super::{favorite, play_history, queue, sleep_timer};
 #[path = "lyric_model.rs"]
 mod model;
 #[path = "lyric_native.rs"]
 mod native;
-use self::model::Settings;
+use self::model::{Settings, CORRECTION_KEY, SETTINGS_KEY, SETTINGS_VERSION_KEY};
 use crate::{ipc_util, AppState, MAIN_LABEL};
 
-const SETTINGS_KEY: &str = "lyricSettings";
-const CORRECTION_KEY: &str = "lyricCorrectionMap";
 const BOUNDS_KEY: &str = "lyricWindowBounds";
 
 pub fn init(app: &AppHandle) {
@@ -74,11 +75,6 @@ pub fn handle_send(app: &AppHandle, channel: &str, args: &Value) -> bool {
             });
         }
         "lyric-lock-state" => set_locked(app, ipc_util::bool_at(args, 0).unwrap_or(false)),
-        "control-back" => control_back(app, args),
-        "sleep-timer:sync" => {
-            sleep_timer::handle_sync(app, ipc_util::at(args, 0).unwrap_or(&Value::Null))
-        }
-        "favorite:sync" => favorite::handle_sync(ipc_util::at(args, 0).unwrap_or(&Value::Null)),
         _ => return false,
     }
     true
@@ -111,7 +107,6 @@ pub fn handle_invoke(
                 Err(error) => json!({"ok":false,"error":error}),
             })
         }
-        "queue:state" => Some(queue::snapshot(app)),
         "lyric-legacy-migrate" => {
             let value = ipc_util::at(args, 0).unwrap_or(&Value::Null);
             Some(match migrate_legacy_snapshot(app, value) {
@@ -119,8 +114,6 @@ pub fn handle_invoke(
                 Err(error) => json!({"ok": false, "error": error}),
             })
         }
-        "favorite:take-changes" => Some(favorite::take_changes(app)),
-        "background-history:take" => Some(play_history::take(app)),
         _ => None,
     }
 }
@@ -154,14 +147,6 @@ fn settings_changed(app: &AppHandle) {
 
 fn set_locked(app: &AppHandle, locked: bool) {
     update_settings(app, |s| s.is_lock = locked);
-}
-fn control_back(app: &AppHandle, args: &Value) {
-    match ipc_util::str_at(args, 0) {
-        Some("playpause") | Some("togglePlay") => super::dispatch_action(app, "togglePlay"),
-        Some("prev") => super::dispatch_action(app, "previoustrack"),
-        Some("next") => super::dispatch_action(app, "nexttrack"),
-        _ => {}
-    }
 }
 
 pub fn cycle_mode(app: &AppHandle) {
@@ -205,10 +190,11 @@ fn migrate_legacy_settings(
     corrections: Value,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
+    // 迁移只发生一次；先读版本号，避免每次界面重建都为无改动的迁移写盘。
     if state
         .config
         .lock()
-        .is_ok_and(|config| config["lyricSettingsVersion"].as_u64() == Some(1))
+        .is_ok_and(|config| config[SETTINGS_VERSION_KEY].as_u64() == Some(1))
     {
         return Ok(());
     }

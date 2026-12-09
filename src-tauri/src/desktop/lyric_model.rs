@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Instant;
 
+/// 原生歌词配置键；`lyric` 模块读写同一组字段。
+pub const SETTINGS_KEY: &str = "lyricSettings";
+pub const CORRECTION_KEY: &str = "lyricCorrectionMap";
+pub const SETTINGS_VERSION_KEY: &str = "lyricSettingsVersion";
+
 pub fn song_key(id: &Value) -> String {
     id.as_str()
         .map(str::to_owned)
@@ -121,9 +126,10 @@ impl Default for Settings {
 
 impl Settings {
     pub fn from_config(config: &Value) -> Self {
-        let mut settings: Self =
-            serde_json::from_value(config.get("lyricSettings").cloned().unwrap_or(Value::Null))
-                .unwrap_or_default();
+        let mut settings: Self = config
+            .get(SETTINGS_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
         settings.validate();
         settings
     }
@@ -433,18 +439,18 @@ pub fn migrate_config(
     font_size: Option<f32>,
     corrections: Value,
 ) {
-    if config.get("lyricSettingsVersion").and_then(Value::as_u64) == Some(1) {
+    if config.get(SETTINGS_VERSION_KEY).and_then(Value::as_u64) == Some(1) {
         return;
     }
-    if !config.get("lyricSettings").is_some_and(Value::is_object) {
+    if !config.get(SETTINGS_KEY).is_some_and(Value::is_object) {
         let settings = Settings::migrated(&legacy, font_size);
-        config["lyricSettings"] = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+        config[SETTINGS_KEY] = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
     }
     if let Value::Object(legacy) = corrections {
-        if !config["lyricCorrectionMap"].is_object() {
-            config["lyricCorrectionMap"] = json!({});
+        if !config[CORRECTION_KEY].is_object() {
+            config[CORRECTION_KEY] = json!({});
         }
-        if let Some(current) = config["lyricCorrectionMap"].as_object_mut() {
+        if let Some(current) = config[CORRECTION_KEY].as_object_mut() {
             for (song, correction) in legacy {
                 if let Some(seconds) = correction.as_f64() {
                     current
@@ -454,7 +460,7 @@ pub fn migrate_config(
             }
         }
     }
-    config["lyricSettingsVersion"] = json!(1);
+    config[SETTINGS_VERSION_KEY] = json!(1);
 }
 
 #[cfg(test)]
