@@ -287,7 +287,6 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
     invoke: (channel, ...args) => invokeChannel(channel, ...args),
     onWindowMaximizedState: (cb) => onChannel('window-maximized-state', (_e, v) => cb(v)),
     onWindowFullScreenState: (cb) => onChannel('window-fullscreen-state', (_e, v) => cb(v)),
-    openLyric: () => send('open-lyric'),
     sendLyric: (data) => send('send-lyric', data),
     sendSong: (data) => send('update-current-song', data),
     onLyricWindowClosed: (cb) => onChannel('lyric-window-closed', (_e, v) => cb(v)),

@@ -131,11 +131,11 @@
         <template #trigger>
           <i
             class="iconfont ri-netease-cloud-music-line"
-            :class="{ 'text-green-500': isLyricWindowOpen, 'disabled-icon': !playMusic?.id }"
-            @click="playMusic?.id && openLyricWindow()"
+            :class="{ 'text-green-500': isLyricWindowOpen, 'disabled-icon': !canToggleDesktopLyric }"
+            @click="canToggleDesktopLyric && toggleDesktopLyric()"
           ></i>
         </template>
-        {{ playMusic?.id ? t('player.playBar.lyric') : t('player.playBar.noSongPlaying') }}
+        {{ canToggleDesktopLyric ? t('player.playBar.lyric') : t('player.playBar.noSongPlaying') }}
       </n-tooltip>
       <n-tooltip v-if="playMusic?.id && isElectron" trigger="hover" :z-index="9999999">
         <template #trigger>
@@ -177,7 +177,7 @@ import {
   artistList,
   isLyricWindowOpen,
   nowTime,
-  openLyric,
+  toggleDesktopLyric,
   playMusic,
   textColors
 } from '@/hooks/MusicHook';
@@ -354,9 +354,8 @@ const toggleFavorite = async (e: Event) => {
   }
 };
 
-const openLyricWindow = () => {
-  openLyric();
-};
+// AURALIS-PATCH: 托盘或全局快捷键打开的歌词窗可从播放栏关闭。
+const canToggleDesktopLyric = computed(() => !!playMusic.value?.id || isLyricWindowOpen.value);
 
 const { navigateToArtist } = useArtist();
 

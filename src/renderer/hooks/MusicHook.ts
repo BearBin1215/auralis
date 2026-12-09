@@ -5,12 +5,12 @@ import { computed, type ComputedRef, ref, watch } from 'vue';
 
 import useIndexedDB from '@/hooks/IndexDBHook';
 import { audioService } from '@/services/audioService';
+import { parseLyricSection } from '@/services/lyricLoader';
 import type { usePlayerStore } from '@/store';
 import type { AuralisSound } from '@/types/audio';
 import type { Artist, ILyricText, SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { getTextColors } from '@/utils/linearColor';
-import { parseLyrics } from '@/utils/yrcParser';
 
 const windowData = window as any;
 
@@ -92,61 +92,6 @@ const { message } = createDiscreteApi(['message']);
 
 let audioListenersInitialized = false;
 
-/**
- * 解析歌词字符串并转换为ILyricText格式
- * @param lyricsStr 歌词字符串
- * @returns 解析后的歌词数据
- */
-const parseLyricsString = async (
-  lyricsStr: string
-): Promise<{ lrcArray: ILyricText[]; lrcTimeArray: number[]; hasWordByWord: boolean }> => {
-  if (!lyricsStr || typeof lyricsStr !== 'string') {
-    return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-  }
-
-  try {
-    const parseResult = parseLyrics(lyricsStr);
-    console.log('parseResult', parseResult);
-
-    if (!parseResult.success) {
-      console.error('歌词解析失败:', parseResult.error.message);
-      return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-    }
-
-    const { lyrics } = parseResult.data;
-    const lrcArray: ILyricText[] = [];
-    const lrcTimeArray: number[] = [];
-    let hasWordByWord = false;
-
-    for (const line of lyrics) {
-      // 检查是否有逐字歌词
-      const hasWords = line.words && line.words.length > 0;
-      if (hasWords) {
-        hasWordByWord = true;
-      }
-
-      lrcArray.push({
-        text: line.fullText,
-        trText: '', // 翻译文本稍后处理
-        words: hasWords
-          ? line.words.map((word) => ({
-              ...word
-            }))
-          : undefined,
-        hasWordByWord: hasWords,
-        startTime: line.startTime,
-        duration: line.duration
-      });
-
-      lrcTimeArray.push(line.startTime);
-    }
-    return { lrcArray, lrcTimeArray, hasWordByWord };
-  } catch (error) {
-    console.error('解析歌词时发生错误:', error);
-    return { lrcArray: [], lrcTimeArray: [], hasWordByWord: false };
-  }
-};
-
 // 设置音乐相关的监听器
 const setupMusicWatchers = () => {
   const store = getPlayerStore();
@@ -177,9 +122,9 @@ const setupMusicWatchers = () => {
       let lines: ILyricText[];
       let times: number[];
       if (typeof lyricData === 'string') {
-        const parsed = await parseLyricsString(lyricData);
-        lines = parsed.lrcArray;
-        times = parsed.lrcTimeArray;
+        const parsed = parseLyricSection(lyricData);
+        lines = parsed.lyrics;
+        times = parsed.times;
       } else {
         const rawLrc = lyricData.lrcArray || [];
         times = lyricData.lrcTimeArray || [];
@@ -601,101 +546,46 @@ export const getLrcTimeRange = (index: number) => ({
   nextTime: lrcTimeArray.value[index + 1]
 });
 
-// 发送歌词更新数据
-const lyricSongMetadata = () => {
-  const { lyric: _lyric, song: _song, backgroundColor: _background, primaryColor: _primary, ...song } = playMusic.value;
-  return song;
-};
+// AURALIS-PATCH: 主窗口只补充已解析的歌词，播放状态和进度由原生内核维护。
+const sendLyricToWin = () => {
+  if (!isElectron || !isLyricWindowOpen.value || !playerStore || !lrcArray.value.length) return;
+  const id = playMusic.value?.id;
+  if (!id || String(parsedLyricSongId) !== String(id)) return;
 
-export const sendLyricToWin = () => {
-  if (!isElectron || !isLyricWindowOpen.value || !playerStore) {
-    return;
-  }
-
-  // 检查是否有播放的歌曲
-  if (!playMusic.value?.id || parsedLyricSongId !== playMusic.value.id) {
-    return;
-  }
-
-  // AURALIS-PATCH: 主窗口先恢复本地旧歌，再接管内核；只推送实际播放歌曲的歌词。
+  // 主窗口可能先恢复旧曲目，再接管原生播放状态。
   const boot = windowData.__AURALIS_BOOTSTRAP__;
   const currentSongId =
     audioService.getCurrentTrack()?.id ?? (boot?.audio?.url ? boot.nowPlaying?.id : undefined);
-  if (currentSongId !== undefined && String(currentSongId) !== String(playMusic.value.id)) return;
+  if (currentSongId !== undefined && String(currentSongId) !== String(id)) return;
+  window.api.sendLyric({
+    lrcArray: lrcArray.value,
+    lrcTimeArray: lrcTimeArray.value,
+    playMusic: { id }
+  });
+};
 
-  try {
-    // 记录歌词发送状态
-    if (lrcArray.value && lrcArray.value.length > 0) {
-      const nowIndex = getLrcIndex(nowTime.value);
-      // 构建完整的歌词更新数据
-      const updateData = {
-        type: 'full',
-        nowIndex,
-        nowTime: nowTime.value,
-        startCurrentTime: lrcTimeArray.value[nowIndex] || 0,
-        nextTime: lrcTimeArray.value[nowIndex + 1] || 0,
-        isPlay: getPlayerStore().play,
-        lrcArray: lrcArray.value,
-        lrcTimeArray: lrcTimeArray.value,
-        allTime: allTime.value,
-        playMusic: lyricSongMetadata()
-      };
-
-      // 发送数据到歌词窗口
-      window.api.sendLyric(JSON.stringify(updateData));
-    }
-  } catch (error) {
-    console.error('Error sending lyric update:', error);
+export const toggleDesktopLyric = () => {
+  if (isElectron) {
+    window.electron.ipcRenderer.send('toggle-lyric');
   }
 };
 
-export const openLyric = () => {
-  if (!isElectron) return;
-
-  // 检查是否有播放中的歌曲
-  if (!playMusic.value || !playMusic.value.id) {
-    console.log('没有正在播放的歌曲，无法打开歌词窗口');
-    return;
-  }
-
-  console.log('Opening lyric window with current song:', playMusic.value?.name);
-
-  isLyricWindowOpen.value = !isLyricWindowOpen.value;
-  if (isLyricWindowOpen.value) {
-    // 立即打开窗口
-    window.api.openLyric();
-  } else {
-    closeLyric();
-  }
+let lyricWindowRevision = 0;
+const applyLyricWindowState = (open: boolean) => {
+  lyricWindowRevision++;
+  isLyricWindowOpen.value = open;
+  if (open) sendLyricToWin();
 };
 
-export const closeLyric = () => {
-  if (!isElectron) return;
-  isLyricWindowOpen.value = false; // 确保状态更新
-  windowData.electron.ipcRenderer.send('close-lyric');
+export const syncLyricWindow = async () => {
+  const revision = lyricWindowRevision;
+  const open: boolean = await window.electron.ipcRenderer.invoke('lyric:is-open');
+  if (revision === lyricWindowRevision) applyLyricWindowState(open);
 };
-
-// 导出歌词解析函数供外部使用
-export { parseLyricsString };
 
 if (isElectron) {
-  window.api.onLyricWindowClosed(() => {
-    isLyricWindowOpen.value = false;
-  });
-  window.api.onLyricWindowReady(() => {
-    isLyricWindowOpen.value = true;
-    sendLyricToWin();
-  });
-  void windowData.electron.ipcRenderer
-    .invoke('lyric:is-open')
-    .then((open: boolean) => {
-      if (!open) return;
-      isLyricWindowOpen.value = true;
-      sendLyricToWin();
-    })
-    .catch(() => {
-      // 非 Tauri 环境或通道未注册，忽略
-    });
+  window.api.onLyricWindowClosed(() => applyLyricWindowState(false));
+  window.api.onLyricWindowReady(() => applyLyricWindowState(true));
 }
 
 // 在组件挂载时设置监听器

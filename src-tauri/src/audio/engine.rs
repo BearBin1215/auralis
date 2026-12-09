@@ -426,6 +426,9 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Cmd::Stop => {
+                if self.url.is_some() {
+                    self.update_lyric_final_position(self.position_secs());
+                }
                 self.stop_playback();
                 self.emit_state();
             }
@@ -905,7 +908,7 @@ impl Worker {
                 "rate": self.rate,
             });
             self.emit(&status);
-            crate::desktop::lyric::on_audio_progress(&self.app, &status);
+            crate::desktop::lyric::on_playback_changed(&self.app, &status);
             self.dump_status(position);
         }
     }
@@ -938,13 +941,7 @@ impl Worker {
             return;
         };
 
-        crate::desktop::lyric::on_playback_changed(
-            &self.app,
-            &json!({
-                "type":"finished","positionSecs":final_position,"durationSecs":duration,
-                "rate":self.rate,"playing":false,"paused":false,"recoveringOutput":false
-            }),
-        );
+        self.update_lyric_final_position(final_position);
         match kind {
             StopKind::Finished => {
                 self.emit(&json!({ "type": "end" }));
@@ -959,6 +956,13 @@ impl Worker {
             }
         }
         self.dump_status(final_position);
+    }
+
+    fn update_lyric_final_position(&self, position: f64) {
+        crate::desktop::lyric::on_playback_changed(
+            &self.app,
+            &json!({"type": "finished", "positionSecs": position, "rate": self.rate}),
+        );
     }
 
     /// 通知「一首歌结束」的回调；没有注册时什么都不做。
@@ -1184,9 +1188,9 @@ pub async fn audio_play(
             crate::desktop::queue::note_played(&track);
             let state = app.state::<crate::AppState>();
             if let Ok(mut slot) = state.now_playing.lock() {
-                *slot = Some(track.clone());
+                *slot = Some(track);
             }
-            crate::desktop::lyric::on_song_changed(&app, &track);
+            crate::desktop::lyric::on_song_changed(&app);
             crate::desktop::tray::refresh(&app);
         }
         Ok(serde_json::to_value(info).unwrap_or(Value::Null))

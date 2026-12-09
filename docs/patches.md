@@ -53,6 +53,7 @@
 - 迷你模式、桌面歌词窗、登录窗、快捷键设置、更新检查等界面能力改为调用 Tauri 命令（`utils/update.ts` 走 `app-update:*` 通道）。
 - `shared/shortcuts.ts`、`components/settings/ShortcutSettings.vue`、`utils/appShortcuts.ts`：添加桌面歌词开关动作，默认全局 `Ctrl+Alt+D`；应用内模式调用同一原生开关通道。原生歌词窗提供锁定、置顶、拖动、缩放和托盘解锁。
 - 删除 `views/lyric/index.vue`、`ThemeColorPanel.vue`、歌词路由及专用 WebView IPC/权限；颜色选择使用 Win32 对话框。主窗口仅在歌词解析完成、窗口就绪或播放接管后提交歌词文本，进度由 Rust 内核直接提供。
+- `components/player/PlayBar.vue` 根据原生歌词窗的实际状态标记开关。主窗口接管播放后重新读取歌词窗状态，原生歌词窗打开时可从播放栏关闭。
 - `views/set/tabs/AboutTab.vue`、`ServerSetting.vue`：外链统一走系统浏览器，不再用 `window.open`。
 
 ### 4. 界面行为与性能

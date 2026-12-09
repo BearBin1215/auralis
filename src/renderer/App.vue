@@ -28,7 +28,7 @@ import { useUserStore } from '@/store/modules/user';
 import { isElectron } from '@/utils';
 import { checkLoginStatus } from '@/utils/auth';
 
-import { initAudioListeners, initMusicHook } from './hooks/MusicHook';
+import { initAudioListeners, initMusicHook, syncLyricWindow } from './hooks/MusicHook';
 import { audioService } from './services/audioService';
 import { applyBackgroundHistory } from './services/backgroundHistory';
 import { applyBackgroundFavorites, initFavoriteMirror, pauseFavoriteMirror } from './services/favoriteMirror';
@@ -180,6 +180,7 @@ const reconcileRenderer = (resume = false): Promise<void> => {
     pauseQueueMirror(false);
     pauseFavoriteMirror(false);
     rendererRestoring.value = false;
+    void syncLyricWindow().catch((error) => console.error('同步桌面歌词窗口状态失败:', error));
   })().finally(() => {
     restoring = null;
     if (reconcileAgain) {

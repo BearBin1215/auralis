@@ -33,7 +33,7 @@ pub(crate) struct AppState {
     pub config_path: PathBuf,
     /// 未实现通道只提示一次，避免刷屏。
     pub seen_unknown: Mutex<HashSet<String>>,
-    /// 渲染层 `update-current-song` 推上来的歌曲信息，托盘菜单与提示用。
+    /// 当前曲目供桌面歌词、托盘及渲染层接管使用。
     pub now_playing: Mutex<Option<Value>>,
     /// 托盘使用的播放状态。
     pub playing: Mutex<bool>,
@@ -318,7 +318,7 @@ fn send_jobs() -> &'static std::sync::mpsc::Sender<SendJob> {
             .spawn(move || {
                 while let Ok((app, channel, args)) = rx.recv() {
                     let state = app.state::<AppState>();
-                    let handled = desktop::lyric::handle_send(&app, state.inner(), &channel, &args)
+                    let handled = desktop::lyric::handle_send(&app, &channel, &args)
                         || media::handle_send(&app, state.inner(), &channel, &args)
                         || ext::handle_send(&app, state.inner(), &channel, &args)
                         || source::handle_send(&app, state.inner(), &channel, &args);
@@ -488,11 +488,9 @@ fn ipc_send_blocking(
         "update-current-song" => {
             let song = args.as_array().and_then(|a| a.first()).cloned();
             if let Ok(mut slot) = state.now_playing.lock() {
-                *slot = song.clone();
+                *slot = song;
             }
-            if let Some(song) = song.as_ref() {
-                desktop::lyric::on_song_changed(window.app_handle(), song);
-            }
+            desktop::lyric::on_song_changed(window.app_handle());
             desktop::tray::refresh(&window.app_handle().clone());
         }
         "disable-shortcuts" => desktop::shortcuts::disable(),
@@ -907,6 +905,8 @@ fn main() {
                 app_data_dir,
             });
 
+            desktop::lyric::init(&handle);
+
             // 原生播放内核：独立音频线程，窗口隐藏/销毁都不影响播放。
             let audio_engine = std::sync::Arc::new(AudioEngine::start(handle.clone()));
             app.manage(audio_engine.clone());
@@ -928,8 +928,7 @@ fn main() {
                 eprintln!("[tray] 初始化失败: {err}");
             }
             desktop::shortcuts::init(&handle);
-            // 各功能域的初始化：歌词窗事件、下载/曲库目录、扩展与更新状态。
-            desktop::lyric::init(&handle);
+            // 初始化下载、曲库目录、扩展与更新状态。
             media::init(&handle);
             ext::init(&handle);
             source::init(&handle);

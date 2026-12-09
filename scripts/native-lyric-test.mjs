@@ -54,7 +54,7 @@ let app = await attach();
 try {
   assert.ok((await app.ev('window.__AURALIS_BOOTSTRAP__.appDataDir')).endsWith('com.auralis.app.regression'));
   await app.invoke('settings_update',{patch:{backgroundMode:mode,autoPlay:false,enableDiskCache:true}});
-  const cached = {yrc:{lyric:lines.map((line,index)=>`[${line.startTime},3000](${line.startTime},1500,0)缓存歌词(${line.startTime+1500},1500,0)${index+1}`).join('\n')},
+  const cached = {yrc:{lyric:lines.map((line,index)=>`[${line.startTime},3000](${line.startTime},1500,0)缓存歌词（现场）(live) (${line.startTime+1500},1500,0)${index+1}`).join('\n')},
     tlyric:{lyric:lines.map((_,index)=>`[00:0${index*3}.00]Cached translation ${index+1}`).join('\n')}};
   assert.equal(await app.channel('cache-lyric',songs[1].id,cached),true);
   await app.channel('sleep-timer:sync',{type:'none',value:0});
@@ -69,10 +69,19 @@ try {
   await app.channel('queue:sync',{songs,mode:0,index:0,currentSongId:songs[0].id,isFm:false});
   await app.invoke('audio_play',{url:songs[0].playMusicUrl,track:songs[0],options:{volume:0,paused:true,rate:1,eqEnabled:false,eqGains:[]}});
   await app.invoke('audio_seek',{secs:0});
-  await app.send('open-lyric');
+  const lyricButton = "document.querySelector('.music-play-bar .ri-netease-cloud-music-line')";
+  await app.ev(`${lyricButton}.click()`);
+  await until(()=>app.ev(`${lyricButton}.classList.contains('text-green-500')`),'播放栏同步开窗');
   await until(()=>read('lyric-status.json').song?.id===songs[0].id && read('lyric-status.json').lineCount===4 && read('lyric-status.json').index===0,'原生歌词加载');
   assert.equal((await targets()).filter(t=>t.type==='page').length,1);
   assert.equal(read('lyric-status.json').translation,'Translation 1');
+  assert.equal(read('lyric-status.json').wordCount,2);
+  const hostLines = songs[0].lyric.lrcArray.map(line => ({ ...line, trText: '来自主窗口的译文' }));
+  await app.ev(`window.api.sendLyric(${JSON.stringify({playMusic:{id:songs[0].id},lrcArray:hostLines})})`);
+  await until(()=>read('lyric-status.json').translation==='来自主窗口的译文','主窗口补充译文');
+  await app.send('send-lyric',{playMusic:{id:'stale-track'},lrcArray:[{text:'旧曲歌词'}]});
+  await delay(200);
+  assert.equal(read('lyric-status.json').translation,'来自主窗口的译文');
   console.log('PASS 原生窗口加载歌词、逐字数据和译文，不新增 WebView');
   await app.invoke('audio_seek',{secs:7});
   await until(()=>read('lyric-status.json').index===2,'暂停定位');
@@ -90,8 +99,10 @@ try {
   await until(()=>read('lyric-status.json').settings.isLock,'锁定');
   await app.send('close-lyric');
   await until(async()=>!(await app.channel('lyric:is-open')),'关闭');
+  await until(()=>app.ev(`!${lyricButton}.classList.contains('text-green-500')`),'播放栏同步关窗');
   await app.send('open-lyric');
-  await until(()=>read('lyric-status.json').settings.isLock && read('lyric-status.json').lineCount===4,'重开保留设置');
+  await until(async()=>await app.channel('lyric:is-open')
+    && read('lyric-status.json').settings.isLock && read('lyric-status.json').index===2,'重开保留设置及进度');
   await app.send('lyric-lock-state',false);
   await until(()=>!read('lyric-status.json').settings.isLock,'解锁');
   console.log('PASS 歌词窗口关闭重开和锁定设置持久化');
@@ -99,8 +110,10 @@ try {
   await app.invoke('audio_seek',{secs:10.8});
   await app.send('mini-tray'); app.close(); app=null;
   if(mode==='destroy') await until(async()=>!(await targets()).some(t=>t.type==='page'),'主 WebView 销毁');
+  else assert.ok((await targets()).some(t=>t.type==='page'),'挂起模式保留主 WebView');
   await until(()=>read('lyric-status.json').song?.id===songs[1].id && read('lyric-status.json').lineCount===4 && read('lyric-status.json').playing,'后台自然切歌');
-  assert.match(read('lyric-status.json').text,/缓存歌词/);
+  assert.match(read('lyric-status.json').text,/缓存歌词（现场）\(live\)/);
+  assert.equal(read('lyric-status.json').wordCount,2);
   assert.match(read('lyric-status.json').translation,/Cached translation/);
   const before=read('lyric-status.json').positionSecs;
   await delay(1200);

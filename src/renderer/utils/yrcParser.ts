@@ -70,7 +70,8 @@ export type ParseResult<T> =
 const METADATA_PATTERN = /^\{("t":|"c":)/; // 匹配 {"t": 或 {"c":
 const LINE_TIME_PATTERN = /^\[(\d+),(\d+)\](.+)$/; // 逐字歌词格式: [92260,4740]...
 const LRC_TIME_PATTERN = /^\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)$/; // 标准LRC格式: [00:25.47]...
-const WORD_PATTERN = /\((\d+),(\d+),\d+\)([^(]*?)(?=\(|$)/g;
+// AURALIS-PATCH: 普通括号属于歌词文本，只有下一个逐字时间标记才会结束当前词段。
+const WORD_PATTERN = /\((\d+),(\d+),\d+\)(.*?)(?=\(\d+,\d+,\d+\)|$)/g;
 
 /**
  * 时间格式化函数

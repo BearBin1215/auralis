@@ -1,15 +1,16 @@
 //! 独立 Win32 分层窗口，使用软件 Direct2D 和 DirectWrite 绘制桌面歌词。
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
-use windows::core::{w, Result as WinResult};
+use windows::core::{w, Result as WinResult, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, COLORREF, D2DERR_RECREATE_TARGET, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
-    SIZE, WAIT_OBJECT_0, WPARAM,
+    SIZE, WAIT_FAILED, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
@@ -20,29 +21,42 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, SetWaitableTimerEx, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
-    TIMER_ALL_ACCESS,
-};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, GetDpiForWindow, SetThreadDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
 
-use super::{model, Document, Line, Settings};
-use model::Playback;
+use super::model::{self, Document, Line, Playback, Settings};
 
 const DEFAULT_WIDTH: i32 = 800;
 const DEFAULT_HEIGHT: i32 = 200;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-const CONTROL_HEIGHT: f32 = 42.0;
+const UNLOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const TOOLTIP_DELAY: Duration = Duration::from_millis(450);
+const CONTROL_TOP: f32 = 8.0;
+const CONTROL_SIZE: f32 = 34.0;
+const CONTROL_GAP: f32 = 7.0;
+const CONTROL_HEIGHT: f32 = CONTROL_TOP + CONTROL_SIZE;
+const TOOLTIP_TOP: f32 = CONTROL_HEIGHT + 5.0;
+const TOOLTIP_HEIGHT: f32 = 26.0;
+const COLOR_CONTROL: usize = 6;
+const TRANSLATION_CONTROL: usize = 7;
+const DISPLAY_MODE_CONTROL: usize = 8;
+const LOCK_CONTROL: usize = 9;
+const CLOSE_CONTROL: usize = 10;
+const CONTROL_COUNT: usize = CLOSE_CONTROL + 1;
+const MIN_WIDTH: f32 = 600.0;
+const MIN_HEIGHT: f32 = 120.0;
+const MAX_WIDTH: f32 = 1600.0;
+const MAX_HEIGHT: f32 = 800.0;
 
 pub fn is_open(app: &AppHandle) -> bool {
     app.try_state::<NativeState>()
@@ -50,65 +64,32 @@ pub fn is_open(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-pub fn open(app: &AppHandle) -> Result<(), String> {
-    if app.try_state::<NativeState>().is_none() {
-        let _ = app.manage(NativeState::default());
-    }
-    let state = app
-        .try_state::<NativeState>()
-        .ok_or("原生歌词窗口状态未初始化")?
-        .inner()
-        .clone();
-    if state.is_open() {
-        state.post(Action::Show);
-        return Ok(());
-    }
-    if !state.begin_open() {
-        return Ok(());
-    }
-    let (action_tx, action_rx) = mpsc::channel();
-    state.set_action_sender(Some(action_tx));
-    let app = app.clone();
-    let state_for_thread = state.clone();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let handle = std::thread::Builder::new()
-        .name("auralis-native-lyric".into())
-        .spawn(move || {
-            let result = unsafe { run(app, state_for_thread, action_rx, tx.clone()) };
-            if let Err(error) = result {
-                let _ = tx.send(Err(error.to_string()));
-            }
-        });
-    match handle {
-        Ok(_handle) => {}
-        Err(error) => {
-            state.set_hwnd(None);
-            return Err(error.to_string());
+pub fn set_visibility(app: &AppHandle, open: Option<bool>) {
+    let Some(state) = app.try_state::<NativeState>() else {
+        return;
+    };
+    let Ok(mut window) = state.0.lock() else {
+        return;
+    };
+    window.requested = open.unwrap_or(!window.requested);
+    if let Some(sender) = &window.actions {
+        sender.wake.signal();
+    } else if window.requested {
+        if let Err(error) = state.start(app, &mut window) {
+            window.requested = false;
+            eprintln!("[lyric] 原生歌词窗口线程启动失败: {error}");
+            drop(window);
+            super::notify_window_state(app);
         }
-    }
-    match rx.recv_timeout(Duration::from_secs(15)) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(error),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            state.post(Action::Close);
-            Err("等待原生歌词窗口启动超时".into())
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            state.set_hwnd(None);
-            Err("原生歌词窗口线程意外退出".into())
-        }
+    } else {
+        drop(window);
+        super::notify_window_state(app);
     }
 }
 
-pub fn close(app: &AppHandle) {
+pub fn settings_changed(app: &AppHandle) {
     if let Some(state) = app.try_state::<NativeState>() {
-        state.post(Action::Close);
-    }
-}
-
-pub fn update_settings(app: &AppHandle, settings: Settings) {
-    if let Some(state) = app.try_state::<NativeState>() {
-        state.post(Action::Settings(settings));
+        state.post(Action::Settings);
     }
 }
 
@@ -118,34 +99,33 @@ pub fn set_document(app: &AppHandle, doc: Document, song: Value) {
     }
 }
 
-pub fn on_song_changed(app: &AppHandle, song: Value) {
+pub fn on_song_changed(app: &AppHandle) {
     if let Some(state) = app.try_state::<NativeState>() {
-        if state.hwnd().is_some() {
-            state.post(Action::Song(song));
+        state.post(Action::Song);
+    }
+}
+
+pub fn on_playback_changed(app: &AppHandle, status: &Value) {
+    if let Some(state) = app.try_state::<NativeState>() {
+        if let Ok(mut window) = state.0.lock() {
+            window.playback.apply(status);
+            if let Some(sender) = &window.actions {
+                sender.wake.signal();
+            }
         }
     }
 }
 
-pub fn on_playback_changed(app: &AppHandle, status: Value) {
+pub fn update_correction(app: &AppHandle) {
     if let Some(state) = app.try_state::<NativeState>() {
-        state.post(Action::Playback(status));
+        state.post(Action::Correction);
     }
 }
 
-pub fn update_correction(app: &AppHandle, key: String, correction: f64) {
-    if let Some(state) = app.try_state::<NativeState>() {
-        state.post(Action::Correction(key, correction));
-    }
-}
-
-fn request_document(app: &AppHandle, song: Value, generation: u64) {
-    let Some(sender) = app
-        .try_state::<NativeState>()
-        .and_then(|state| state.0.lock().ok()?.actions.clone())
-    else {
-        return;
-    };
+fn request_document(app: &AppHandle, song: Value, generation: u64, sender: &ActionSender) {
+    let sender = sender.clone();
     let app = app.clone();
+    let failed = sender.clone();
     let _ = std::thread::Builder::new()
         .name("auralis-lyric-loader".into())
         .spawn(move || {
@@ -155,30 +135,17 @@ fn request_document(app: &AppHandle, song: Value, generation: u64) {
                 .filter(|id| *id > 0);
             let loaded = song
                 .get("lyric")
-                .and_then(|lyric| model::parse_host_payload(lyric).map(|(document, _)| document))
+                .and_then(model::parse_embedded_document)
                 .or_else(|| id.and_then(|id| load_cached_or_api(&app, id)))
                 .or_else(|| id.is_none().then(Document::default));
-            {
-                let current = app
-                    .state::<crate::AppState>()
-                    .now_playing
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.clone());
-                if current
-                    .as_ref()
-                    .and_then(|current| current.get("id"))
-                    .map(model::song_key)
-                    != song.get("id").map(model::song_key)
-                {
-                    return;
-                }
-                let action = match loaded {
-                    Some(document) => Action::Document(document, song, Some(generation)),
-                    None => Action::LoadFailed(generation),
-                };
-                let _ = sender.send(action);
-            }
+            sender.send(match loaded {
+                Some(document) => Action::Document(document, song, Some(generation)),
+                None => Action::LoadFailed(generation),
+            });
+        })
+        .inspect_err(|error| {
+            eprintln!("[lyric] 歌词加载线程启动失败: {error}");
+            failed.send(Action::LoadFailed(generation));
         });
 }
 
@@ -203,38 +170,29 @@ fn load_cached_or_api(app: &AppHandle, id: i64) -> Option<Document> {
     Some(model::parse_api_document(&data))
 }
 
-pub fn capture_bounds(app: &AppHandle) -> Option<Value> {
-    let state = app.try_state::<NativeState>()?;
-    let hwnd = state.hwnd()?;
+fn capture_bounds(hwnd: HWND) -> Option<Value> {
     unsafe {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).ok()?;
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut dpi_x = 96;
-        let mut dpi_y = 96;
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        let scale = dpi_x.max(1) as f64 / 96.0;
+        let scale = window_scale(hwnd) as f64;
         Some(json!({
             "x": rect.left as f64 / scale,
             "y": rect.top as f64 / scale,
             "width": (rect.right - rect.left) as f64 / scale,
             "height": (rect.bottom - rect.top) as f64 / scale,
-            "displayId": 0,
             "scaleFactor": scale,
         }))
     }
 }
 
-pub fn choose_color(app: &AppHandle) -> Option<String> {
+fn choose_color(hwnd: HWND, current_color: &str) -> Option<String> {
     let mut custom = [COLORREF(0); 16];
-    let mut color = COLORREF(0x60d71e);
+    let (r, g, b, _) = model::parse_color(current_color)?;
+    let component = |value: f32| (value * 255.0).round() as u32;
     let mut dialog = CHOOSECOLORW {
         lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: app
-            .try_state::<NativeState>()
-            .and_then(|state| state.hwnd())
-            .unwrap_or_default(),
-        rgbResult: color,
+        hwndOwner: hwnd,
+        rgbResult: COLORREF(component(r) | (component(g) << 8) | (component(b) << 16)),
         lpCustColors: custom.as_mut_ptr(),
         Flags: CC_FULLOPEN | CC_RGBINIT,
         ..Default::default()
@@ -243,8 +201,8 @@ pub fn choose_color(app: &AppHandle) -> Option<String> {
         if !ChooseColorW(&mut dialog).as_bool() {
             return None;
         }
-        color = dialog.rgbResult;
     }
+    let color = dialog.rgbResult;
     Some(format!(
         "#{:02x}{:02x}{:02x}",
         color.0 & 0xff,
@@ -253,91 +211,129 @@ pub fn choose_color(app: &AppHandle) -> Option<String> {
     ))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct NativeState(Arc<Mutex<NativeStateInner>>);
+
+#[derive(Default)]
 struct NativeStateInner {
-    hwnd: Option<isize>,
-    alive: bool,
-    opening: bool,
-    actions: Option<mpsc::Sender<Action>>,
+    requested: bool,
+    visible: bool,
+    actions: Option<ActionSender>,
+    playback: Playback,
+    bounds: Option<Value>,
 }
-impl Default for NativeState {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(NativeStateInner {
-            hwnd: None,
-            alive: false,
-            opening: false,
-            actions: None,
-        })))
-    }
-}
+
 impl NativeState {
-    fn begin_open(&self) -> bool {
-        let Ok(mut state) = self.0.lock() else {
-            return false;
+    fn start(&self, app: &AppHandle, window: &mut NativeStateInner) -> Result<(), String> {
+        let wake = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
+        let (send, receive) = mpsc::channel();
+        let sender = ActionSender {
+            actions: send,
+            wake: Arc::new(WakeEvent(wake.0 as isize)),
         };
-        if state.alive || state.opening {
-            return false;
-        }
-        state.opening = true;
-        true
+        let app = app.clone();
+        let state = self.clone();
+        let thread_sender = sender.clone();
+        std::thread::Builder::new()
+            .name("auralis-native-lyric".into())
+            .spawn(move || {
+                let result = unsafe { run(&app, &state, &thread_sender, receive) };
+                if let Ok(mut window) = state.0.lock() {
+                    window.visible = false;
+                    window.actions = None;
+                    if let Err(error) = result {
+                        window.requested = false;
+                        eprintln!("[lyric] 原生歌词窗口运行失败: {error}");
+                    } else if window.requested {
+                        // 旧窗口销毁期间收到的打开请求由下一次窗口启动处理。
+                        if let Err(error) = state.start(&app, &mut window) {
+                            window.requested = false;
+                            eprintln!("[lyric] 原生歌词窗口线程启动失败: {error}");
+                        }
+                    }
+                }
+                super::notify_window_state(&app);
+            })
+            .map_err(|e| e.to_string())?;
+        window.actions = Some(sender);
+        Ok(())
     }
+
     fn is_open(&self) -> bool {
-        self.0.lock().map(|s| s.alive).unwrap_or(false)
+        self.0.lock().is_ok_and(|window| window.visible)
     }
-    fn hwnd(&self) -> Option<HWND> {
-        self.0.lock().ok()?.hwnd.map(|hwnd| HWND(hwnd as *mut _))
+
+    fn requested(&self) -> bool {
+        self.0.lock().is_ok_and(|window| window.requested)
     }
-    fn set_hwnd(&self, hwnd: Option<HWND>) {
-        if let Ok(mut s) = self.0.lock() {
-            s.hwnd = hwnd.map(|hwnd| hwnd.0 as isize);
-            s.alive = hwnd.is_some();
-            if hwnd.is_some() {
-                s.opening = false;
-            }
-            if hwnd.is_none() {
-                s.actions = None;
-                s.opening = false;
+
+    fn save_bounds(&self, app: &AppHandle, hwnd: HWND) {
+        if let Some(bounds) = capture_bounds(hwnd) {
+            if let Ok(mut window) = self.0.lock() {
+                if window.bounds.as_ref() != Some(&bounds) {
+                    window.bounds = Some(bounds.clone());
+                    crate::save_native_config(app, super::BOUNDS_KEY, bounds);
+                }
             }
         }
     }
-    fn set_action_sender(&self, sender: Option<mpsc::Sender<Action>>) {
-        if let Ok(mut s) = self.0.lock() {
-            s.actions = sender;
-        }
-    }
+
     fn post(&self, action: Action) {
         if let Ok(s) = self.0.lock() {
             if let Some(sender) = &s.actions {
-                let _ = sender.send(action);
+                sender.send(action);
             }
         }
     }
 }
 
 enum Action {
-    Show,
-    Close,
-    Settings(Settings),
+    Settings,
     Document(Document, Value, Option<u64>),
     LoadFailed(u64),
-    Correction(String, f64),
-    Song(Value),
-    Playback(Value),
+    Correction,
+    Song,
 }
+
+#[derive(Clone)]
+struct ActionSender {
+    actions: mpsc::Sender<Action>,
+    wake: Arc<WakeEvent>,
+}
+
+impl ActionSender {
+    fn send(&self, action: Action) {
+        if self.actions.send(action).is_ok() {
+            self.wake.signal();
+        }
+    }
+}
+
+// HANDLE 可跨线程等待和发信号，由最后一个引用关闭。
+struct WakeEvent(isize);
+impl WakeEvent {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.handle());
+        }
+    }
+}
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle());
+        }
+    }
+}
+
 struct ComApartment;
 impl Drop for ComApartment {
     fn drop(&mut self) {
         unsafe {
             CoUninitialize();
-        }
-    }
-}
-struct Timer(HANDLE);
-impl Drop for Timer {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
         }
     }
 }
@@ -452,34 +448,31 @@ impl Surface {
             },
         )?;
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let normal = target.CreateSolidColorBrush(
-            &color(
-                if settings.theme == "light" { 0.15 } else { 0.9 },
-                if settings.theme == "light" { 0.15 } else { 0.9 },
-                if settings.theme == "light" { 0.15 } else { 0.9 },
-                1.0,
-            ),
-            None,
-        )?;
-        let (r, g, b, a) =
-            model::parse_color(&settings.highlight_color).unwrap_or((0.118, 0.843, 0.376, 1.0));
-        let highlight = target.CreateSolidColorBrush(&color(r, g, b, a), None)?;
-        let shade = if settings.theme == "light" { 0.15 } else { 0.9 };
-        let secondary = target.CreateSolidColorBrush(&color(shade, shade, shade, 0.72), None)?;
-        let back = if settings.theme == "light" { 1.0 } else { 0.0 };
-        let chrome = target.CreateSolidColorBrush(&color(back, back, back, 0.7), None)?;
-        let shadow = target.CreateSolidColorBrush(&color(back, back, back, 0.9), None)?;
-        Ok(Self {
+        let brush = || target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None);
+        let surface = Self {
+            normal: brush()?,
+            highlight: brush()?,
+            secondary: brush()?,
+            chrome: brush()?,
+            shadow: brush()?,
             target,
-            normal,
-            highlight,
-            secondary,
-            chrome,
-            shadow,
             dib,
             width,
             height,
-        })
+        };
+        surface.update_colors(settings);
+        Ok(surface)
+    }
+    unsafe fn update_colors(&self, settings: &Settings) {
+        let shade = if settings.theme == "light" { 0.15 } else { 0.9 };
+        let back = if settings.theme == "light" { 1.0 } else { 0.0 };
+        let (r, g, b, a) =
+            model::parse_color(&settings.highlight_color).unwrap_or((0.118, 0.843, 0.376, 1.0));
+        self.normal.SetColor(&color(shade, shade, shade, 1.0));
+        self.secondary.SetColor(&color(shade, shade, shade, 0.72));
+        self.highlight.SetColor(&color(r, g, b, a));
+        self.chrome.SetColor(&color(back, back, back, 0.7));
+        self.shadow.SetColor(&color(back, back, back, 0.9));
     }
     unsafe fn present(&self, hwnd: HWND) -> WinResult<()> {
         let blend = BLENDFUNCTION {
@@ -509,12 +502,20 @@ struct WordRegion {
     rect: D2D_RECT_F,
     start: f64,
     duration: f64,
+    right_to_left: bool,
 }
 struct Layout {
     text: IDWriteTextLayout,
-    translation: IDWriteTextLayout,
+    translation: Option<IDWriteTextLayout>,
     words: Vec<WordRegion>,
-    height: f32,
+    metrics: DWRITE_TEXT_METRICS,
+    translation_height: f32,
+}
+
+impl Layout {
+    fn height(&self) -> f32 {
+        self.metrics.height + self.translation_height
+    }
 }
 struct View {
     app: AppHandle,
@@ -527,6 +528,9 @@ struct View {
     font: IDWriteTextFormat,
     translation_font: IDWriteTextFormat,
     control_font: IDWriteTextFormat,
+    tooltip_font: IDWriteTextFormat,
+    control_hover: ControlHover,
+    tooltip: Option<ControlTooltip>,
     surface: Surface,
     layouts: BTreeMap<usize, Layout>,
     scale: f32,
@@ -535,136 +539,344 @@ struct View {
     retry_at: Option<Instant>,
     correction: f64,
     dirty: bool,
-    hovered: bool,
-    last_bounds_save: Instant,
     status_file: Option<std::path::PathBuf>,
     last_status: Instant,
 }
+
+#[derive(Default)]
+struct ControlHover {
+    target: Option<(usize, Instant)>,
+    visible: Option<usize>,
+}
+
+impl ControlHover {
+    fn update(&mut self, control: Option<usize>, now: Instant) -> bool {
+        if self.target.map(|(index, _)| index) != control {
+            self.target = control.map(|index| (index, now + TOOLTIP_DELAY));
+        }
+        let visible = self
+            .target
+            .filter(|&(_, at)| now >= at)
+            .map(|(index, _)| index);
+        let changed = self.visible != visible;
+        self.visible = visible;
+        changed
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.target
+            .filter(|_| self.visible.is_none())
+            .map(|(_, at)| at)
+    }
+}
+
+struct ControlTooltip {
+    label: &'static str,
+    layout: IDWriteTextLayout,
+    width: f32,
+}
+
+#[derive(Default)]
+struct WindowInput {
+    scale: Cell<f32>,
+    locked: Cell<bool>,
+    hovered: Cell<bool>,
+    dirty: Cell<bool>,
+    closing: Cell<bool>,
+    save_bounds: Cell<bool>,
+    pressed: Cell<Option<usize>>,
+    control: Cell<Option<usize>>,
+    drag: Cell<Option<Drag>>,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    start: POINT,
+    bounds: RECT,
+    resize: bool,
+}
+
 unsafe fn run(
-    app: AppHandle,
-    state: NativeState,
+    app: &AppHandle,
+    state: &NativeState,
+    sender: &ActionSender,
     action_rx: mpsc::Receiver<Action>,
-    ready: mpsc::SyncSender<Result<(), String>>,
 ) -> WinResult<()> {
-    let _opening_guard = OpeningGuard {
-        state: state.clone(),
-        app: app.clone(),
-    };
     let _old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     let _apartment = ComApartment;
-    let instance = GetModuleHandleW(None)?;
-    let class = w!("AuralisNativeLyricWindow");
-    let _ = RegisterClassW(&WNDCLASSW {
-        lpfnWndProc: Some(wndproc),
-        hInstance: instance.into(),
-        lpszClassName: class,
-        hCursor: LoadCursorW(None, IDC_ARROW)?,
-        ..Default::default()
-    });
-    let bounds = app
-        .state::<crate::AppState>()
-        .config_copy()
-        .get("lyricWindowBounds")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let saved_scale = bounds["scaleFactor"]
-        .as_f64()
-        .filter(|scale| scale.is_finite() && *scale > 0.0)
-        .unwrap_or(1.0);
-    let width = (bounds["width"]
-        .as_f64()
-        .unwrap_or(DEFAULT_WIDTH as f64)
-        .clamp(600.0, 1600.0)
-        * saved_scale) as i32;
-    let height = (bounds["height"]
-        .as_f64()
-        .unwrap_or(DEFAULT_HEIGHT as f64)
-        .clamp(120.0, 800.0)
-        * saved_scale) as i32;
-    let (x, y) = safe_position(&bounds, width, height, saved_scale);
-    let mut settings = model::Settings::from_config(&app.state::<crate::AppState>().config_copy());
-    settings.is_lock = super::is_locked();
-    let ex_style = if settings.is_top {
-        WS_EX_TOPMOST
-    } else {
-        WINDOW_EX_STYLE(0)
-    };
-    let hwnd = CreateWindowExW(
-        WS_EX_LAYERED | ex_style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        class,
-        w!("Auralis Desktop Lyrics"),
-        WS_POPUP | WS_THICKFRAME,
-        x,
-        y,
-        width,
-        height,
+    let config = app.state::<crate::AppState>().config_copy();
+    let bounds = state.0.lock().ok().and_then(|window| window.bounds.clone());
+    let bounds = initial_bounds(app, bounds.as_ref().unwrap_or(&config[super::BOUNDS_KEY]));
+    let settings = Settings::from_config(&config);
+    let input = WindowInput::default();
+    let window = ViewWindow::create(&input, bounds, &settings)?;
+    let hwnd = window.hwnd;
+    let playback = state
+        .0
+        .lock()
+        .map(|window| window.playback)
+        .unwrap_or_default();
+    let mut view = View::new(app.clone(), hwnd, settings, playback)?;
+    if !state.requested() {
+        return Ok(());
+    }
+    view.sync_song(sender);
+    view.render(hwnd, &input)?;
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if let Ok(mut window) = state.0.lock() {
+        window.visible = true;
+    }
+    super::notify_window_state(app);
+
+    let mut msg = MSG::default();
+    let mut next_frame = Instant::now() + FRAME_INTERVAL;
+    loop {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                return Ok(());
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if input.closing.get() {
+            if let Ok(mut window) = state.0.lock() {
+                window.requested = false;
+            }
+            state.save_bounds(app, hwnd);
+            return Ok(());
+        }
+        if !state.requested() {
+            state.save_bounds(app, hwnd);
+            return Ok(());
+        }
+        if let Ok(window) = state.0.lock() {
+            let playback = window.playback;
+            view.dirty |= view.playback.playing != playback.playing
+                || (!playback.playing && view.playback.position != playback.position);
+            view.playback = playback;
+        }
+        while let Ok(action) = action_rx.try_recv() {
+            apply_action(&mut view, hwnd, &input, sender, action)?;
+        }
+        if let Some(control) = input.control.take() {
+            if !input.locked.get() || control == LOCK_CONTROL {
+                let hide_tooltip = view.control_hover.update(None, Instant::now());
+                view.dirty |= hide_tooltip;
+                if control == CLOSE_CONTROL {
+                    super::close(app);
+                } else {
+                    if control == COLOR_CONTROL && hide_tooltip {
+                        view.render(hwnd, &input)?;
+                    }
+                    view.activate_control(hwnd, control);
+                }
+            }
+        }
+        let now = Instant::now();
+        if view.retry_at.is_some_and(|deadline| now >= deadline) {
+            view.retry_at = None;
+            request_document(app, view.song.clone(), view.document_generation, sender);
+        }
+        let control = update_pointer(hwnd, &input);
+        view.dirty |= view.control_hover.update(control, now);
+        if input.save_bounds.take() {
+            state.save_bounds(app, hwnd);
+        }
+        let animate = view.playback.playing && !view.doc.lines.is_empty();
+        if view.dirty || input.dirty.get() || (animate && now >= next_frame) {
+            view.render(hwnd, &input)?;
+            next_frame = now + FRAME_INTERVAL;
+        }
+        view.dump_status();
+
+        let now = Instant::now();
+        let mut deadline = view.retry_at;
+        for next in [
+            animate.then_some(next_frame),
+            view.control_hover.deadline(),
+            input.locked.get().then_some(now + UNLOCK_POLL_INTERVAL),
+            input.drag.get().is_some().then_some(now + FRAME_INTERVAL),
+            input
+                .pressed
+                .get()
+                .is_some()
+                .then_some(now + UNLOCK_POLL_INTERVAL),
+            view.status_file
+                .as_ref()
+                .map(|_| view.last_status + Duration::from_millis(100)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            deadline = Some(deadline.map_or(next, |previous| next.min(previous)));
+        }
+        let timeout = if view.dirty || input.dirty.get() {
+            0
+        } else {
+            deadline.map_or(INFINITE, |deadline| {
+                let delay = deadline.saturating_duration_since(now);
+                delay.as_nanos().div_ceil(1_000_000) as u32
+            })
+        };
+        if MsgWaitForMultipleObjectsEx(
+            Some(&[sender.wake.handle()]),
+            timeout,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        ) == WAIT_FAILED
+        {
+            return Err(windows::core::Error::from_thread());
+        }
+    }
+}
+
+struct ViewWindow<'a> {
+    hwnd: HWND,
+    _input: &'a WindowInput,
+}
+
+impl<'a> ViewWindow<'a> {
+    unsafe fn create(
+        input: &'a WindowInput,
+        (x, y, width, height): (i32, i32, i32, i32),
+        settings: &Settings,
+    ) -> WinResult<Self> {
+        let instance = GetModuleHandleW(None)?;
+        let class = w!("AuralisNativeLyricWindow");
+        let _ = RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        });
+        let mut style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if settings.is_top {
+            style |= WS_EX_TOPMOST;
+        }
+        if settings.is_lock {
+            style |= WS_EX_TRANSPARENT;
+        }
+        let hwnd = CreateWindowExW(
+            style,
+            class,
+            w!("Auralis Desktop Lyrics"),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        input.scale.set(window_scale(hwnd));
+        input.locked.set(settings.is_lock);
+        // 窗口过程通过 Cell 读取和更新输入状态，ViewWindow 持有该状态的借用。
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, (input as *const WindowInput) as isize);
+        Ok(Self {
+            hwnd,
+            _input: input,
+        })
+    }
+}
+
+impl Drop for ViewWindow<'_> {
+    fn drop(&mut self) {
+        // HWND 与窗口过程借用的 WindowInput 均由当前线程持有。
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe fn text_format(
+    write: &IDWriteFactory,
+    family: PCWSTR,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> WinResult<IDWriteTextFormat> {
+    let font = write.CreateTextFormat(
+        family,
         None,
-        None,
-        Some(instance.into()),
-        None,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        w!("zh-cn"),
     )?;
-    // 覆盖 Direct2D/DirectWrite 尚未初始化成功的失败路径。
-    let _created_window = ViewWindowGuard(hwnd);
-    state.set_hwnd(Some(hwnd));
-    let result = (|| -> WinResult<()> {
+    font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    Ok(font)
+}
+
+unsafe fn lyric_fonts(
+    write: &IDWriteFactory,
+    size: f32,
+) -> WinResult<(IDWriteTextFormat, IDWriteTextFormat)> {
+    Ok((
+        text_format(
+            write,
+            w!("Microsoft YaHei UI"),
+            size,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        )?,
+        text_format(
+            write,
+            w!("Microsoft YaHei UI"),
+            size * 0.6,
+            DWRITE_FONT_WEIGHT_NORMAL,
+        )?,
+    ))
+}
+
+impl View {
+    unsafe fn new(
+        app: AppHandle,
+        hwnd: HWND,
+        settings: Settings,
+        playback: Playback,
+    ) -> WinResult<Self> {
+        let mut rect = RECT::default();
+        GetClientRect(hwnd, &mut rect)?;
+        let scale = window_scale(hwnd);
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let font_name = w!("Microsoft YaHei UI");
-        let font = write.CreateTextFormat(
-            font_name,
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            settings.font_size,
-            w!("zh-cn"),
-        )?;
-        font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        let translation_font = write.CreateTextFormat(
-            font_name,
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            settings.font_size * 0.6,
-            w!("zh-cn"),
-        )?;
-        translation_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        let control_font = write.CreateTextFormat(
-            font_name,
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
+        let (font, translation_font) = lyric_fonts(&write, settings.font_size)?;
+        let control_font = text_format(
+            &write,
+            w!("Segoe MDL2 Assets"),
             16.0,
-            w!("zh-cn"),
+            DWRITE_FONT_WEIGHT_NORMAL,
         )?;
-        control_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        let dpi = GetDpiForWindow(hwnd);
-        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        let surface = Surface::new(&d2d, width, height, scale, &settings)?;
-        let engine = super::audio_engine(&app)
-            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED))?;
-        let status = engine.status();
-        let current_song = app
-            .state::<crate::AppState>()
-            .now_playing
-            .lock()
-            .ok()
-            .and_then(|song| song.clone())
-            .unwrap_or(Value::Null);
-        let mut view = Box::new(View {
-            app: app.clone(),
+        control_font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let tooltip_font = text_format(
+            &write,
+            w!("Microsoft YaHei UI"),
+            12.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+        )?;
+        tooltip_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        tooltip_font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        tooltip_font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let surface = Surface::new(&d2d, rect.right, rect.bottom, scale, &settings)?;
+        Ok(Self {
+            app,
             doc: Document::default(),
-            song: current_song,
+            song: Value::Null,
             settings,
-            playback: Playback::default(),
+            playback,
             d2d,
             write,
             font,
             translation_font,
             control_font,
+            tooltip_font,
+            control_hover: ControlHover::default(),
+            tooltip: None,
             surface,
             layouts: BTreeMap::new(),
             scale,
@@ -673,155 +885,139 @@ unsafe fn run(
             retry_at: None,
             correction: 0.0,
             dirty: true,
-            hovered: false,
-            last_bounds_save: Instant::now(),
             status_file: std::env::var_os("AURALIS_LYRIC_STATUS_FILE").map(Into::into),
             last_status: Instant::now() - Duration::from_secs(1),
-        });
-        let initial_song = view.song.clone();
-        view.load_correction();
-        view.apply_playback(&status);
-        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *view as *mut View) as isize);
-        // 此守卫先于 View 释放，确保失败路径不会让窗口过程访问已释放的数据。
-        let _window = ViewWindowGuard(hwnd);
-        if view.settings.is_top {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-        view.render(hwnd)?;
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = ready.send(Ok(()));
-        if initial_song.get("id").is_some() {
-            request_document(&app, initial_song, view.document_generation);
-        }
-        let timer = Timer(CreateWaitableTimerExW(
-            None,
-            None,
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS.0,
-        )?);
-        let mut msg = MSG::default();
-        loop {
-            while let Ok(action) = action_rx.try_recv() {
-                if apply_action(&mut view, hwnd, action) {
-                    return Ok(());
-                }
-            }
-            if view
-                .retry_at
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                view.retry_at = None;
-                request_document(&app, view.song.clone(), view.document_generation);
-            }
-            update_mouse_passthrough(hwnd, &view);
-            let interval = if view.playback.playing {
-                FRAME_INTERVAL
-            } else {
-                Duration::from_millis(100)
-            };
-            let due = -(interval.as_nanos().max(1) as i64 / 100);
-            SetWaitableTimerEx(timer.0, &due, 0, None, None, None, 0)?;
-            let result = MsgWaitForMultipleObjectsEx(
-                Some(&[timer.0]),
-                INFINITE,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            );
-            if result == WAIT_OBJECT_0 {
-                view.render(hwnd)?;
-                continue;
-            }
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_QUIT {
-                    return Ok(());
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            while let Ok(action) = action_rx.try_recv() {
-                if apply_action(&mut view, hwnd, action) {
-                    return Ok(());
-                }
-            }
-            view.render(hwnd)?;
-        }
-    })();
-    result
-}
-
-struct ViewWindowGuard(HWND);
-impl Drop for ViewWindowGuard {
-    fn drop(&mut self) {
-        // HWND 由当前线程创建；守卫在 View 之前销毁窗口并清除借用指针。
-        unsafe {
-            if IsWindow(Some(self.0)).as_bool() {
-                let _ = DestroyWindow(self.0);
-            }
-        }
+        })
     }
-}
 
-struct OpeningGuard {
-    state: NativeState,
-    app: AppHandle,
-}
-impl Drop for OpeningGuard {
-    fn drop(&mut self) {
-        let was_open = self.state.is_open();
-        self.state.set_hwnd(None);
-        if was_open {
-            super::native_closed(&self.app);
-        }
-    }
-}
-
-impl View {
     fn load_correction(&mut self) {
         let key = self.song.get("id").map(model::song_key).unwrap_or_default();
         self.correction = self
             .app
             .state::<crate::AppState>()
-            .config_copy()
-            .get("lyricCorrectionMap")
-            .and_then(|map| map.get(&key))
-            .and_then(Value::as_f64)
+            .config
+            .lock()
+            .ok()
+            .and_then(|config| config[super::CORRECTION_KEY][&key].as_f64())
             .unwrap_or(0.0)
             .clamp(-10.0, 10.0);
     }
-    fn apply_playback(&mut self, status: &Value) {
-        self.playback.apply(status);
+    fn sync_song(&mut self, sender: &ActionSender) {
+        let song = current_song(&self.app);
+        if same_song(&self.song, &song) {
+            return;
+        }
+        self.song = song;
+        self.doc = Document::default();
+        self.layouts.clear();
+        self.smooth_index = 0.0;
+        self.retry_at = None;
+        self.load_correction();
+        self.document_generation = self.document_generation.wrapping_add(1);
+        if self.song.get("id").is_some() {
+            request_document(
+                &self.app,
+                self.song.clone(),
+                self.document_generation,
+                sender,
+            );
+        }
         self.dirty = true;
+    }
+
+    fn activate_control(&self, hwnd: HWND, control: usize) {
+        if control == COLOR_CONTROL {
+            if let Some(color) = choose_color(hwnd, &self.settings.highlight_color) {
+                super::set_color(&self.app, color);
+            }
+            return;
+        }
+        if control == 3 {
+            let app = self.app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                super::super::dispatch_action(&app, "togglePlay")
+            });
+            return;
+        }
+        match control {
+            0 => super::adjust_font_size(&self.app, -2.0),
+            1 => super::adjust_font_size(&self.app, 2.0),
+            2 => super::super::dispatch_action(&self.app, "previoustrack"),
+            4 => super::super::dispatch_action(&self.app, "nexttrack"),
+            5 => super::cycle_theme(&self.app),
+            TRANSLATION_CONTROL => super::toggle_translation(&self.app),
+            DISPLAY_MODE_CONTROL => super::cycle_mode(&self.app),
+            LOCK_CONTROL => super::toggle_lock(&self.app),
+            _ => {}
+        }
     }
     unsafe fn layout(&self, line: &Line, width: f32) -> WinResult<Layout> {
         let text: Vec<u16> = line.text.encode_utf16().collect();
+        let font_size = self.settings.font_size;
         let layout = self
             .write
-            .CreateTextLayout(&text, &self.font, width, 100.0)?;
-        let translated: Vec<u16> = line.tr_text.encode_utf16().collect();
-        let translation =
-            self.write
-                .CreateTextLayout(&translated, &self.translation_font, width, 70.0)?;
+            .CreateTextLayout(&text, &self.font, width, font_size * 1.5)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            ..Default::default()
+        };
+        let ellipsis = self.write.CreateEllipsisTrimmingSign(&self.font)?;
+        layout.SetTrimming(&trimming, &ellipsis)?;
+        let translation = if self.settings.show_translation && !line.tr_text.is_empty() {
+            let text: Vec<u16> = line.tr_text.encode_utf16().collect();
+            let translation = self.write.CreateTextLayout(
+                &text,
+                &self.translation_font,
+                width,
+                font_size * 0.9,
+            )?;
+            let ellipsis = self
+                .write
+                .CreateEllipsisTrimmingSign(&self.translation_font)?;
+            translation.SetTrimming(&trimming, &ellipsis)?;
+            Some(translation)
+        } else {
+            None
+        };
         let mut metrics = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut metrics)?;
+        let translation_height = if let Some(translation) = &translation {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            translation.GetMetrics(&mut metrics)?;
+            metrics.height + 3.0
+        } else {
+            0.0
+        };
         let mut words = Vec::new();
-        let mut offset = 0u32;
+        let mut bytes = 0;
+        let mut utf16 = 0;
         for word in &line.words {
+            if word.text.is_empty() {
+                continue;
+            }
+            let Some(skip) = line.text[bytes..].find(&word.text) else {
+                continue;
+            };
+            utf16 += line.text[bytes..bytes + skip].encode_utf16().count() as u32;
+            bytes += skip + word.text.len();
+            let offset = utf16;
             let len = word.text.encode_utf16().count() as u32;
+            utf16 += len;
             let mut count = 0;
             let _ = layout.HitTestTextRange(offset, len, 0.0, 0.0, None, &mut count);
             let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
-            if count > 0 {
-                layout.HitTestTextRange(offset, len, 0.0, 0.0, Some(&mut hits), &mut count)?;
+            if count == 0
+                || layout
+                    .HitTestTextRange(offset, len, 0.0, 0.0, Some(&mut hits), &mut count)
+                    .is_err()
+            {
+                continue;
             }
-            for hit in hits {
+            for hit in hits
+                .into_iter()
+                .take(count as usize)
+                .filter(|hit| !hit.isTrimmed.as_bool())
+            {
                 words.push(WordRegion {
                     rect: D2D_RECT_F {
                         left: hit.left,
@@ -831,31 +1027,33 @@ impl View {
                     },
                     start: word.start_time,
                     duration: word.duration,
+                    right_to_left: hit.bidiLevel % 2 != 0,
                 });
             }
-            offset += len + u32::from(word.space);
         }
         Ok(Layout {
             text: layout,
             translation,
             words,
-            height: metrics.height,
+            metrics,
+            translation_height,
         })
     }
-    unsafe fn render(&mut self, hwnd: HWND) -> WinResult<()> {
-        self.dump_status();
-        if !self.dirty && (!self.playback.playing || self.doc.lines.is_empty()) {
-            return Ok(());
-        }
+    unsafe fn render(&mut self, hwnd: HWND, input: &WindowInput) -> WinResult<()> {
+        input.dirty.set(false);
         self.dirty = false;
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect)?;
         let width = (rect.right - rect.left).max(1);
         let height = (rect.bottom - rect.top).max(1);
-        if width != self.surface.width || height != self.surface.height {
-            self.surface = Surface::new(&self.d2d, width, height, self.scale, &self.settings)?;
+        let scale = input.scale.get();
+        if width != self.surface.width || height != self.surface.height || scale != self.scale {
+            self.surface = Surface::new(&self.d2d, width, height, scale, &self.settings)?;
+            self.scale = scale;
             self.layouts.clear();
         }
+        let hovered = input.hovered.get();
+        self.update_tooltip_layout()?;
         let target = &self.surface.target;
         let drawing = Drawing::begin(target);
         // 未锁定时保留最小 alpha，使透明区域也能接收拖动和悬停消息。
@@ -863,7 +1061,7 @@ impl View {
             0.0,
             0.0,
             0.0,
-            if self.hovered && !self.settings.is_lock {
+            if hovered && !self.settings.is_lock {
                 0.4
             } else if self.settings.is_lock {
                 0.0
@@ -871,20 +1069,33 @@ impl View {
                 1.0 / 255.0
             },
         )));
-        let now = self.playback.current_time() + self.correction;
+        let now = (self.playback.current_time() + self.correction) * 1000.0;
+        let logical_width = width as f32 / self.scale;
+        let logical_height = height as f32 / self.scale;
+        let content_top = if hovered && !self.settings.is_lock {
+            CONTROL_HEIGHT + 4.0
+        } else {
+            0.0
+        };
+        let content_height = (logical_height - content_top).max(1.0);
         let line_spacing = (self.settings.font_size
             * if self.settings.show_translation {
                 2.2
             } else {
                 1.5
             })
-        .max(48.0);
+        .max(48.0)
+        .min(if self.settings.display_mode == "double" {
+            content_height * 0.5
+        } else {
+            content_height
+        });
         let count = self.doc.lines.len();
         if count > 0 {
             let current = self
                 .doc
                 .lines
-                .partition_point(|line| line.start_time <= now * 1000.0)
+                .partition_point(|line| line.start_time <= now)
                 .saturating_sub(1)
                 .min(count - 1);
             let delta = current as f32 - self.smooth_index;
@@ -902,26 +1113,40 @@ impl View {
             for index in &visible {
                 if !self.layouts.contains_key(index) {
                     let layout =
-                        self.layout(&self.doc.lines[*index], width as f32 / self.scale - 40.0)?;
+                        self.layout(&self.doc.lines[*index], (logical_width - 40.0).max(1.0))?;
                     self.layouts.insert(*index, layout);
                 }
             }
-            let logical_height = height as f32 / self.scale;
             for (slot, index) in visible.into_iter().enumerate() {
                 let layout = &self.layouts[&index];
-                let y = match self.settings.display_mode.as_str() {
-                    "single" => (logical_height - layout.height) * 0.5,
-                    "double" => {
-                        (logical_height - line_spacing * 2.0) * 0.5 + slot as f32 * line_spacing
-                    }
-                    _ => {
-                        (logical_height - line_spacing) * 0.5
-                            + (index as f32 - self.smooth_index) * line_spacing
-                    }
+                let (slot_top, slot_height) = match self.settings.display_mode.as_str() {
+                    "single" => (content_top, content_height),
+                    "double" => (
+                        content_top
+                            + (content_height - line_spacing * 2.0) * 0.5
+                            + slot as f32 * line_spacing,
+                        line_spacing,
+                    ),
+                    _ => (
+                        content_top
+                            + (content_height - line_spacing) * 0.5
+                            + (index as f32 - self.smooth_index) * line_spacing,
+                        line_spacing,
+                    ),
                 };
-                if y + line_spacing < 0.0 || y > logical_height {
+                let top = slot_top.max(content_top);
+                let bottom = (slot_top + slot_height).min(logical_height);
+                if top >= bottom {
                     continue;
                 }
+                let y = slot_top + ((slot_height - layout.height()) * 0.5).max(0.0);
+                let clip = D2D_RECT_F {
+                    left: 0.0,
+                    top,
+                    right: logical_width,
+                    bottom,
+                };
+                target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
                 let opacity = if self.settings.display_mode == "scroll" {
                     (1.0 - (index as f32 - self.smooth_index).abs() * 0.22).max(0.16)
                 } else if index != current && self.settings.display_mode == "double" {
@@ -950,17 +1175,21 @@ impl View {
                 );
                 if index == current {
                     for word in &layout.words {
-                        let progress = ((now * 1000.0 - word.start) / word.duration.max(1.0))
-                            .clamp(0.0, 1.0) as f32;
+                        let progress =
+                            ((now - word.start) / word.duration.max(1.0)).clamp(0.0, 1.0) as f32;
                         if progress <= 0.0 {
                             continue;
                         }
+                        let width = (word.rect.right - word.rect.left) * progress;
+                        let (left, right) = if word.right_to_left {
+                            (word.rect.right - width, word.rect.right)
+                        } else {
+                            (word.rect.left, word.rect.left + width)
+                        };
                         let clip = D2D_RECT_F {
-                            left: origin.X + word.rect.left,
+                            left: origin.X + left,
                             top: origin.Y + word.rect.top,
-                            right: origin.X
-                                + word.rect.left
-                                + (word.rect.right - word.rect.left) * progress,
+                            right: origin.X + right,
                             bottom: origin.Y + word.rect.bottom,
                         };
                         target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -973,24 +1202,16 @@ impl View {
                         target.PopAxisAlignedClip();
                     }
                     if layout.words.is_empty() {
-                        let next = self
-                            .doc
-                            .lines
-                            .get(index + 1)
-                            .map(|line| line.start_time)
-                            .unwrap_or(layout_end(&self.doc, index));
-                        let duration = (next - self.doc.lines[index].start_time).max(1.0);
-                        let progress = ((now * 1000.0 - self.doc.lines[index].start_time)
-                            / duration)
+                        let line = &self.doc.lines[index];
+                        let progress = ((now - line.start_time) / line.duration.max(1.0))
                             .clamp(0.0, 1.0) as f32;
                         if progress > 0.0 {
-                            let mut metrics = DWRITE_TEXT_METRICS::default();
-                            let _ = layout.text.GetMetrics(&mut metrics);
+                            let metrics = &layout.metrics;
                             let clip = D2D_RECT_F {
                                 left: origin.X + metrics.left,
-                                top: origin.Y,
+                                top: origin.Y + metrics.top,
                                 right: origin.X + metrics.left + metrics.width * progress,
-                                bottom: origin.Y + layout.height,
+                                bottom: origin.Y + metrics.top + metrics.height,
                             };
                             target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
                             target.DrawTextLayout(
@@ -1003,18 +1224,18 @@ impl View {
                         }
                     }
                 }
-                let line = &self.doc.lines[index];
-                if self.settings.show_translation && !line.tr_text.is_empty() {
+                if let Some(translation) = &layout.translation {
                     target.DrawTextLayout(
                         Vector2 {
                             X: 20.0,
-                            Y: y + layout.height + 3.0,
+                            Y: y + layout.metrics.height + 3.0,
                         },
-                        &layout.translation,
+                        translation,
                         &self.surface.secondary,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
+                target.PopAxisAlignedClip();
             }
         } else {
             self.surface.normal.SetOpacity(1.0);
@@ -1027,29 +1248,26 @@ impl View {
             .collect();
             let layout =
                 self.write
-                    .CreateTextLayout(&empty, &self.font, width as f32 / self.scale, 80.0)?;
+                    .CreateTextLayout(&empty, &self.font, logical_width, content_height)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             target.DrawTextLayout(
                 Vector2 {
-                    X: 20.0,
-                    Y: (height as f32 / self.scale - 32.0) * 0.5,
+                    X: 0.0,
+                    Y: content_top,
                 },
                 &layout,
                 &self.surface.normal,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
         }
-        if self.hovered || self.settings.is_lock {
+        if hovered || self.settings.is_lock {
             self.surface.normal.SetOpacity(1.0);
             self.surface.secondary.SetOpacity(0.76);
-            self.draw_controls(
-                target,
-                width as f32 / self.scale,
-                height as f32 / self.scale,
-            )?;
+            self.draw_controls(target, logical_width);
         }
-        if self.hovered && !self.settings.is_lock {
-            let right = width as f32 / self.scale - 5.0;
-            let bottom = height as f32 / self.scale - 5.0;
+        if hovered && !self.settings.is_lock {
+            let right = logical_width - 5.0;
+            let bottom = logical_height - 5.0;
             for offset in [5.0, 10.0, 15.0] {
                 target.DrawLine(
                     Vector2 {
@@ -1066,6 +1284,7 @@ impl View {
                 );
             }
         }
+        self.draw_tooltip(target, logical_width, logical_height);
         if let Err(error) = drawing.finish() {
             if error.code() != D2DERR_RECREATE_TARGET {
                 return Err(error);
@@ -1077,65 +1296,173 @@ impl View {
         self.surface.present(hwnd)?;
         Ok(())
     }
-    unsafe fn draw_controls(
-        &self,
-        target: &ID2D1DCRenderTarget,
-        width: f32,
-        _height: f32,
-    ) -> WinResult<()> {
-        let y = 8.0;
-        let button = 34.0;
-        let gap = 7.0;
-        let labels = [
-            "−",
-            "+",
-            "◀",
-            if self.playback.playing { "Ⅱ" } else { "▶" },
-            "▶",
-            "Aa",
-            "色",
-            "译",
-            "模",
-            if self.settings.is_lock { "锁" } else { "◇" },
-            "×",
+    unsafe fn draw_controls(&self, target: &ID2D1DCRenderTarget, width: f32) {
+        // Segoe MDL2 Assets 图标，显示模式按当前歌词行数绘制。
+        let glyphs: [Option<u16>; CONTROL_COUNT] = [
+            Some(0xe738), // Remove
+            Some(0xe710), // Add
+            Some(0xe892), // Previous
+            Some(if self.playback.playing {
+                0xe769
+            } else {
+                0xe768
+            }),
+            Some(0xe893), // Next
+            Some(if self.settings.theme == "light" {
+                0xe706
+            } else {
+                0xe708
+            }),
+            Some(0xe790), // Color
+            Some(0xe7f0), // CC
+            None,
+            Some(if self.settings.is_lock {
+                0xe72e
+            } else {
+                0xe785
+            }),
+            Some(0xe711), // Cancel
         ];
-        let count = labels.len() as f32;
-        let total = count * button + (count - 1.0) * gap;
-        let left = (width - total) * 0.5;
-        for (index, label) in labels.iter().enumerate() {
-            if self.settings.is_lock && index != 9 {
+        for (index, glyph) in glyphs.into_iter().enumerate() {
+            if self.settings.is_lock && index != LOCK_CONTROL {
                 continue;
             }
-            let x = left + index as f32 * (button + gap);
+            let center = control_center(width, index);
             let rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + button,
-                    bottom: y + button,
+                    left: center - CONTROL_SIZE * 0.5,
+                    top: CONTROL_TOP,
+                    right: center + CONTROL_SIZE * 0.5,
+                    bottom: CONTROL_HEIGHT,
                 },
                 radiusX: 6.0,
                 radiusY: 6.0,
             };
             target.FillRoundedRectangle(&rect, &self.surface.chrome);
-            let text: Vec<u16> = label.encode_utf16().collect();
-            let layout = self
-                .write
-                .CreateTextLayout(&text, &self.control_font, button, button)?;
-            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics)?;
-            target.DrawTextLayout(
+            if let Some(glyph) = glyph {
+                target.DrawText(
+                    &[glyph],
+                    &self.control_font,
+                    &rect.rect,
+                    &self.surface.normal,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            } else {
+                self.draw_display_mode_icon(target, center);
+            }
+        }
+    }
+
+    unsafe fn draw_display_mode_icon(&self, target: &ID2D1DCRenderTarget, center: f32) {
+        let count = match self.settings.display_mode.as_str() {
+            "single" => 1,
+            "double" => 2,
+            _ => 3,
+        };
+        let top = CONTROL_TOP + CONTROL_SIZE * 0.5 - (count - 1) as f32 * 2.5;
+        for line in 0..count {
+            let y = top + line as f32 * 5.0;
+            let half_width = if count == 3 && line != 1 { 5.0 } else { 7.0 };
+            target.DrawLine(
                 Vector2 {
-                    X: x,
-                    Y: y + (button - metrics.height) * 0.5,
+                    X: center - half_width,
+                    Y: y,
                 },
-                &layout,
+                Vector2 {
+                    X: center + half_width,
+                    Y: y,
+                },
                 &self.surface.normal,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                1.4,
+                None,
             );
         }
+    }
+
+    fn tooltip_label(&self, control: usize) -> &'static str {
+        match control {
+            0 => "减小字号",
+            1 => "增大字号",
+            2 => "上一首",
+            3 if self.playback.playing => "暂停",
+            3 => "播放",
+            4 => "下一首",
+            5 if self.settings.theme == "light" => "切换为深色主题",
+            5 => "切换为浅色主题",
+            COLOR_CONTROL => "选择歌词高亮颜色",
+            TRANSLATION_CONTROL if self.settings.show_translation => "隐藏译文",
+            TRANSLATION_CONTROL => "显示译文",
+            DISPLAY_MODE_CONTROL => match self.settings.display_mode.as_str() {
+                "single" => "单行模式 · 切换为双行",
+                "double" => "双行模式 · 切换为滚动",
+                _ => "滚动模式 · 切换为单行",
+            },
+            LOCK_CONTROL if self.settings.is_lock => "解锁桌面歌词",
+            LOCK_CONTROL => "锁定桌面歌词",
+            CLOSE_CONTROL => "关闭桌面歌词",
+            _ => "",
+        }
+    }
+
+    unsafe fn update_tooltip_layout(&mut self) -> WinResult<()> {
+        let Some(control) = self.control_hover.visible else {
+            return Ok(());
+        };
+        let label = self.tooltip_label(control);
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.label == label)
+        {
+            return Ok(());
+        }
+        let text: Vec<u16> = label.encode_utf16().collect();
+        let layout =
+            self.write
+                .CreateTextLayout(&text, &self.tooltip_font, 240.0, TOOLTIP_HEIGHT)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        self.tooltip = Some(ControlTooltip {
+            label,
+            layout,
+            width: metrics.width.ceil(),
+        });
         Ok(())
+    }
+
+    unsafe fn draw_tooltip(&self, target: &ID2D1DCRenderTarget, width: f32, height: f32) {
+        let (Some(control), Some(tooltip)) = (self.control_hover.visible, self.tooltip.as_ref())
+        else {
+            return;
+        };
+        let bottom = TOOLTIP_TOP + TOOLTIP_HEIGHT;
+        let tip_width = tooltip.width + 16.0;
+        if bottom > height || tip_width > width {
+            return;
+        }
+        let left = (control_center(width, control) - tip_width * 0.5).clamp(0.0, width - tip_width);
+        let rect = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left,
+                top: TOOLTIP_TOP,
+                right: left + tip_width,
+                bottom,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        self.surface.shadow.SetOpacity(1.0);
+        target.FillRoundedRectangle(&rect, &self.surface.shadow);
+        target.DrawTextLayout(
+            Vector2 {
+                X: left + 8.0,
+                Y: TOOLTIP_TOP,
+            },
+            &tooltip.layout,
+            &self.surface.normal,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
     }
     fn dump_status(&mut self) {
         let Some(path) = &self.status_file else {
@@ -1154,6 +1481,7 @@ impl View {
         let line = self.doc.lines.get(index);
         let status = json!({"song":self.song,"positionSecs":time,"playing":self.playback.playing,
             "lineCount":self.doc.lines.len(),"index":index,"text":line.map(|line| &line.text),
+            "wordCount":line.map_or(0, |line| line.words.len()),
             "translation":line.map(|line| &line.tr_text),"settings":self.settings,"correction":self.correction});
         if let Ok(bytes) = serde_json::to_vec(&status) {
             let _ = std::fs::write(path, bytes);
@@ -1161,33 +1489,81 @@ impl View {
     }
 }
 
-fn layout_end(doc: &Document, index: usize) -> f64 {
-    doc.lines
-        .get(index)
-        .map(|line| line.start_time + line.duration)
-        .unwrap_or(0.0)
+fn initial_bounds(app: &AppHandle, bounds: &Value) -> (i32, i32, i32, i32) {
+    let size = |key: &str, default: i32, min: f32, max: f32| {
+        bounds[key]
+            .as_f64()
+            .unwrap_or(default as f64)
+            .clamp(min as f64, max as f64)
+    };
+    let width = size("width", DEFAULT_WIDTH, MIN_WIDTH, MAX_WIDTH);
+    let height = size("height", DEFAULT_HEIGHT, MIN_HEIGHT, MAX_HEIGHT);
+    let position = |scale: f64| {
+        Some((
+            (bounds["x"].as_f64()? * scale).round() as i32,
+            (bounds["y"].as_f64()? * scale).round() as i32,
+        ))
+    };
+    let saved_scale = bounds["scaleFactor"]
+        .as_f64()
+        .filter(|scale| (0.5..=8.0).contains(scale));
+    let monitors = app.available_monitors().unwrap_or_default();
+    let saved_monitor = bounds["displayId"]
+        .as_u64()
+        .and_then(|id| monitors.get(id as usize));
+    let find_position = |monitor: &tauri::Monitor| {
+        let (x, y) = position(saved_scale.unwrap_or_else(|| monitor.scale_factor()))?;
+        let p = monitor.position();
+        let s = monitor.size();
+        (x >= p.x && x < p.x + s.width as i32 && y >= p.y && y < p.y + s.height as i32)
+            .then_some((x, y))
+    };
+    let restored = saved_monitor
+        .filter(|_| saved_scale.is_none())
+        .and_then(|monitor| Some((monitor, find_position(monitor)?)))
+        .or_else(|| {
+            monitors
+                .iter()
+                .find_map(|monitor| Some((monitor, find_position(monitor)?)))
+        });
+    let primary = app.primary_monitor().ok().flatten();
+    let (monitor, point) = match restored {
+        Some((monitor, point)) => (Some(monitor), Some(point)),
+        None => (
+            saved_monitor
+                .or(primary.as_ref())
+                .or_else(|| monitors.first()),
+            None,
+        ),
+    };
+    let Some(monitor) = monitor else {
+        return (80, 160, width.round() as i32, height.round() as i32);
+    };
+    let work = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let width = ((width * scale).round() as i32).min(work.size.width as i32);
+    let height = ((height * scale).round() as i32).min(work.size.height as i32);
+    let right = work.position.x + work.size.width as i32 - width;
+    let bottom = work.position.y + work.size.height as i32 - height;
+    let (x, y) = point.unwrap_or((
+        work.position.x + (80.0 * scale).round() as i32,
+        work.position.y + (160.0 * scale).round() as i32,
+    ));
+    (
+        x.clamp(work.position.x, right),
+        y.clamp(work.position.y, bottom),
+        width,
+        height,
+    )
 }
 
-fn safe_position(bounds: &Value, width: i32, height: i32, scale: f64) -> (i32, i32) {
-    let (x, y) = (
-        (bounds["x"].as_f64().unwrap_or(80.0) * scale) as i32,
-        (bounds["y"].as_f64().unwrap_or(160.0) * scale) as i32,
-    );
-    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
-    if monitor.is_invalid() {
-        return (80, 160);
+unsafe fn window_scale(hwnd: HWND) -> f32 {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
     }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return (80, 160);
-    }
-    let work = info.rcWork;
-    let max_x = (work.right - width).max(work.left);
-    let max_y = (work.bottom - height).max(work.top);
-    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
 }
 
 unsafe extern "system" fn wndproc(
@@ -1197,27 +1573,36 @@ unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut View;
+        let input = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowInput).as_ref();
         match message {
-            WM_NCCALCSIZE => return LRESULT(0),
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
+            WM_CLOSE if input.is_some() => {
+                if let Some(input) = input {
+                    input.closing.set(true);
+                }
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                if !ptr.is_null() {
-                    let app = (*ptr).app.clone();
-                    super::save_native_bounds(&app, true);
-                }
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
             WM_ERASEBKGND => return LRESULT(1),
-            WM_MOUSEMOVE if !ptr.is_null() => {
-                if !(*ptr).hovered {
-                    (*ptr).hovered = true;
-                    (*ptr).dirty = true;
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            _ => {}
+        }
+        let Some(input) = input else {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        match message {
+            WM_MOUSEMOVE => {
+                if let Some(drag) = input.drag.get() {
+                    let mut cursor = POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        update_drag(hwnd, input, drag, cursor);
+                    }
+                }
+                if !input.locked.get() && !input.hovered.replace(true) {
+                    input.dirty.set(true);
                     let mut tracking = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1228,113 +1613,103 @@ unsafe extern "system" fn wndproc(
                 }
                 return LRESULT(0);
             }
-            WM_MOUSELEAVE if !ptr.is_null() => {
-                (*ptr).hovered = false;
-                (*ptr).dirty = true;
+            WM_MOUSELEAVE => {
+                input.hovered.set(false);
+                input.dirty.set(true);
                 return LRESULT(0);
             }
-            WM_LBUTTONDOWN if !ptr.is_null() => {
-                let x = (lparam.0 & 0xffff) as i16 as f32 / (*ptr).scale;
-                let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32 / (*ptr).scale;
-                let mut r = RECT::default();
-                let _ = GetClientRect(hwnd, &mut r);
-                let width = (r.right - r.left) as f32 / (*ptr).scale;
-                let index = hit_control(x, y, width);
-                if let Some(index) = index.filter(|index| !(*ptr).settings.is_lock || *index == 9) {
-                    let app = (*ptr).app.clone();
-                    dispatch_control(&app, index);
-                } else if !(*ptr).settings.is_lock {
-                    let _ = ReleaseCapture();
-                    let _ = SendMessageW(
-                        hwnd,
-                        WM_NCLBUTTONDOWN,
-                        Some(WPARAM(HTCAPTION as usize)),
-                        Some(LPARAM(0)),
-                    );
-                }
-                return LRESULT(0);
-            }
-            WM_NCHITTEST if !ptr.is_null() => {
-                let x = (lparam.0 & 0xffff) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-                let mut r = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut r);
-                let cx = x - r.left;
-                let cy = y - r.top;
-                let width = (r.right - r.left) as f32 / (*ptr).scale;
-                if cy as f32 / (*ptr).scale < CONTROL_HEIGHT {
-                    let control =
-                        hit_control(cx as f32 / (*ptr).scale, cy as f32 / (*ptr).scale, width);
-                    if control.is_some() && (!(*ptr).settings.is_lock || control == Some(9)) {
-                        return LRESULT(HTCLIENT as isize);
+            WM_LBUTTONDOWN => {
+                let mut bounds = RECT::default();
+                let mut cursor = mouse_point(lparam);
+                if GetWindowRect(hwnd, &mut bounds).is_ok()
+                    && ClientToScreen(hwnd, &mut cursor).as_bool()
+                {
+                    if let Some(control) = control_at(input, bounds, cursor) {
+                        input.pressed.set(Some(control));
+                        let _ = SetCapture(hwnd);
+                    } else if !input.locked.get() {
+                        input.drag.set(Some(Drag {
+                            start: cursor,
+                            bounds,
+                            resize: over_resize_grip(bounds, cursor, input.scale.get()),
+                        }));
+                        let _ = SetCapture(hwnd);
                     }
                 }
-                if (*ptr).settings.is_lock {
-                    return LRESULT(HTTRANSPARENT as isize);
-                }
-                let grip = (22.0 * (*ptr).scale) as i32;
-                if cx >= r.right - r.left - grip && cy >= r.bottom - r.top - grip {
-                    return LRESULT(HTBOTTOMRIGHT as isize);
-                }
-                return LRESULT(HTCLIENT as isize);
-            }
-            WM_SIZE if !ptr.is_null() => {
-                (*ptr).dirty = true;
-                let mut rect = RECT::default();
-                if GetClientRect(hwnd, &mut rect).is_ok() {
-                    let width = (rect.right - rect.left).max(1);
-                    let height = (rect.bottom - rect.top).max(1);
-                    if let Ok(surface) =
-                        Surface::new(&(*ptr).d2d, width, height, (*ptr).scale, &(*ptr).settings)
-                    {
-                        (*ptr).surface = surface;
-                    }
-                }
-                (*ptr).layouts.clear();
                 return LRESULT(0);
             }
-            WM_DPICHANGED if !ptr.is_null() => {
-                (*ptr).dirty = true;
-                let new_scale = ((wparam.0 as u32 >> 16) & 0xffff) as f32 / 96.0;
+            WM_LBUTTONUP => {
+                let mut cursor = mouse_point(lparam);
+                if ClientToScreen(hwnd, &mut cursor).as_bool() {
+                    if let Some(drag) = input.drag.get() {
+                        update_drag(hwnd, input, drag, cursor);
+                    }
+                    if let Some(pressed) = input.pressed.take() {
+                        let mut bounds = RECT::default();
+                        if GetWindowRect(hwnd, &mut bounds).is_ok()
+                            && control_at(input, bounds, cursor) == Some(pressed)
+                        {
+                            input.control.set(Some(pressed));
+                        }
+                    }
+                }
+                input.pressed.set(None);
+                finish_drag(hwnd, input);
+                return LRESULT(0);
+            }
+            WM_CANCELMODE => {
+                input.pressed.set(None);
+                finish_drag(hwnd, input);
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                input.pressed.set(None);
+                input.end_drag();
+                return LRESULT(0);
+            }
+            WM_NCHITTEST if input.locked.get() => {
+                let cursor = mouse_point(lparam);
+                let mut bounds = RECT::default();
+                if GetWindowRect(hwnd, &mut bounds).is_ok()
+                    && control_at(input, bounds, cursor).is_some()
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            WM_SETCURSOR if !input.locked.get() => {
+                let mut bounds = RECT::default();
+                let mut cursor = POINT::default();
+                if input.drag.get().is_some_and(|drag| drag.resize)
+                    || (GetWindowRect(hwnd, &mut bounds).is_ok()
+                        && GetCursorPos(&mut cursor).is_ok()
+                        && over_resize_grip(bounds, cursor, input.scale.get()))
+                {
+                    if let Ok(cursor) = LoadCursorW(None, IDC_SIZENWSE) {
+                        let _ = SetCursor(Some(cursor));
+                        return LRESULT(1);
+                    }
+                }
+            }
+            WM_SIZE => {
+                input.dirty.set(true);
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let dpi = ((wparam.0 as u32 >> 16) & 0xffff).max(1);
+                input.scale.set(dpi as f32 / 96.0);
+                input.dirty.set(true);
                 let suggested = &*(lparam.0 as *const RECT);
-                (*ptr).scale = new_scale;
-                (*ptr).layouts.clear();
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                return LRESULT(0);
-            }
-            WM_EXITSIZEMOVE if !ptr.is_null() => {
-                super::save_native_bounds(&(*ptr).app, true);
-                return LRESULT(0);
-            }
-            WM_GETMINMAXINFO if !ptr.is_null() => {
-                let info = &mut *(lparam.0 as *mut MINMAXINFO);
-                info.ptMinTrackSize = POINT {
-                    x: (600.0 * (*ptr).scale) as i32,
-                    y: (120.0 * (*ptr).scale) as i32,
-                };
-                info.ptMaxTrackSize = POINT {
-                    x: (1600.0 * (*ptr).scale) as i32,
-                    y: (800.0 * (*ptr).scale) as i32,
-                };
-                return LRESULT(0);
-            }
-            WM_MOVE if !ptr.is_null() => {
-                if (*ptr).last_bounds_save.elapsed() > Duration::from_millis(700) {
-                    (*ptr).last_bounds_save = Instant::now();
-                    super::save_native_bounds(&(*ptr).app, false);
+                apply_bounds(hwnd, *suggested);
+                if let Some(mut drag) = input.drag.get() {
+                    let _ = GetCursorPos(&mut drag.start);
+                    let _ = GetWindowRect(hwnd, &mut drag.bounds);
+                    input.drag.set(Some(drag));
                 }
                 return LRESULT(0);
             }
-            WM_PAINT if !ptr.is_null() => {
-                (*ptr).dirty = true;
+            WM_PAINT => {
+                input.dirty.set(true);
                 let _ = ValidateRect(Some(hwnd), None);
                 return LRESULT(0);
             }
@@ -1344,33 +1719,150 @@ unsafe extern "system" fn wndproc(
     }
 }
 
-fn hit_control(x: f32, y: f32, width: f32) -> Option<usize> {
-    if !(8.0..CONTROL_HEIGHT).contains(&y) {
-        return None;
+fn mouse_point(value: LPARAM) -> POINT {
+    POINT {
+        x: (value.0 & 0xffff) as i16 as i32,
+        y: ((value.0 >> 16) & 0xffff) as i16 as i32,
     }
-    let button = 34.0;
-    let gap = 7.0;
-    let count = 11.0;
-    let left = (width - (count * button + (count - 1.0) * gap)) * 0.5;
-    if x < left {
-        return None;
-    }
-    let i = ((x - left) / (button + gap)).floor() as usize;
-    (i < 11 && (x - left) % (button + gap) < button).then_some(i)
 }
 
-unsafe fn update_mouse_passthrough(hwnd: HWND, view: &View) {
+fn current_song(app: &AppHandle) -> Value {
+    app.state::<crate::AppState>()
+        .now_playing
+        .lock()
+        .ok()
+        .and_then(|song| song.clone())
+        .unwrap_or(Value::Null)
+}
+
+fn same_song(first: &Value, second: &Value) -> bool {
+    first.get("id").map(model::song_key) == second.get("id").map(model::song_key)
+}
+
+fn control_left(width: f32) -> f32 {
+    (width - CONTROL_COUNT as f32 * (CONTROL_SIZE + CONTROL_GAP) + CONTROL_GAP) * 0.5
+}
+
+fn control_center(width: f32, index: usize) -> f32 {
+    control_left(width) + index as f32 * (CONTROL_SIZE + CONTROL_GAP) + CONTROL_SIZE * 0.5
+}
+
+fn hit_control(x: f32, y: f32, width: f32) -> Option<usize> {
+    let offset = x - control_left(width);
+    if offset < 0.0 || !(CONTROL_TOP..CONTROL_HEIGHT).contains(&y) {
+        return None;
+    }
+    let pitch = CONTROL_SIZE + CONTROL_GAP;
+    let i = (offset / pitch) as usize;
+    (i < CONTROL_COUNT && offset % pitch < CONTROL_SIZE).then_some(i)
+}
+
+fn control_at(input: &WindowInput, bounds: RECT, cursor: POINT) -> Option<usize> {
+    let scale = input.scale.get();
+    hit_control(
+        (cursor.x - bounds.left) as f32 / scale,
+        (cursor.y - bounds.top) as f32 / scale,
+        (bounds.right - bounds.left) as f32 / scale,
+    )
+    .filter(|&index| {
+        if input.locked.get() {
+            index == LOCK_CONTROL
+        } else {
+            input.hovered.get()
+        }
+    })
+}
+
+fn over_resize_grip(bounds: RECT, cursor: POINT, scale: f32) -> bool {
+    let grip = (22.0 * scale).round() as i32;
+    ((bounds.right - grip)..bounds.right).contains(&cursor.x)
+        && ((bounds.bottom - grip)..bounds.bottom).contains(&cursor.y)
+}
+
+unsafe fn apply_bounds(hwnd: HWND, bounds: RECT) {
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+unsafe fn update_drag(hwnd: HWND, input: &WindowInput, drag: Drag, cursor: POINT) {
+    let mut bounds = drag.bounds;
+    let dx = cursor.x - drag.start.x;
+    let dy = cursor.y - drag.start.y;
+    if drag.resize {
+        let scale = input.scale.get();
+        let width = (bounds.right - bounds.left + dx).clamp(
+            (MIN_WIDTH * scale).round() as i32,
+            (MAX_WIDTH * scale).round() as i32,
+        );
+        let height = (bounds.bottom - bounds.top + dy).clamp(
+            (MIN_HEIGHT * scale).round() as i32,
+            (MAX_HEIGHT * scale).round() as i32,
+        );
+        bounds.right = bounds.left + width;
+        bounds.bottom = bounds.top + height;
+    } else {
+        bounds.left += dx;
+        bounds.right += dx;
+        bounds.top += dy;
+        bounds.bottom += dy;
+    }
+    let mut actual = RECT::default();
+    if GetWindowRect(hwnd, &mut actual).is_ok() && actual != bounds {
+        apply_bounds(hwnd, bounds);
+    }
+}
+
+unsafe fn finish_drag(hwnd: HWND, input: &WindowInput) {
+    input.end_drag();
+    if GetCapture() == hwnd {
+        let _ = ReleaseCapture();
+    }
+}
+
+impl WindowInput {
+    fn end_drag(&self) {
+        if self.drag.take().is_some() {
+            self.save_bounds.set(true);
+            self.dirty.set(true);
+        }
+    }
+}
+
+unsafe fn update_pointer(hwnd: HWND, input: &WindowInput) -> Option<usize> {
+    let locked = input.locked.get();
+    let dragging = input.drag.get().is_some();
     let mut cursor = POINT::default();
+    let has_cursor =
+        (locked || input.hovered.get() || dragging) && GetCursorPos(&mut cursor).is_ok();
+    if dragging || input.pressed.get().is_some() {
+        if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+            // 非激活窗口失去鼠标捕获时，松键消息可能被其他窗口接收。
+            input.pressed.set(None);
+            finish_drag(hwnd, input);
+        } else if has_cursor {
+            if let Some(drag) = input.drag.get() {
+                update_drag(hwnd, input, drag, cursor);
+            }
+        }
+    }
     let mut rect = RECT::default();
-    let over_unlock = GetCursorPos(&mut cursor).is_ok()
+    let control = if has_cursor
+        && (locked || input.hovered.get())
         && GetWindowRect(hwnd, &mut rect).is_ok()
-        && hit_control(
-            (cursor.x - rect.left) as f32 / view.scale,
-            (cursor.y - rect.top) as f32 / view.scale,
-            (rect.right - rect.left) as f32 / view.scale,
-        ) == Some(9);
+    {
+        control_at(input, rect, cursor)
+    } else {
+        None
+    };
     let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    let desired = if view.settings.is_lock && !over_unlock {
+    let desired = if locked && control.is_none() {
         current | WS_EX_TRANSPARENT.0
     } else {
         current & !WS_EX_TRANSPARENT.0
@@ -1378,140 +1870,85 @@ unsafe fn update_mouse_passthrough(hwnd: HWND, view: &View) {
     if current != desired {
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
     }
+    control.filter(|_| {
+        input.drag.get().is_none()
+            && input.pressed.get().is_none()
+            && WindowFromPoint(cursor) == hwnd
+    })
 }
 
-fn apply_action(view: &mut View, hwnd: HWND, action: Action) -> bool {
-    view.dirty = true;
+fn apply_action(
+    view: &mut View,
+    hwnd: HWND,
+    input: &WindowInput,
+    sender: &ActionSender,
+    action: Action,
+) -> WinResult<()> {
     unsafe {
         match action {
-            Action::Show => {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-            Action::Close => {
-                let _ = DestroyWindow(hwnd);
-                return true;
-            }
-            Action::Settings(settings) => {
+            Action::Settings => {
+                let settings = super::read_settings(&view.app);
+                if settings == view.settings {
+                    return Ok(());
+                }
+                if settings.font_size != view.settings.font_size {
+                    (view.font, view.translation_font) =
+                        lyric_fonts(&view.write, settings.font_size)?;
+                }
+                if settings.is_top != view.settings.is_top {
+                    let insert = if settings.is_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(insert),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                if settings.is_lock != view.settings.is_lock {
+                    input.locked.set(settings.is_lock);
+                    input.hovered.set(false);
+                    input.pressed.set(None);
+                    finish_drag(hwnd, input);
+                }
+                view.surface.update_colors(&settings);
                 view.settings = settings;
                 view.layouts.clear();
-                if let Ok(font) = view.write.CreateTextFormat(
-                    w!("Microsoft YaHei UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    view.settings.font_size,
-                    w!("zh-cn"),
-                ) {
-                    let _ = font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    view.font = font;
-                }
-                if let Ok(font) = view.write.CreateTextFormat(
-                    w!("Microsoft YaHei UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    view.settings.font_size * 0.6,
-                    w!("zh-cn"),
-                ) {
-                    let _ = font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    view.translation_font = font;
-                }
-                if let Ok(surface) = Surface::new(
-                    &view.d2d,
-                    view.surface.width,
-                    view.surface.height,
-                    view.scale,
-                    &view.settings,
-                ) {
-                    view.surface = surface;
-                }
-                let insert = if view.settings.is_top {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                };
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(insert),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                view.dirty = true;
             }
             Action::Document(doc, song, generation) => {
-                let current = view
-                    .app
-                    .state::<crate::AppState>()
-                    .now_playing
-                    .lock()
-                    .ok()
-                    .and_then(|song| song.clone());
-                if !model::accepts_document(
-                    current.as_ref().unwrap_or(&Value::Null),
-                    &song,
-                    view.document_generation,
-                    generation,
-                ) {
-                    return false;
+                view.sync_song(sender);
+                if !model::accepts_document(&view.song, &song, view.document_generation, generation)
+                {
+                    return Ok(());
                 }
                 if generation.is_none() {
                     view.document_generation = view.document_generation.wrapping_add(1);
                 }
                 view.doc = doc;
                 view.retry_at = None;
-                view.song = song;
-                view.load_correction();
                 view.layouts.clear();
+                view.dirty = true;
             }
-            Action::Correction(key, correction) => {
-                if view.song.get("id").map(model::song_key).as_deref() == Some(&key) {
-                    view.correction = correction;
-                }
+            Action::Correction => {
+                view.load_correction();
+                view.dirty = true;
             }
             Action::LoadFailed(generation) => {
                 if generation == view.document_generation {
                     view.retry_at = Some(Instant::now() + Duration::from_secs(5));
                 }
             }
-            Action::Song(song) => {
-                if view.song.get("id") == song.get("id") && !view.doc.lines.is_empty() {
-                    return false;
-                }
-                view.doc = Document::default();
-                view.retry_at = None;
-                view.layouts.clear();
-                view.smooth_index = 0.0;
-                view.song = song.clone();
-                view.load_correction();
-                view.document_generation = view.document_generation.wrapping_add(1);
-                request_document(&view.app, song, view.document_generation);
-            }
-            Action::Playback(status) => {
-                view.apply_playback(&status);
-            }
+            Action::Song => view.sync_song(sender),
         }
     }
-    false
-}
-fn dispatch_control(app: &AppHandle, index: usize) {
-    match index {
-        0 => super::adjust_font_size(app, -2.0),
-        1 => super::adjust_font_size(app, 2.0),
-        2 => super::control_back(app, &json!(["prev"])),
-        3 => super::toggle_pause(app),
-        4 => super::control_back(app, &json!(["next"])),
-        5 => super::cycle_theme(app),
-        6 => super::choose_color(app),
-        7 => super::toggle_translation(app),
-        8 => super::cycle_mode(app),
-        9 => super::toggle_lock(app),
-        10 => super::close(app),
-        _ => {}
-    }
+    Ok(())
 }
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
@@ -1520,6 +1957,27 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_waits_on_each_button_and_hides_when_pointer_leaves() {
+        let mut hover = ControlHover::default();
+        let now = Instant::now();
+        assert!(!hover.update(Some(COLOR_CONTROL), now));
+        assert_eq!(hover.deadline(), Some(now + TOOLTIP_DELAY));
+        assert!(!hover.update(Some(COLOR_CONTROL), now + TOOLTIP_DELAY / 2));
+        assert!(hover.update(Some(COLOR_CONTROL), now + TOOLTIP_DELAY));
+        assert_eq!(hover.visible, Some(COLOR_CONTROL));
+        assert_eq!(hover.deadline(), None);
+
+        let moved = now + TOOLTIP_DELAY;
+        assert!(hover.update(Some(LOCK_CONTROL), moved));
+        assert_eq!(hover.visible, None);
+        assert_eq!(hover.deadline(), Some(moved + TOOLTIP_DELAY));
+        assert!(hover.update(Some(LOCK_CONTROL), moved + TOOLTIP_DELAY));
+        assert!(hover.update(None, moved + TOOLTIP_DELAY));
+        assert_eq!(hover.deadline(), None);
+    }
+
     #[test]
     fn controls_only_accept_points_inside_the_button_rectangles() {
         assert_eq!(hit_control(195.0, 20.0, 800.0), Some(0));
@@ -1528,5 +1986,196 @@ mod tests {
         assert_eq!(hit_control(195.0, 0.0, 800.0), None);
         assert_eq!(hit_control(195.0, 42.0, 800.0), None);
         assert_eq!(hit_control(30.0, 20.0, 800.0), None);
+    }
+
+    #[test]
+    fn locked_window_accepts_only_the_unlock_control_at_scaled_coordinates() {
+        let input = WindowInput::default();
+        input.scale.set(1.5);
+        input.locked.set(true);
+        let bounds = RECT {
+            left: -1200,
+            top: 50,
+            right: 0,
+            bottom: 350,
+        };
+        assert_eq!(
+            control_at(&input, bounds, POINT { x: -337, y: 80 }),
+            Some(LOCK_CONTROL)
+        );
+        assert_eq!(control_at(&input, bounds, POINT { x: -276, y: 80 }), None);
+        input.locked.set(false);
+        assert_eq!(control_at(&input, bounds, POINT { x: -337, y: 80 }), None);
+        input.hovered.set(true);
+        assert_eq!(
+            control_at(&input, bounds, POINT { x: -276, y: 80 }),
+            Some(CLOSE_CONTROL)
+        );
+    }
+
+    #[test]
+    fn native_window_mouse_messages_move_resize_and_close() {
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let input = WindowInput::default();
+            let window =
+                ViewWindow::create(&input, (100, 100, 1200, 300), &Settings::default()).unwrap();
+            let hwnd = window.hwnd;
+            let rect = || {
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect).unwrap();
+                rect
+            };
+            let mouse = |message, x: i32, y: i32| {
+                let _ = SendMessageW(hwnd, message, None, Some(LPARAM(((y << 16) | x) as isize)));
+            };
+
+            let scale = input.scale.get();
+            let mut initial = rect();
+            initial.right = initial.left + (800.0 * scale).round() as i32;
+            initial.bottom = initial.top + (200.0 * scale).round() as i32;
+            apply_bounds(hwnd, initial);
+            let (x, y) = ((250.0 * scale) as i32, (100.0 * scale) as i32);
+            mouse(WM_LBUTTONDOWN, x, y);
+            mouse(WM_LBUTTONUP, x + 75, y + 30);
+            let moved = rect();
+            assert_eq!(
+                (moved.left, moved.top),
+                (initial.left + 75, initial.top + 30)
+            );
+            assert!(input.save_bounds.take());
+
+            let width = moved.right - moved.left;
+            let height = moved.bottom - moved.top;
+            mouse(WM_LBUTTONDOWN, width - 5, height - 5);
+            mouse(WM_LBUTTONUP, width + 35, height + 30);
+            let resized = rect();
+            assert_eq!(
+                (resized.right, resized.bottom),
+                (moved.right + 40, moved.bottom + 35)
+            );
+            assert!(input.save_bounds.take());
+            assert!(input.drag.get().is_none());
+
+            let scale = input.scale.get();
+            let x = (resized.right - resized.left) / 2 - (205.0 * scale) as i32;
+            let y = (20.0 * scale) as i32;
+            input.hovered.set(true);
+            mouse(WM_LBUTTONDOWN, x, y);
+            mouse(WM_LBUTTONUP, x, y);
+            assert_eq!(input.control.take(), Some(0));
+            assert_eq!(rect(), resized);
+
+            let _ = SendMessageW(hwnd, WM_CLOSE, None, None);
+            assert!(input.closing.get());
+        }
+    }
+
+    #[test]
+    fn native_surface_draws_word_highlighting_control_icons_and_lock_tooltip() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::generate_context!())
+            .unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let _apartment = ComApartment;
+            let settings = Settings {
+                is_lock: true,
+                ..Settings::default()
+            };
+            let input = WindowInput::default();
+            let window = ViewWindow::create(&input, (100, 100, 1200, 300), &settings).unwrap();
+            let mut view = View::new(
+                app.handle().clone(),
+                window.hwnd,
+                settings,
+                Playback::default(),
+            )
+            .unwrap();
+            view.doc = model::parse_api_document(&json!({
+                "yrc":{"lyric":"[0,2000](0,500,0)歌词 (1000,500,0)测试"},
+                "tlyric":{"lyric":"[00:00.00]Translation"}
+            }));
+            view.playback
+                .apply(&json!({"paused": true, "positionSecs": 0.75}));
+            view.render(window.hwnd, &input).unwrap();
+            assert_eq!(view.layouts[&0].words.len(), 2);
+            assert!(view.layouts[&0].translation.is_some());
+
+            let pixels = surface_pixels(&view.surface);
+            assert_eq!(pixels[0][3], 0);
+            assert!(pixels
+                .iter()
+                .any(|[b, g, r, a]| *a > 180 && *g > 170 && *r < 60 && *b < 120));
+
+            let now = Instant::now();
+            view.control_hover.update(Some(LOCK_CONTROL), now);
+            view.control_hover
+                .update(Some(LOCK_CONTROL), now + TOOLTIP_DELAY);
+            view.render(window.hwnd, &input).unwrap();
+            assert_eq!(view.tooltip.as_ref().unwrap().label, "解锁桌面歌词");
+            let width = view.surface.width as usize;
+            let center = (control_center(width as f32 / view.scale, LOCK_CONTROL) * view.scale)
+                .round() as usize;
+            let y = ((TOOLTIP_TOP + 4.0) * view.scale).round() as usize;
+            let tip_pixel = surface_pixels(&view.surface)[y * width + center];
+            assert!(tip_pixel[3] > 200);
+
+            view.control_hover.update(None, now + TOOLTIP_DELAY);
+            view.render(window.hwnd, &input).unwrap();
+            assert_eq!(surface_pixels(&view.surface)[y * width + center][3], 0);
+
+            view.settings.is_lock = false;
+            input.locked.set(false);
+            input.hovered.set(true);
+            view.settings.display_mode = "double".into();
+            view.render(window.hwnd, &input).unwrap();
+            let pixels = surface_pixels(&view.surface);
+            let y = ((CONTROL_TOP + CONTROL_SIZE * 0.5) * view.scale).round() as usize;
+            let radius = (10.0 * view.scale).ceil() as usize;
+            for control in [
+                COLOR_CONTROL,
+                TRANSLATION_CONTROL,
+                DISPLAY_MODE_CONTROL,
+                LOCK_CONTROL,
+            ] {
+                let center = (control_center(width as f32 / view.scale, control) * view.scale)
+                    .round() as usize;
+                assert!(
+                    (y - radius..y + radius).any(|row| {
+                        pixels[row * width + center - radius..row * width + center + radius]
+                            .iter()
+                            .any(|[b, g, r, _]| *b > 100 && *g > 100 && *r > 100)
+                    }),
+                    "按钮 {control} 未绘制图标"
+                );
+            }
+            assert_eq!(
+                view.tooltip_label(DISPLAY_MODE_CONTROL),
+                "双行模式 · 切换为滚动"
+            );
+            assert_eq!(view.tooltip_label(TRANSLATION_CONTROL), "隐藏译文");
+            view.settings.show_translation = false;
+            assert_eq!(view.tooltip_label(TRANSLATION_CONTROL), "显示译文");
+        }
+    }
+
+    unsafe fn surface_pixels(surface: &Surface) -> &[[u8; 4]] {
+        let mut bitmap = DIBSECTION::default();
+        let size = std::mem::size_of::<DIBSECTION>() as i32;
+        assert_eq!(
+            GetObjectW(
+                surface.dib.bitmap.into(),
+                size,
+                Some((&mut bitmap as *mut DIBSECTION).cast())
+            ),
+            size
+        );
+        let _ = GdiFlush();
+        let bits = bitmap.dsBm.bmBits.cast::<[u8; 4]>();
+        assert!(!bits.is_null());
+        // 像素缓冲区由当前表面持有，EndDraw 完成后读取。
+        std::slice::from_raw_parts(bits, (surface.width * surface.height) as usize)
     }
 }
