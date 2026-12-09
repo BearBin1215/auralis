@@ -831,7 +831,7 @@ unsafe fn lyric_fonts(
         text_format(
             write,
             w!("Microsoft YaHei UI"),
-            size * 0.6,
+            size * 0.7,
             DWRITE_FONT_WEIGHT_NORMAL,
         )?,
     ))
@@ -969,12 +969,9 @@ impl View {
         layout.SetTrimming(&trimming, &ellipsis)?;
         let translation = if self.settings.show_translation && !line.tr_text.is_empty() {
             let text: Vec<u16> = line.tr_text.encode_utf16().collect();
-            let translation = self.write.CreateTextLayout(
-                &text,
-                &self.translation_font,
-                width,
-                font_size * 0.9,
-            )?;
+            let translation =
+                self.write
+                    .CreateTextLayout(&text, &self.translation_font, width, font_size)?;
             let ellipsis = self
                 .write
                 .CreateEllipsisTrimmingSign(&self.translation_font)?;
@@ -1076,15 +1073,11 @@ impl View {
         let now = (self.playback.current_time() + self.correction) * 1000.0;
         let logical_width = width as f32 / self.scale;
         let logical_height = height as f32 / self.scale;
-        let content_top = if hovered && !self.settings.is_lock {
-            CONTROL_HEIGHT + 4.0
-        } else {
-            0.0
-        };
+        let content_top = CONTROL_HEIGHT + 4.0;
         let content_height = (logical_height - content_top).max(1.0);
         let line_spacing = (self.settings.font_size
             * if self.settings.show_translation {
-                2.2
+                2.3
             } else {
                 1.5
             })
