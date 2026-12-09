@@ -8,6 +8,7 @@ use windows::core::{w, Result as WinResult};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -318,6 +319,10 @@ unsafe extern "system" fn wndproc(
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
+                // 后台窗口在区域外松键时可能收不到 WM_LBUTTONUP；以消息携带的按键状态取消残留按下。
+                if wparam.0 & MK_LBUTTON.0 as usize == 0 && input.pressed.take().is_some() {
+                    finish_drag(hwnd, input);
+                }
                 if let Some(drag) = input.drag.get() {
                     let mut cursor = POINT::default();
                     if GetCursorPos(&mut cursor).is_ok() {
@@ -557,16 +562,13 @@ pub(super) unsafe fn update_pointer(hwnd: HWND, input: &WindowInput) -> Option<C
     let mut cursor = POINT::default();
     let has_cursor =
         (locked || input.hovered.get() || dragging) && GetCursorPos(&mut cursor).is_ok();
-    if dragging || input.pressed.get().is_some() {
-        if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
-            // 非激活窗口失去鼠标捕获时，松键消息可能被其他窗口接收。
-            input.pressed.set(None);
-            finish_drag(hwnd, input);
-        } else if has_cursor {
-            if let Some(drag) = input.drag.get() {
-                update_drag(hwnd, input, drag, cursor);
-            }
-        }
+    if dragging {
+        poll_drag(
+            hwnd,
+            input,
+            has_cursor.then_some(cursor),
+            GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0,
+        );
     }
     let mut rect = RECT::default();
     let control = if has_cursor
@@ -593,12 +595,62 @@ pub(super) unsafe fn update_pointer(hwnd: HWND, input: &WindowInput) -> Option<C
     })
 }
 
+unsafe fn poll_drag(hwnd: HWND, input: &WindowInput, cursor: Option<POINT>, button_down: bool) {
+    // 异步按键状态可能先于 WM_LBUTTONUP 更新，只用于结束拖动，按钮由窗口消息完成或取消。
+    if let Some(drag) = input.drag.get() {
+        if !button_down {
+            finish_drag(hwnd, input);
+        } else if let Some(cursor) = cursor {
+            update_drag(hwnd, input, drag, cursor);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::UI::HiDpi::{
         SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
+
+    #[test]
+    fn button_release_survives_polling_before_queued_mouse_up() {
+        unsafe {
+            let input = WindowInput::default();
+            // 隐藏窗口仅接收测试消息，不显示窗口、不捕获或移动鼠标。
+            let window =
+                ViewWindow::create(&input, (100, 100, 1200, 300), &Settings::default()).unwrap();
+            input.hovered.set(true);
+            let mut bounds = RECT::default();
+            GetWindowRect(window.hwnd, &mut bounds).unwrap();
+            let scale = input.scale.get();
+            let width = (bounds.right - bounds.left) as f32 / scale;
+            for control in Control::ALL {
+                let x = (control_center(width, control) * scale).round() as i32;
+                let y = ((CONTROL_TOP + CONTROL_SIZE * 0.5) * scale).round() as i32;
+                input.pressed.set(Some(control));
+                poll_drag(window.hwnd, &input, None, false);
+                assert_eq!(input.pressed.get(), Some(control));
+                let point = LPARAM(((y << 16) | x) as isize);
+                SendMessageW(window.hwnd, WM_LBUTTONUP, None, Some(point));
+                assert_eq!(input.control.take(), Some(control));
+                SendMessageW(window.hwnd, WM_LBUTTONUP, None, Some(point));
+                assert_eq!(input.control.take(), None);
+            }
+
+            input.pressed.set(Some(Control::Close));
+            SendMessageW(window.hwnd, WM_LBUTTONUP, None, Some(LPARAM(0)));
+            assert_eq!(input.control.take(), None);
+            input.pressed.set(Some(Control::Close));
+            SendMessageW(window.hwnd, WM_MOUSEMOVE, None, Some(LPARAM(0)));
+            assert_eq!(input.pressed.get(), None);
+            for message in [WM_CANCELMODE, WM_CAPTURECHANGED] {
+                input.pressed.set(Some(Control::Close));
+                SendMessageW(window.hwnd, message, None, None);
+                assert_eq!(input.pressed.get(), None);
+            }
+        }
+    }
     #[test]
     fn controls_only_accept_points_inside_the_button_rectangles() {
         assert_eq!(hit_control(195.0, 20.0, 800.0), Some(Control::FontSmaller));

@@ -349,11 +349,6 @@ unsafe fn run(
             view.renderer.control_hover.deadline(),
             input.locked.get().then_some(now + UNLOCK_POLL_INTERVAL),
             input.drag.get().is_some().then_some(now + FRAME_INTERVAL),
-            input
-                .pressed
-                .get()
-                .is_some()
-                .then_some(now + UNLOCK_POLL_INTERVAL),
         ]
         .into_iter()
         .flatten()

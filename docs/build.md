@@ -41,6 +41,8 @@ pnpm typecheck
 
 前端状态与桥接回归：`node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs`。
 
+不干扰当前桌面操作的 Rust 回归可运行 `cargo test --bin auralis -- --skip native_window_mouse_messages_move_resize_and_close`，跳过需要捕获鼠标的拖动测试。队列重启恢复测试使用临时配置文件；按钮点击时序测试使用隐藏窗口和定向消息，不显示窗口、不捕获或移动鼠标。真实音频输出恢复测试默认忽略。
+
 真实应用回归使用独立标识 `com.auralis.app.regression`、临时 WebView profile 与测试下载/缓存目录，避免操作真实账号和曲库。以配置覆盖文件启动 `pnpm tauri dev --no-watch --config <override.json>`，并设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`、`AURALIS_DEBUG_IPC=1`、`WEBVIEW2_USER_DATA_FOLDER=<testRoot>/webview`。测试配置将 downloadPath/localMusicDirs 指向 `<testRoot>/music`、diskCacheDir 指向 `<testRoot>/cache`，首次启动建立授权。
 
 运行 `node scripts/tauri-migration-test.mjs`；设置 `AURALIS_BACKGROUND_MODE=suspend` 再运行可测挂起。`AURALIS_TEST_ROOT` 默认是临时目录中的 `auralis-migration-regression`。脚本验证界面、目录/命令权限、加密会话、进程内 API、音源解析与前后台播放；外部 API 检查需要网络。默认忽略的输出恢复测试可用 `cargo test --bin auralis recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。
