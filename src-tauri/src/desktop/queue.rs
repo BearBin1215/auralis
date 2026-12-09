@@ -15,6 +15,7 @@ use crate::{desktop, AppState};
 
 /// 单次切歌最多试几首（列表里可能有版权/需要解析音源的歌，取不到地址就跳过继续下一首）。
 const MAX_ATTEMPTS: usize = 5;
+const SAVED_QUEUE_KEY: &str = "playbackQueue";
 
 /// 队列快照：字段与渲染层 `queue:sync` 的 payload 一一对应。
 #[derive(Debug, Clone, Default)]
@@ -29,6 +30,8 @@ struct QueueSnapshot {
     is_fm: bool,
     /// 系统打开文件后，等待页面接管新曲目，拒绝旧页面尚未完成的队列同步。
     awaiting_open_sync: bool,
+    /// 已从磁盘恢复或接收过队列，空列表也应覆盖旧页面状态。
+    initialized: bool,
 }
 
 /// 后台播完一首后要做什么。
@@ -82,16 +85,75 @@ fn queue_state() -> &'static Mutex<QueueSnapshot> {
     QUEUE.get_or_init(|| Mutex::new(QueueSnapshot::default()))
 }
 
+/// 在创建主窗口前恢复队列；音频仍由页面按自动播放设置初始化。
+pub fn restore(app: &AppHandle) {
+    let config = app.state::<AppState>().config_copy();
+    if let Ok(mut slot) = queue_state().lock() {
+        *slot = load_saved_queue(&config);
+    }
+}
+
+fn load_saved_queue(config: &Value) -> QueueSnapshot {
+    config
+        .get(SAVED_QUEUE_KEY)
+        .filter(|saved| saved.get("songs").is_some_and(Value::is_array))
+        .map(parse_payload)
+        .unwrap_or_default()
+}
+
+fn saved_queue(queue: &QueueSnapshot) -> Value {
+    let songs: Vec<Value> = queue
+        .songs
+        .iter()
+        .map(|song| {
+            let mut song = song.clone();
+            let local_url = local_play_url(&song);
+            if let Some(fields) = song.as_object_mut() {
+                for key in [
+                    "lyric",
+                    "song",
+                    "backgroundColor",
+                    "primaryColor",
+                    "expiredAt",
+                ] {
+                    fields.remove(key);
+                }
+                // 在线地址在冷启动时重新解析，本地文件地址需要保留。
+                if local_url.is_none() {
+                    fields.remove("playMusicUrl");
+                }
+            }
+            song
+        })
+        .collect();
+    json!({
+        "songs": songs, "index": queue.index, "mode": queue.mode, "isFm": queue.is_fm,
+    })
+}
+
+/// 调用时持有队列锁，保证后台切歌和页面同步按同一顺序写盘。
+fn persist_queue(state: &AppState, queue: &QueueSnapshot) -> Result<(), String> {
+    let saved = saved_queue(queue);
+    if state.config_copy().get(SAVED_QUEUE_KEY) != Some(&saved) {
+        state.try_mutate_config(|config| config[SAVED_QUEUE_KEY] = saved)?;
+    }
+    Ok(())
+}
+
+fn persist_played_queue(app: &AppHandle, queue: &QueueSnapshot) {
+    if let Err(error) = persist_queue(&app.state::<AppState>(), queue) {
+        eprintln!("[queue] 保存播放队列失败: {error}");
+    }
+}
+
 /// 主窗口通过 `queue:sync` 同步队列。
 ///
 /// payload 形状：`{ songs: [...], index: number, level: string,
 /// mode?: number, isFm?: boolean }`。缺 `songs` 时按索引做轻量更新，沿用已有列表。
-pub fn handle_sync(payload: &Value) {
-    let Ok(mut slot) = queue_state().lock() else {
-        eprintln!("[queue] 队列锁异常");
-        return;
-    };
+pub fn handle_sync(app: &AppHandle, payload: &Value) -> Result<(), String> {
+    let mut slot = queue_state().lock().map_err(|_| "队列锁异常")?;
     apply_sync(&mut slot, payload);
+    persist_queue(&app.state::<AppState>(), &slot)
 }
 
 fn apply_sync(slot: &mut QueueSnapshot, payload: &Value) {
@@ -164,6 +226,7 @@ fn parse_payload(payload: &Value) -> QueueSnapshot {
         mode,
         is_fm,
         awaiting_open_sync: false,
+        initialized: true,
     }
 }
 
@@ -307,8 +370,9 @@ fn resolve_queue_song_url(song: &Value, app: &AppHandle, level: &str) -> Result<
     Err(last_error)
 }
 
-pub fn note_played(song: &Value) {
+pub fn note_played(app: &AppHandle, song: &Value) {
     if let Ok(mut queue) = queue_state().lock() {
+        queue.initialized = true;
         queue.awaiting_open_sync = false;
         if let Some(index) = queue
             .songs
@@ -321,6 +385,7 @@ pub fn note_played(song: &Value) {
             queue.songs = vec![song.clone()];
             queue.index = 0;
         }
+        persist_played_queue(app, &queue);
     }
 }
 
@@ -410,6 +475,7 @@ pub fn open_songs(app: &AppHandle, songs: Vec<Value>, generation: u64) -> Result
         *slot = QueueSnapshot {
             songs,
             awaiting_open_sync: true,
+            initialized: true,
             ..QueueSnapshot::default()
         };
     }
@@ -673,6 +739,7 @@ fn commit(app: AppHandle, index: usize, song: Value, counts_as_track_change: boo
         if let Some(entry) = slot.songs.get_mut(index) {
             *entry = song.clone();
         }
+        persist_played_queue(&app, &slot);
     }
     if counts_as_track_change {
         // 后台切到的歌补记进听歌历史（界面重建/下次启动时合并）。
@@ -746,6 +813,7 @@ pub fn snapshot(app: &AppHandle) -> Value {
             "index": slot.index,
             "mode": slot.mode,
             "isFm": slot.is_fm,
+            "initialized": slot.initialized,
             "playing": playing,
             "nowPlaying": now_playing,
         }),
@@ -761,6 +829,73 @@ pub fn snapshot(app: &AppHandle) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    #[test]
+    fn persisted_background_queue_restores_latest_track_and_mode() {
+        let path =
+            std::env::temp_dir().join(format!("auralis-queue-restart-{}.json", std::process::id()));
+        let state = AppState {
+            config: Mutex::new(json!({"set": {"autoPlay": false}})),
+            config_path: path.clone(),
+            seen_unknown: Mutex::default(),
+            now_playing: Mutex::default(),
+            playing: Mutex::new(false),
+            quitting: AtomicBool::new(false),
+            mini_mode: AtomicBool::new(false),
+            pre_mini: Mutex::default(),
+            last_window_save: Mutex::new(Instant::now()),
+            app_data_dir: String::new(),
+        };
+        let mut queue = parse_payload(&json!({
+            "songs": [
+                {"id": "a", "name": "A", "playMusicUrl": "local:///C:/Music/a.wav"},
+                {"id": "b", "name": "B", "playMusicUrl": "https://example.com/b",
+                 "expiredAt": 9999999999999u64, "lyric": {"large": true}, "enabledSources": ["custom"]}
+            ], "index": 0, "mode": 2
+        }));
+        persist_queue(&state, &queue).unwrap();
+        queue.index = advance(queue.index, queue.songs.len(), 1);
+        persist_queue(&state, &queue).unwrap();
+        // 页面仍停留在 A 时到达的轻量同步不能将磁盘上的 B 改回 A。
+        apply_sync(
+            &mut queue,
+            &json!({"index": 0, "currentSongId": "a", "mode": 2}),
+        );
+        persist_queue(&state, &queue).unwrap();
+        let read_saved =
+            || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+        let saved = read_saved();
+        let restored = load_saved_queue(&saved);
+        assert!(restored.initialized);
+        assert!(!restored.awaiting_open_sync);
+        assert_eq!(restored.songs[restored.index]["id"], "b");
+        assert_eq!(restored.mode, 2);
+        assert_eq!(restored.songs.len(), 2);
+        assert_eq!(
+            local_play_url(&restored.songs[0]).as_deref(),
+            Some("local:///C:/Music/a.wav")
+        );
+        assert!(restored.songs[1].get("playMusicUrl").is_none());
+        assert!(restored.songs[1].get("lyric").is_none());
+        assert_eq!(restored.songs[1]["enabledSources"], json!(["custom"]));
+        assert_eq!(saved["set"]["autoPlay"], false);
+
+        let fm = parse_payload(&json!({"songs": [{"id": "fm-next"}], "isFm": true}));
+        persist_queue(&state, &fm).unwrap();
+        let restored = load_saved_queue(&read_saved());
+        assert!(restored.is_fm);
+        assert_eq!(restored.songs[0]["id"], "fm-next");
+
+        persist_queue(&state, &parse_payload(&json!({"songs": []}))).unwrap();
+        let restored = load_saved_queue(&read_saved());
+        assert!(restored.initialized);
+        assert!(restored.songs.is_empty());
+        assert!(!load_saved_queue(&json!({})).initialized);
+        assert!(!load_saved_queue(&json!({"playbackQueue": {"songs": null}})).initialized);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn external_open_queue_survives_old_renderer_sync_until_new_song_is_adopted() {
@@ -788,9 +923,11 @@ mod tests {
 
     #[test]
     fn lightweight_sync_cannot_rewind_native_index_after_a_skip() {
-        handle_sync(&json!({"songs":[{"id":"a"},{"id":"b"}],"index":1}));
-        handle_sync(&json!({"index":0,"currentSongId":"a","mode":2}));
-        let snapshot = queue_state().lock().unwrap().clone();
+        let mut snapshot = parse_payload(&json!({"songs":[{"id":"a"},{"id":"b"}],"index":1}));
+        apply_sync(
+            &mut snapshot,
+            &json!({"index":0,"currentSongId":"a","mode":2}),
+        );
         assert_eq!(snapshot.index, 1);
         assert_eq!(snapshot.mode, 2);
         assert_eq!(snapshot.songs.len(), 2);

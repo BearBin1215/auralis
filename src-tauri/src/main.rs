@@ -571,7 +571,12 @@ async fn ipc_invoke(
             Value::Null
         }
         "queue:sync" => {
-            desktop::queue::handle_sync(ipc_util::at(&args, 0).unwrap_or(&Value::Null));
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                desktop::queue::handle_sync(&app, ipc_util::at(&args, 0).unwrap_or(&Value::Null))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
             Value::Null
         }
         "queue:state" => desktop::queue::snapshot(window.app_handle()),
@@ -918,6 +923,7 @@ fn main() {
                 app_data_dir,
             });
 
+            desktop::queue::restore(&handle);
             desktop::lyric::init(&handle);
 
             // 原生播放内核：独立音频线程，窗口隐藏/销毁都不影响播放。

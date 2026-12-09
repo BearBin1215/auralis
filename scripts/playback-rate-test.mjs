@@ -21,12 +21,13 @@ const compile = (path) =>
 const serviceCode = compile(servicePath);
 const storeCode = compile(storePath);
 
-function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHook } = {}) {
+function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHook, savedQueue, autoPlay = true } = {}) {
   let now = 1000;
   let nextTimer = 0;
   const timers = new Map();
   const calls = [];
   const storage = new Map();
+  const playlist = { playList: [], playListIndex: 0, playMode: 0 };
   let kernelListener;
   let resumeFailure = false;
   const song = {
@@ -77,13 +78,13 @@ function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHo
       preloadService: { consume: () => ({ state: () => 'loaded', duration: () => 120 }) }
     },
     '@/services/SongSourceConfigManager': { SongSourceConfigManager: { clearTriedSources() {} } },
-    '@/utils': {},
-    '@/utils/linearColor': {},
+    '@/utils': { getImgUrl: (url) => url },
+    '@/utils/linearColor': { getImageLinearBackground: async () => ({ backgroundColor: '#000', primaryColor: '#fff' }) },
     '@/utils/playerUtils': { isLocalPlaybackUrl: (url) => url?.startsWith('local://') },
     './playHistory': { usePlayHistoryStore: () => ({ addMusic() {} }) },
-    './settings': { useSettingsStore: () => ({ setData: { autoPlay: true } }) },
+    './settings': { useSettingsStore: () => ({ setData: { autoPlay } }) },
     './queueMirror': { flushQueueMirror: async () => {} },
-    './playlist': { usePlaylistStore: () => ({ playList: [] }) }
+    './playlist': { usePlaylistStore: () => playlist }
   };
   const sandbox = {
     console: { log() {}, warn() {}, error() {} },
@@ -98,7 +99,7 @@ function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHo
       removeItem: (key) => storage.delete(key)
     },
     window: {
-      __AURALIS_BOOTSTRAP__: { audio, nowPlaying: kernelRate === undefined ? null : song },
+      __AURALIS_BOOTSTRAP__: { audio, nowPlaying: kernelRate === undefined ? null : song, queue: savedQueue },
       addEventListener() {}, dispatchEvent() {},
       electron: { ipcRenderer: { send() {} } }
     },
@@ -142,8 +143,41 @@ function setup({ kernelRate, savedRate = 1, paused = false, loadLyrics, invokeHo
     Object.assign(audio, event);
     kernelListener({ payload: event });
   };
-  return { audioService, store, calls, advance, sendKernel, failResume: () => { resumeFailure = true; } };
+  return { audioService, store, playlist, calls, advance, sendKernel, failResume: () => { resumeFailure = true; } };
 }
+
+for (const autoPlay of [false, true]) {
+  test(`冷启动优先恢复原生保存的 B 和完整队列，自动播放=${autoPlay}`, async () => {
+    const savedQueue = {
+      songs: [
+        { id: 1, name: 'A', playMusicUrl: 'local:///a.wav' },
+        { id: 2, name: 'B', playMusicUrl: 'local:///b.wav' }
+      ], index: 1, mode: 2, isFm: false, initialized: true
+    };
+    const { store, playlist, calls } = setup({ savedQueue, autoPlay });
+    assert.equal(store.playMusic.id, 1, '模拟仍然保存 A 的前端存储');
+    await store.initializePlayState();
+    assert.equal(store.playMusic.id, 2);
+    assert.equal(playlist.playListIndex, 1);
+    assert.equal(playlist.playMode, 2);
+    assert.deepEqual(playlist.playList.map((song) => song.id), [1, 2]);
+    const plays = calls.filter(({ command }) => command === 'audio_play');
+    assert.equal(plays.length, 1);
+    assert.equal(plays[0].args.track.id, 2);
+    assert.equal(plays[0].args.options.paused, !autoPlay);
+  });
+}
+
+test('原生保存的空队列不恢复前端旧歌和旧列表', async () => {
+  const { store, playlist, calls } = setup({
+    savedQueue: { songs: [], index: 0, mode: 0, isFm: false, initialized: true }
+  });
+  playlist.playList = [store.playMusic];
+  await store.initializePlayState();
+  assert.equal(store.playMusic.id, undefined);
+  assert.equal(playlist.playList.length, 0);
+  assert.equal(calls.filter(({ command }) => command === 'audio_play').length, 0);
+});
 
 test('恢复歌词请求完成前已切歌，不覆盖新歌歌词', async () => {
   let finishLoading;

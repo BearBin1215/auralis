@@ -162,8 +162,8 @@ const reconcileRenderer = (resume = false): Promise<void> => {
       if (snapshot.sleepTimer) sleepTimer.applyKernelSleepTimer(snapshot.sleepTimer);
       else await sleepTimer.syncKernelSleepTimer();
       const resuming = resume || !first || !!snapshot.nowPlaying;
-      if (!resuming && !snapshot.audio.url && snapshot.queue.songs.length === 0) {
-        // AURALIS-PATCH: 恢复上次曲目前先同步列表，避免 audio_play 在空队列中只写入当前一首。
+      if (!resuming && !snapshot.audio.url && !snapshot.queue.initialized && snapshot.queue.songs.length === 0) {
+        // AURALIS-PATCH: 首次迁移页面保存的状态时先同步列表，避免 audio_play 在空队列中只写入当前一首。
         await syncSavedQueue();
       }
       await playerCoreStore.initializePlayState(resuming);

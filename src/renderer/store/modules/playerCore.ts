@@ -621,7 +621,7 @@ export const usePlayerCoreStore = defineStore(
      * 初始化播放状态
      *
      * 两种场景：
-     * - 冷启动：按持久化的 playMusic 重新解析播放地址并播放（原逻辑）。
+     * - 冷启动：优先恢复原生持久化的队列和索引；旧版本尚无原生记录时采用页面保存的曲目。
      * - 界面重建（后台策略销毁过）：Rust 内核可能已经播到别的歌，初始化脚本里的
      *   `__AURALIS_BOOTSTRAP__.queue` / `audio` / `nowPlaying` 才是真相。此时以 Rust 的队列
      *   索引为准恢复，并直接接管仍在播放的内核（不重新 audio_play），避免把后台切到的歌顶掉。
@@ -675,6 +675,20 @@ export const usePlayerCoreStore = defineStore(
         } catch (error) {
           console.warn('按 Rust 队列恢复播放列表失败:', error);
         }
+      }
+      // AURALIS-PATCH: 原生持久化的空队列也具有优先级，不能恢复 localStorage 中的旧曲目。
+      if (queueSnapshot.initialized && queueSongs.length === 0 && !hasKernelTrack && !kernelSong) {
+        const { usePlaylistStore } = await import('./playlist');
+        const playlistStore = usePlaylistStore();
+        playlistStore.playList = [];
+        playlistStore.playListIndex = 0;
+        playlistStore.playMode = queueSnapshot.mode ?? 0;
+        isFmPlaying.value = queueSnapshot.isFm === true;
+        playMusic.value = {} as SongResult;
+        playMusicUrl.value = '';
+        audioService.adoptSnapshot(kernelAudio, playMusic.value);
+        setIsPlay(false);
+        return;
       }
 
       // 内核正在放的这首就是要恢复的目标：绕过 handlePlayMusic，直接接管内核。

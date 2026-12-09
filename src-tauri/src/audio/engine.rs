@@ -1185,7 +1185,7 @@ pub async fn audio_play(
         }
         let info = engine.play_configured(&url, start_secs.unwrap_or(0.0), options)?;
         if let Some(track) = track {
-            crate::desktop::queue::note_played(&track);
+            crate::desktop::queue::note_played(&app, &track);
             let state = app.state::<crate::AppState>();
             if let Ok(mut slot) = state.now_playing.lock() {
                 *slot = Some(track);

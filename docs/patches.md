@@ -43,7 +43,7 @@
 - `store/modules/sleepTimer.ts`：用户修改定时时通过 `sleep-timer:sync` 提交，Rust 统一执行到期暂停与曲数递减，通过 `sleep-timer:state` 同步结果；恢复窗口读取原生状态，避免重新启用已完成的定时器。
 - `services/favoriteMirror.ts`（新增）：收藏集合同步给 Rust；界面重建时取回后台收藏变更。
 - `services/backgroundHistory.ts`（新增）：把后台切歌期间记下的歌曲合并进本地听歌历史。
-- `App.vue`：启动或恢复时先暂停镜像与界面操作，通过 `renderer:state` / `renderer:ready` 接管最新播放快照，合并后台收藏与播放记录，再恢复同步。冷启动时如果原生队列为空，先同步保存的播放列表，再恢复上次播放的曲目；将旧 localStorage 中的桌面歌词设置、字号与校正记录一次性迁入原生配置。
+- `App.vue`、`store/modules/playerCore.ts`：启动或恢复时先暂停镜像与界面操作，通过 `renderer:state` / `renderer:ready` 接管最新播放快照，合并后台收藏与播放记录，再恢复同步。冷启动优先采用原生持久化的队列和索引，按自动播放设置加载当前曲目；只有原生尚未初始化队列时才同步页面保存的列表，已保存的空队列不会重新加载页面旧曲目。将旧 localStorage 中的桌面歌词设置、字号与校正记录一次性迁入原生配置。
 - `store/modules/playerCore.ts`：`isFmPlaying` 加入持久化，界面重建后后台仍能识别正在播放私人 FM。
 - `store/modules/settings.ts`：初始化不回写整份配置，保存时串行提交变化字段，防止旧回复覆盖新修改；Rust 确认写盘后返回并广播结果，曲库目录由原生维护。
 
