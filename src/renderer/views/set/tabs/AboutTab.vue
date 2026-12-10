@@ -3,25 +3,23 @@
     <setting-item :title="t('settings.about.version')">
       <template #description>
         <div class="flex flex-wrap items-center gap-2">
-          <span>{{ updateInfo.currentVersion }}</span>
-          <n-tag v-if="updateInfo.hasUpdate" type="success">
-            {{ t('settings.about.hasUpdate') }} {{ updateInfo.latestVersion }}
-          </n-tag>
+          <span>{{ currentVersion }}</span>
+          <span v-if="hasUpdate" class="text-primary">
+            {{ t('settings.about.hasUpdate') }} {{ availableVersion }}
+          </span>
         </div>
-        <div v-if="hasManualUpdateFallback" class="mt-2 text-xs text-amber-600">
+        <div v-if="hasUpdateError" class="mt-2 text-xs text-amber-600">
           <i class="ri-information-line mr-1"></i>
           {{ appUpdateState.errorMessage || t('settings.about.messages.checkError') }}
         </div>
-        <div class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-          {{ t('settings.about.upstreamVersion') }}
-        </div>
       </template>
       <template #action>
-        <div class="flex items-center gap-2 flex-wrap">
+        <!-- 浏览器预览没有更新源，不显示检查与更新入口 -->
+        <div v-if="isElectron" class="flex items-center gap-2 flex-wrap">
           <s-btn :loading="checking" @click="checkForUpdates(true)">
             {{ checking ? t('settings.about.checking') : t('settings.about.checkUpdate') }}
           </s-btn>
-          <s-btn v-if="updateInfo.hasUpdate" variant="primary" @click="openReleasePage">
+          <s-btn v-if="hasUpdate" variant="primary" @click="openReleasePage">
             {{ t('settings.about.gotoUpdate') }}
           </s-btn>
         </div>
@@ -29,136 +27,122 @@
     </setting-item>
 
     <setting-item
-      :title="t('settings.about.relationTitle')"
-      :description="t('settings.about.relationDesc')"
-    />
-
-    <setting-item
-      :title="t('settings.about.licenseTitle')"
-      :description="t('settings.about.licenseDesc')"
-    />
-
-    <setting-item
-      :title="t('settings.about.upstreamTitle')"
-      :description="t('settings.about.upstreamDesc')"
+      :title="t('settings.about.repoTitle')"
+      :description="t('settings.about.repoDesc')"
       clickable
-      @click="openUpstream"
+      @click="openRepo"
     >
-      <s-btn @click.stop="openUpstream">
-        <i class="ri-github-line mr-1"></i>{{ t('settings.about.gotoUpstream') }}
+      <s-btn @click.stop="openRepo">
+        <i class="ri-github-line mr-1"></i>{{ t('settings.about.gotoRepo') }}
       </s-btn>
+    </setting-item>
+
+    <setting-item :title="t('settings.about.licenseTitle')">
+      <template #description>
+        <span>{{ t('settings.about.licenseDesc') }}</span>
+        <button
+          class="ml-1 underline underline-offset-2 transition-colors hover:text-primary"
+          @click.stop="openUpstream"
+        >
+          {{ t('settings.about.upstreamRepo') }}
+        </button>
+      </template>
     </setting-item>
   </setting-section>
 </template>
 
 <script setup lang="ts">
-import { computed, inject, ref } from 'vue';
+import { computed, inject, onMounted, onUnmounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { useSettingsStore } from '@/store/modules/settings';
 import { isElectron } from '@/utils';
-import { checkUpdate, UpdateResult } from '@/utils/update';
 
 import config from '../../../../../package.json';
-import { APP_UPDATE_STATUS, hasAvailableAppUpdate } from '../../../../shared/appUpdate';
-import { SETTINGS_DATA_KEY, SETTINGS_MESSAGE_KEY } from '../keys';
+import { APP_UPDATE_STATUS, type AppUpdateState } from '../../../../shared/appUpdate';
+import { SETTINGS_MESSAGE_KEY } from '../keys';
 import SBtn from '../SBtn.vue';
 import SettingItem from '../SettingItem.vue';
 import SettingSection from '../SettingSection.vue';
 
 const { t } = useI18n();
 const settingsStore = useSettingsStore();
-const setData = inject(SETTINGS_DATA_KEY)!;
 const message = inject(SETTINGS_MESSAGE_KEY)!;
 
-const checking = ref(false);
-const webUpdateInfo = ref<UpdateResult>({
-  hasUpdate: false,
-  latestVersion: '',
-  currentVersion: config.version,
-  releaseInfo: null
-});
+// AURALIS-PATCH: 关于页只保留版本、本仓库与许可证三项，出处链接指向本仓库与上游仓库
+// （上游基线见 docs/patches.md）；更新检查改为进入本页时触发，结果以文字呈现，不再弹窗。
+const REPO_URL = 'https://github.com/BearBin1215/auralis';
+const UPSTREAM_REPO_URL = 'https://github.com/algerkong/AlgerMusicPlayer';
 
 const appUpdateState = computed(() => settingsStore.appUpdateState);
-const hasAppUpdate = computed(() => hasAvailableAppUpdate(appUpdateState.value));
-const hasManualUpdateFallback = computed(
-  () => isElectron && appUpdateState.value.status === APP_UPDATE_STATUS.error
-);
+const currentVersion = computed(() => appUpdateState.value.currentVersion || config.version);
+const availableVersion = computed(() => appUpdateState.value.availableVersion ?? '');
+const hasUpdate = computed(() => appUpdateState.value.status === APP_UPDATE_STATUS.available);
+const checking = computed(() => appUpdateState.value.status === APP_UPDATE_STATUS.checking);
+const hasUpdateError = computed(() => appUpdateState.value.status === APP_UPDATE_STATUS.error);
 
-const updateInfo = computed<UpdateResult>(() => {
-  if (!isElectron) {
-    return webUpdateInfo.value;
+// 检查结论由 Rust 侧通过 `app-update:state` 事件回推，只有手动点击才给消息提示。
+let manualFeedbackPending = false;
+
+const applyAppUpdateState = (state: AppUpdateState) => {
+  settingsStore.setAppUpdateState(state);
+
+  if (!manualFeedbackPending) return;
+  if (state.status === APP_UPDATE_STATUS.idle || state.status === APP_UPDATE_STATUS.checking) {
+    return;
   }
 
-  return {
-    hasUpdate: hasAppUpdate.value,
-    latestVersion: appUpdateState.value.availableVersion ?? '',
-    currentVersion: appUpdateState.value.currentVersion || config.version,
-    releaseInfo: appUpdateState.value.availableVersion
-      ? {
-          tag_name: appUpdateState.value.availableVersion,
-          body: appUpdateState.value.releaseNotes,
-          html_url: appUpdateState.value.releasePageUrl,
-          assets: []
-        }
-      : null
-  };
-});
+  manualFeedbackPending = false;
+  if (state.status === APP_UPDATE_STATUS.notAvailable) {
+    message.success(t('settings.about.latest'));
+  } else if (state.status === APP_UPDATE_STATUS.error) {
+    message.error(state.errorMessage || t('settings.about.messages.checkError'));
+  }
+};
 
 const checkForUpdates = async (isClick = false) => {
-  checking.value = true;
+  manualFeedbackPending = isClick;
   try {
-    if (isElectron) {
-      const result = await window.api.checkAppUpdate(isClick);
-      settingsStore.setAppUpdateState(result);
-
-      if (hasAvailableAppUpdate(result)) {
-        if (isClick) {
-          settingsStore.setShowUpdateModal(true);
-        }
-      } else if (result.status === APP_UPDATE_STATUS.notAvailable && isClick) {
-        message.success(t('settings.about.latest'));
-      } else if (result.status === APP_UPDATE_STATUS.error && isClick) {
-        message.error(result.errorMessage || t('settings.about.messages.checkError'));
-      }
-
-      return;
-    }
-
-    const result = await checkUpdate(config.version);
-    if (result) {
-      webUpdateInfo.value = result;
-      if (!result.hasUpdate && isClick) {
-        message.success(t('settings.about.latest'));
-      }
-    } else if (isClick) {
-      message.success(t('settings.about.latest'));
-    }
+    applyAppUpdateState(await window.api.checkAppUpdate(isClick));
   } catch (error) {
+    manualFeedbackPending = false;
     console.error('检查更新失败:', error);
     if (isClick) {
       message.error(t('settings.about.messages.checkError'));
     }
-  } finally {
-    checking.value = false;
   }
 };
 
 const openReleasePage = () => {
-  if (isElectron) {
-    settingsStore.setShowUpdateModal(true);
-    return;
+  void window.api.openAppUpdatePage();
+};
+
+const openRepo = () => {
+  window.open(REPO_URL);
+};
+
+const openUpstream = () => {
+  window.open(UPSTREAM_REPO_URL);
+};
+
+onMounted(async () => {
+  if (!isElectron) return;
+
+  window.api.removeAppUpdateListeners();
+  window.api.onAppUpdateState(applyAppUpdateState);
+
+  try {
+    applyAppUpdateState(await window.api.getAppUpdateState());
+  } catch (error) {
+    console.error('读取更新状态失败:', error);
   }
 
-  window.open(updateInfo.value.releaseInfo?.html_url || setData.value.authorUrl);
-};
+  await checkForUpdates();
+});
 
-
-
-// AURALIS-PATCH: 只保留上游项目的出处链接（MIT 归属），不再提供「官网下载/点个 star」这类推广入口。
-const openUpstream = () => {
-  window.open(setData.value.authorUrl);
-};
-
-defineExpose({ checkForUpdates });
+onUnmounted(() => {
+  if (isElectron) {
+    window.api.removeAppUpdateListeners();
+  }
+});
 </script>

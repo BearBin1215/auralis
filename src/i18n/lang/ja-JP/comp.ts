@@ -33,35 +33,6 @@ export default {
     getPlaylistFailed: 'プレイリストの取得に失敗しました',
     inputPlaylistName: 'プレイリスト名を入力してください'
   },
-  update: {
-    title: '新しいバージョンが見つかりました',
-    currentVersion: '現在のバージョン',
-    cancel: '後で更新',
-    checking: '更新を確認中...',
-    prepareDownload: 'ダウンロード準備中...',
-    downloading: 'ダウンロード中...',
-    readyToInstall: '更新パッケージのダウンロードが完了しました。今すぐインストールできます',
-    nowUpdate: '今すぐ更新',
-    downloadFailed: 'ダウンロードに失敗しました。再試行するか手動でダウンロードしてください',
-    startFailed: 'ダウンロードの開始に失敗しました。再試行するか手動でダウンロードしてください',
-    autoUpdateFailed: '自動更新に失敗しました',
-    openOfficialSite: '公式サイトから更新',
-    manualFallbackHint:
-      '自動更新に失敗した場合は、公式リリースページから最新版をダウンロードできます。',
-    noDownloadUrl:
-      '現在のシステムに適したインストールパッケージが見つかりません。手動でダウンロードしてください',
-    installConfirmTitle: '更新をインストール',
-    installConfirmContent: 'アプリを閉じて更新をインストールしますか？',
-    manualInstallTip:
-      'アプリを閉じた後にインストーラーが正常に起動しない場合は、ダウンロードフォルダでファイルを見つけて手動で開いてください。',
-    yesInstall: '今すぐインストール',
-    noThanks: '後でインストール',
-    fileLocation: 'ファイルの場所',
-    copy: 'パスをコピー',
-    copySuccess: 'パスをクリップボードにコピーしました',
-    copyFailed: 'コピーに失敗しました',
-    backgroundDownload: 'バックグラウンドダウンロード'
-  },
   disclaimer: {
     title: '使用上の注意',
     warning:

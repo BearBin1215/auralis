@@ -196,8 +196,7 @@
           <div class="menu-sep" />
           <div class="menu-row">
             <i class="ri-github-fill" /><span>{{ t('comp.searchBar.currentVersion') }}</span>
-            <span class="ver-chip ml-auto">{{ updateInfo.currentVersion }}</span>
-            <n-tag v-if="updateInfo.hasUpdate" type="success" size="small" class="ml-1">New</n-tag>
+            <span class="ver-chip ml-auto">{{ config.version }}</span>
           </div>
         </div>
       </div>
@@ -225,7 +224,6 @@ import { useSearchStore } from '@/store/modules/search';
 import { useSettingsStore } from '@/store/modules/settings';
 import { useUserStore } from '@/store/modules/user';
 import { getImgUrl, isElectron } from '@/utils';
-import { UpdateResult } from '@/utils/update';
 
 import config from '../../../../package.json';
 
@@ -465,13 +463,6 @@ const selectItem = (key: string) => {
       break;
   }
 };
-
-const updateInfo = ref<UpdateResult>({
-  hasUpdate: false,
-  latestVersion: '',
-  currentVersion: config.version,
-  releaseInfo: null
-});
 
 onMounted(() => {
   loadHotSearch();

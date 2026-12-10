@@ -273,17 +273,14 @@ export default {
     latest: '当前已是最新版本',
     hasUpdate: '发现新版本',
     gotoUpdate: '前往更新',
-    // AURALIS-PATCH: 明确写清本版本与上游的关系（原版只有作者署名，看不出这是重写版）
-    upstreamVersion: '界面与业务逻辑来自上游 AlgerMusicPlayer v5.1.0（本版本非上游官方发布）',
-    relationTitle: '与上游的关系',
-    relationDesc:
-      'Auralis 是 AlgerMusicPlayer 的第三方 Tauri 2 重写版，不是上游官方版本：界面与业务逻辑取自上游 v5.1.0，播放内核、桌面外壳与下载/曲库等后端能力用 Rust 重写。',
+    // AURALIS-PATCH: 关于页精简为版本、本仓库与许可证三项，出处只保留一处上游链接
+    repoTitle: '本仓库',
+    repoDesc: 'BearBin1215 / auralis',
+    gotoRepo: '前往本仓库',
     licenseTitle: '许可证',
     licenseDesc:
-      'MIT。界面与业务逻辑的版权归上游作者 algerkong，本项目新增代码同样按 MIT 发布，详见安装目录里的 LICENSE 与 NOTICE.md。',
-    upstreamTitle: '上游项目',
-    upstreamDesc: 'algerkong / AlgerMusicPlayer（MIT）',
-    gotoUpstream: '前往上游仓库',
+      'MIT。界面与业务逻辑取自上游 v5.1.0 并保留其版权；本项目新增代码同样按 MIT 发布，详见安装目录里的 LICENSE 与 NOTICE.md。',
+    upstreamRepo: 'algerkong/AlgerMusicPlayer',
     messages: {
       checkError: '检查更新失败，请稍后重试'
     }

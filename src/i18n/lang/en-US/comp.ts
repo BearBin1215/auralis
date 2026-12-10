@@ -33,35 +33,6 @@ export default {
     getPlaylistFailed: 'Get playlist failed',
     inputPlaylistName: 'Please enter the playlist name'
   },
-  update: {
-    title: 'New version found',
-    currentVersion: 'Current version',
-    cancel: 'Do not update',
-    checking: 'Checking for updates...',
-    prepareDownload: 'Preparing to download...',
-    downloading: 'Downloading...',
-    readyToInstall: 'The update package is ready to install',
-    nowUpdate: 'Update now',
-    downloadFailed: 'Download failed, please try again or download manually',
-    startFailed: 'Start download failed, please try again or download manually',
-    autoUpdateFailed: 'Automatic update failed',
-    openOfficialSite: 'Open official download page',
-    manualFallbackHint:
-      'If automatic update fails, you can download the latest version from the official release page.',
-    noDownloadUrl:
-      'No suitable installation package found for the current system, please download manually',
-    installConfirmTitle: 'Install Update',
-    installConfirmContent: 'Do you want to close the application and install the update?',
-    manualInstallTip:
-      'If the installer does not open automatically after closing the application, please find the file in your download folder and open it manually.',
-    yesInstall: 'Install Now',
-    noThanks: 'Later',
-    fileLocation: 'File Location',
-    copy: 'Copy Path',
-    copySuccess: 'Path copied to clipboard',
-    copyFailed: 'Copy failed',
-    backgroundDownload: 'Background Download'
-  },
   disclaimer: {
     title: 'Terms of Use',
     warning:

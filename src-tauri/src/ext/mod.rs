@@ -64,11 +64,8 @@ pub fn handle_invoke(
         "import-music-source-plugin" => plugins::handle_import_music_source_plugin(app, state),
         "fetch-music-source-plugin" => plugins::handle_fetch_music_source_plugin(state, args),
 
-        // 自动更新。注意 main.rs 里 `app-update:get-state` 有硬编码分支，
-        // 这里的分支目前走不到，保留是为了 lead 删掉硬编码后立刻可用。
+        // 自动更新。
         "app-update:check" => update::handle_check(app, state, args),
-        "app-update:download" => update::handle_download(app, state),
-        "app-update:quit-and-install" => update::handle_quit_and_install(app),
         "app-update:open-release-page" => update::handle_open_release_page(),
         "app-update:get-state" => update::handle_get_state(),
 

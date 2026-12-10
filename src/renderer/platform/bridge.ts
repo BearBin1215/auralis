@@ -293,8 +293,6 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
     getSearchSuggestions: (keyword) => invokeChannel('get-search-suggestions', keyword),
     getAppUpdateState: () => invokeChannel('app-update:get-state'),
     checkAppUpdate: (manual) => invokeChannel('app-update:check', manual === true),
-    downloadAppUpdate: () => invokeChannel('app-update:download'),
-    installAppUpdate: () => invokeChannel('app-update:quit-and-install'),
     openAppUpdatePage: () => invokeChannel('app-update:open-release-page'),
     onAppUpdateState: (cb) => onChannel('app-update:state', (_e, v) => cb(v)),
     removeAppUpdateListeners: () => removeAllChannelListeners('app-update:state'),

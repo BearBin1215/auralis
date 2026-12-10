@@ -106,7 +106,7 @@ git push origin main --tags
 
 - 应用内更新：默认指向 `BearBin1215/auralis`（`src-tauri/src/ext/update.rs` 的 `DEFAULT_REPO`），发 Release 后「检查更新」即可用。需要临时指向别的仓库时，在 `%APPDATA%\com.auralis.app\config.json` 的 `set.appUpdateRepo` 填 `owner/repo`，重启生效；没有对应的界面入口。
 
-  检查走未认证的 GitHub API，按 IP 限流；仓库若设为私有，接口返回 404，检查更新会直接失败。只能下载安装包，安装需手动运行。
+  检查走未认证的 GitHub API，按 IP 限流；仓库若设为私有，接口返回 404，检查更新会直接失败。检查到新版本后只在关于页显示版本号，安装包需自行到发布页下载安装。
 - 升级：直接覆盖安装，配置在 `%APPDATA%\com.auralis.app\` 不会丢。应用标识已改为 `com.auralis.app`，从 0.1.5 及更早版本升级不会迁移旧目录，需要重新设置并重新登录。
 - 回滚：保留上一版安装包，卸载当前版本后装回。
 - 出问题先看 `%APPDATA%\com.auralis.app\` 的配置与日志，再确认是否属于 README「已知限制」中列出的问题。

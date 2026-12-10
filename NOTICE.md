@@ -54,7 +54,7 @@
 | --- | --- | --- |
 | Vue 3.5、vue-router 4、pinia 3、pinia-plugin-persistedstate 4、@vueuse/core 11、vue-i18n 11 | 界面框架与状态管理 | MIT |
 | naive-ui 2.43 | 组件库 | MIT |
-| axios、lodash、marked、tinycolor2、crypto-js、jsencrypt、pinyin-match、animate.css | 网络、工具函数、Markdown、颜色、加密、搜索匹配、动画 | MIT |
+| axios、lodash、tinycolor2、crypto-js、jsencrypt、pinyin-match、animate.css | 网络、工具函数、颜色、加密、搜索匹配、动画 | MIT |
 | remixicon 4.7 | 图标字体 | Apache-2.0 |
 | @tauri-apps/api 2 | 前端调用 Tauri 命令 | Apache-2.0 OR MIT |
 

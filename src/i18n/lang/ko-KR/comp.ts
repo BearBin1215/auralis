@@ -33,34 +33,6 @@ export default {
     getPlaylistFailed: '플레이리스트 가져오기 실패',
     inputPlaylistName: '플레이리스트 이름을 입력해주세요'
   },
-  update: {
-    title: '새 버전 발견',
-    currentVersion: '현재 버전',
-    cancel: '나중에 업데이트',
-    checking: '업데이트 확인 중...',
-    prepareDownload: '다운로드 준비 중...',
-    downloading: '다운로드 중...',
-    readyToInstall: '업데이트 패키지 다운로드가 완료되었습니다. 지금 설치할 수 있습니다',
-    nowUpdate: '지금 업데이트',
-    downloadFailed: '다운로드 실패, 다시 시도하거나 수동으로 다운로드해주세요',
-    startFailed: '다운로드 시작 실패, 다시 시도하거나 수동으로 다운로드해주세요',
-    autoUpdateFailed: '자동 업데이트에 실패했습니다',
-    openOfficialSite: '공식 페이지에서 업데이트',
-    manualFallbackHint:
-      '자동 업데이트에 실패하면 공식 릴리스 페이지에서 최신 버전을 다운로드할 수 있습니다.',
-    noDownloadUrl: '현재 시스템에 적합한 설치 패키지를 찾을 수 없습니다. 수동으로 다운로드해주세요',
-    installConfirmTitle: '업데이트 설치',
-    installConfirmContent: '앱을 닫고 업데이트를 설치하시겠습니까?',
-    manualInstallTip:
-      '앱을 닫은 후 설치 프로그램이 정상적으로 나타나지 않으면 다운로드 폴더에서 파일을 찾아 수동으로 열어주세요.',
-    yesInstall: '지금 설치',
-    noThanks: '나중에 설치',
-    fileLocation: '파일 위치',
-    copy: '경로 복사',
-    copySuccess: '경로가 클립보드에 복사됨',
-    copyFailed: '복사 실패',
-    backgroundDownload: '백그라운드 다운로드'
-  },
   disclaimer: {
     title: '이용 안내',
     warning:

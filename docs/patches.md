@@ -29,8 +29,8 @@
 ### 1. 去品牌化与推广清理
 
 - 删除上游的推广/捐赠内容：欢迎下载页（`TrafficWarningDrawer`）、捐赠弹层（`DisclaimerModal` 里的捐赠/二维码流程）、捐赠列表、安装 App/移动端更新弹窗、设置里的「捐赠支持」页、支付宝/微信/公众号图片。
-- `TitleBar` / `index.html` / `playerCore` 的标题、`AboutTab` 文案改成 Auralis；关于页写清与上游的关系、许可与出处。
-- 搜索栏去掉「喝咖啡」与 GitHub 捐赠按钮、去掉上游更新检查跳转；`index.html` 去掉 SEO 与作者元数据。
+- `TitleBar` / `index.html` / `playerCore` 的标题、`AboutTab` 文案改成 Auralis；关于页只保留版本、本仓库与许可证三项，出处链接指向本仓库与上游仓库。
+- 搜索栏去掉「喝咖啡」与 GitHub 捐赠按钮、去掉上游更新检查跳转与版本号旁的 New 标记；`index.html` 去掉 SEO 与作者元数据。
 - i18n 删除 `donation` 命名空间与已移除功能的文案（`installApp`、收付款、咖啡等）。
 
 ### 2. 播放适配
@@ -50,19 +50,19 @@
 ### 3. 桌面与窗口
 
 - `layout/components/TitleBar.vue`：无边框窗口的拖拽与窗口按钮走 Tauri 命令。
-- 迷你模式、登录窗、快捷键设置、更新检查等界面能力改为调用 Tauri 命令（`utils/update.ts` 走 `app-update:*` 通道）。
+- 迷你模式、登录窗、快捷键设置、更新检查等界面能力改为调用 Tauri 命令（关于页走 `app-update:check` / `app-update:open-release-page` 通道）。
 - `shared/shortcuts.ts`、`components/settings/ShortcutSettings.vue`、`utils/appShortcuts.ts`：添加桌面歌词开关动作，默认全局 `Ctrl+Alt+D`；应用内模式调用同一原生开关通道。原生歌词窗提供锁定、置顶、拖动、缩放和托盘解锁。
 - 删除 `views/lyric/index.vue`、`ThemeColorPanel.vue`、歌词路由及专用 WebView IPC/权限；颜色选择使用 Win32 对话框。主窗口仅在歌词解析完成、窗口就绪或播放接管后提交歌词文本，进度由 Rust 内核直接提供。
 - `components/player/PlayBar.vue` 根据原生歌词窗的实际状态标记开关。主窗口接管播放后重新读取歌词窗状态，原生歌词窗打开时可从播放栏关闭。
-- `views/set/tabs/AboutTab.vue`、`ServerSetting.vue`：外链统一走系统浏览器，不再用 `window.open`。
+- `views/set/tabs/AboutTab.vue`、`ServerSetting.vue`：外链交给系统浏览器打开（`window.open` 由兼容层接管后转 `open-external`）。
 
 ### 4. 界面行为与性能
 
 - `layout/components/SearchBar.vue`：展开动画改 `flex-grow` 插值；搜索类型下拉从悬停改点击，避免误触。
 - `views/login/index.vue`：去掉 `animate.css` 双层动画，切 tab 改成 0.16s CSS 过渡。
 - `views/download/DownloadPage.vue`：已下载列表分批渲染（首屏 60 条，滚动或按钮每批 +60），动画延迟 clamp。
-- `components/common/UpdateModal.vue`：release notes 先过白名单净化再渲染（不新增依赖）。
-- 全局：`v-html` 只保留在净化后的更新说明里，歌名/歌手简介一律文本插值。
+- 删除 `components/common/UpdateModal.vue` 与 `sanitizeHtml.ts`：更新提醒不再弹窗，改为进入关于页时检查并以文字提示新版本，「前往更新」用系统浏览器打开发布页；随之移除弹窗状态、`comp.update` 文案、桥接层的下载/安装接口，以及 Rust 侧 `app-update:download` / `app-update:quit-and-install` 下载链路与共享状态里的下载字段。浏览器预览没有更新源，`utils/update.ts` 一并删除。
+- 全局：不再使用 `v-html`，歌名/歌手简介一律文本插值。
 
 ### 5. Tauri 兼容层
 

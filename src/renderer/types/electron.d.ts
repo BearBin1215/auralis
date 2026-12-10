@@ -58,8 +58,6 @@ export interface IElectronAPI {
   // 更新
   getAppUpdateState: () => Promise<any>;
   checkAppUpdate: (manual?: boolean) => Promise<any>;
-  downloadAppUpdate: () => Promise<any>;
-  installAppUpdate: () => Promise<any>;
   openAppUpdatePage: () => Promise<any>;
   onAppUpdateState: (callback: (state: any) => void) => void;
   removeAppUpdateListeners: () => void;

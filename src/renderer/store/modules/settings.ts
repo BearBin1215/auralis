@@ -22,7 +22,6 @@ export const useSettingsStore = defineStore('settings', () => {
   const theme = ref<ThemeType>(getCurrentTheme());
   const isMobile = ref(false);
   const isMiniMode = ref(false);
-  const showUpdateModal = ref(false);
   const appUpdateState = ref<AppUpdateState>(createDefaultAppUpdateState());
   const showArtistDrawer = ref(false);
   const currentArtistId = ref<number | null>(null);
@@ -193,10 +192,6 @@ export const useSettingsStore = defineStore('settings', () => {
     isMiniMode.value = value;
   };
 
-  const setShowUpdateModal = (value: boolean) => {
-    showUpdateModal.value = value;
-  };
-
   const setAppUpdateState = (value: AppUpdateState) => {
     appUpdateState.value = value;
   };
@@ -316,7 +311,6 @@ export const useSettingsStore = defineStore('settings', () => {
     theme,
     isMobile,
     isMiniMode,
-    showUpdateModal,
     appUpdateState,
     showArtistDrawer,
     currentArtistId,
@@ -326,7 +320,6 @@ export const useSettingsStore = defineStore('settings', () => {
     toggleTheme,
     setAutoTheme,
     setMiniMode,
-    setShowUpdateModal,
     setAppUpdateState,
     setShowArtistDrawer,
     setCurrentArtistId,

@@ -50,7 +50,8 @@
           <system-tab />
         </div>
 
-        <div v-show="currentSection === 'about'" class="animate-fade-in">
+        <!-- 关于页按需挂载：进入该分区时才触发更新检查 -->
+        <div v-if="currentSection === 'about'" class="animate-fade-in">
           <about-tab />
         </div>
 

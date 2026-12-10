@@ -277,17 +277,14 @@ export default {
     latest: 'Already latest version',
     hasUpdate: 'New version available',
     gotoUpdate: 'Go to Update',
-    upstreamVersion:
-      'UI and business logic come from upstream AlgerMusicPlayer v5.1.0 (this build is not an official upstream release)',
-    relationTitle: 'Relationship to upstream',
-    relationDesc:
-      'Auralis is a third-party Tauri 2 rewrite of AlgerMusicPlayer, not an official upstream release: the UI and business logic are taken from upstream v5.1.0, while playback kernel, desktop shell and download/library backends are rewritten in Rust.',
+    // AURALIS-PATCH: 关于页精简为版本、本仓库与许可证三项，出处只保留一处上游链接
+    repoTitle: 'This repository',
+    repoDesc: 'BearBin1215 / auralis',
+    gotoRepo: 'Open repository',
     licenseTitle: 'License',
     licenseDesc:
-      'MIT. Copyright of the UI and business logic belongs to the upstream author algerkong; newly added code is also released under MIT. See LICENSE and NOTICE.md in the install directory.',
-    upstreamTitle: 'Upstream project',
-    upstreamDesc: 'algerkong / AlgerMusicPlayer (MIT)',
-    gotoUpstream: 'Open upstream repository',
+      'MIT. The UI and business logic are taken from upstream v5.1.0 with its copyright retained; newly added code is also released under MIT. See LICENSE and NOTICE.md in the install directory.',
+    upstreamRepo: 'algerkong/AlgerMusicPlayer',
     messages: {
       checkError: 'Failed to check for updates, please try again later'
     }
