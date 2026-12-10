@@ -31,8 +31,8 @@ pub(super) enum Control {
     Previous,
     PlayPause,
     Next,
-    Theme,
     Color,
+    TextColor,
     Translation,
     DisplayMode,
     Lock,
@@ -46,8 +46,8 @@ impl Control {
         Self::Previous,
         Self::PlayPause,
         Self::Next,
-        Self::Theme,
         Self::Color,
+        Self::TextColor,
         Self::Translation,
         Self::DisplayMode,
         Self::Lock,
@@ -405,16 +405,25 @@ unsafe extern "system" fn wndproc(
                 }
                 return LRESULT(HTTRANSPARENT as isize);
             }
-            WM_SETCURSOR if !input.locked.get() => {
+            WM_SETCURSOR => {
                 let mut bounds = RECT::default();
                 let mut cursor = POINT::default();
-                if input.drag.get().is_some_and(|drag| drag.resize)
-                    || (GetWindowRect(hwnd, &mut bounds).is_ok()
-                        && GetCursorPos(&mut cursor).is_ok()
-                        && over_resize_grip(bounds, cursor, input.scale.get()))
-                {
-                    if let Ok(cursor) = LoadCursorW(None, IDC_SIZENWSE) {
-                        let _ = SetCursor(Some(cursor));
+                if GetWindowRect(hwnd, &mut bounds).is_ok() && GetCursorPos(&mut cursor).is_ok() {
+                    let resizing = !input.locked.get()
+                        && (input.drag.get().is_some_and(|drag| drag.resize)
+                            || over_resize_grip(bounds, cursor, input.scale.get()));
+                    let pointing = !resizing
+                        && input.drag.get().is_none()
+                        && control_at(input, bounds, cursor).is_some();
+                    let id = if resizing {
+                        IDC_SIZENWSE
+                    } else if pointing {
+                        IDC_HAND
+                    } else {
+                        return DefWindowProcW(hwnd, message, wparam, lparam);
+                    };
+                    if let Ok(handle) = LoadCursorW(None, id) {
+                        let _ = SetCursor(Some(handle));
                         return LRESULT(1);
                     }
                 }
@@ -571,10 +580,16 @@ pub(super) unsafe fn update_pointer(hwnd: HWND, input: &WindowInput) -> Option<C
         );
     }
     let mut rect = RECT::default();
-    let control = if has_cursor
-        && (locked || input.hovered.get())
-        && GetWindowRect(hwnd, &mut rect).is_ok()
-    {
+    let has_bounds = GetWindowRect(hwnd, &mut rect).is_ok();
+    if locked && has_cursor && has_bounds {
+        // 锁定时窗口对鼠标透明，收不到移动消息，只能靠轮询光标位置判断是否悬停。
+        let inside = (rect.left..rect.right).contains(&cursor.x)
+            && (rect.top..rect.bottom).contains(&cursor.y);
+        if input.hovered.replace(inside) != inside {
+            input.dirty.set(true);
+        }
+    }
+    let control = if has_cursor && has_bounds && (locked || input.hovered.get()) {
         control_at(input, rect, cursor)
     } else {
         None

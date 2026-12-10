@@ -1,6 +1,6 @@
 //! Direct2D 表面、DirectWrite 布局与歌词绘制。
 
-use super::model::{self, DisplayMode, Document, Line, Playback, Settings, Theme};
+use super::model::{self, DisplayMode, Document, Line, Playback, Settings};
 use super::window::{
     control_center, window_scale, Control, ViewWindow, CONTROL_HEIGHT, CONTROL_SIZE, CONTROL_TOP,
 };
@@ -149,20 +149,18 @@ impl Surface {
         Ok(surface)
     }
     unsafe fn update_colors(&self, settings: &Settings) {
-        let shade = if settings.theme == Theme::Light {
-            0.15
-        } else {
-            0.9
-        };
-        let back = if settings.theme == Theme::Light {
-            1.0
-        } else {
-            0.0
-        };
         let (r, g, b, a) =
             model::parse_color(&settings.highlight_color).unwrap_or((0.118, 0.843, 0.376, 1.0));
-        self.normal.SetColor(&color(shade, shade, shade, 1.0));
-        self.secondary.SetColor(&color(shade, shade, shade, 0.72));
+        let (tr, tg, tb, ta) =
+            model::parse_color(&settings.text_color).unwrap_or((0.9, 0.9, 0.9, 1.0));
+        // 阴影与按钮底色与文字保持反差：亮色文字配深色底，暗色文字配浅色底。
+        let back = if tr * 0.299 + tg * 0.587 + tb * 0.114 > 0.5 {
+            0.0
+        } else {
+            1.0
+        };
+        self.normal.SetColor(&color(tr, tg, tb, ta));
+        self.secondary.SetColor(&color(tr, tg, tb, ta * 0.72));
         self.highlight.SetColor(&color(r, g, b, a));
         self.chrome.SetColor(&color(back, back, back, 0.7));
         self.shadow.SetColor(&color(back, back, back, 0.9));
@@ -688,7 +686,7 @@ impl Renderer {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
         }
-        if hovered || self.settings.is_lock {
+        if hovered {
             self.surface.normal.SetOpacity(1.0);
             self.surface.secondary.SetOpacity(0.76);
             self.draw_controls(target, logical_width);
@@ -725,7 +723,7 @@ impl Renderer {
         Ok(())
     }
     unsafe fn draw_controls(&self, target: &ID2D1DCRenderTarget, width: f32) {
-        // Segoe MDL2 Assets 图标，显示模式按当前歌词行数绘制。
+        // Segoe MDL2 Assets 图标，文字颜色与显示模式按各自图形绘制。
         let glyphs: [Option<u16>; Control::ALL.len()] = [
             Some(0xe738), // Remove
             Some(0xe710), // Add
@@ -736,12 +734,8 @@ impl Renderer {
                 0xe768
             }),
             Some(0xe893), // Next
-            Some(if self.settings.theme == Theme::Light {
-                0xe706
-            } else {
-                0xe708
-            }),
             Some(0xe790), // Color
+            None,
             Some(0xe7f0), // CC
             None,
             Some(if self.settings.is_lock {
@@ -776,10 +770,61 @@ impl Renderer {
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
-            } else {
+            } else if control == Control::DisplayMode {
                 self.draw_display_mode_icon(target, center);
+            } else {
+                self.draw_text_color_icon(target, center);
             }
         }
+    }
+
+    unsafe fn draw_text_color_icon(&self, target: &ID2D1DCRenderTarget, center: f32) {
+        // 字母 A 加下方色条，表示未唱文字颜色。
+        let top = CONTROL_TOP + 9.0;
+        let bottom = CONTROL_TOP + 22.0;
+        let crossbar = bottom - 5.0;
+        let half_width = 5.5 * (crossbar - top) / (bottom - top);
+        for (from, to) in [
+            (
+                Vector2 {
+                    X: center - 5.5,
+                    Y: bottom,
+                },
+                Vector2 { X: center, Y: top },
+            ),
+            (
+                Vector2 { X: center, Y: top },
+                Vector2 {
+                    X: center + 5.5,
+                    Y: bottom,
+                },
+            ),
+            (
+                Vector2 {
+                    X: center - half_width,
+                    Y: crossbar,
+                },
+                Vector2 {
+                    X: center + half_width,
+                    Y: crossbar,
+                },
+            ),
+        ] {
+            target.DrawLine(from, to, &self.surface.normal, 1.4, None);
+        }
+        target.DrawLine(
+            Vector2 {
+                X: center - 6.5,
+                Y: bottom + 4.5,
+            },
+            Vector2 {
+                X: center + 6.5,
+                Y: bottom + 4.5,
+            },
+            &self.surface.normal,
+            2.2,
+            None,
+        );
     }
 
     unsafe fn draw_display_mode_icon(&self, target: &ID2D1DCRenderTarget, center: f32) {
@@ -816,9 +861,8 @@ impl Renderer {
             Control::PlayPause if self.playback.playing => "暂停",
             Control::PlayPause => "播放",
             Control::Next => "下一首",
-            Control::Theme if self.settings.theme == Theme::Light => "切换为深色主题",
-            Control::Theme => "切换为浅色主题",
             Control::Color => "选择歌词高亮颜色",
+            Control::TextColor => "选择未唱文字颜色",
             Control::Translation if self.settings.show_translation => "隐藏译文",
             Control::Translation => "显示译文",
             Control::DisplayMode => match self.settings.display_mode {
@@ -975,6 +1019,25 @@ mod tests {
             view.render(&window, true).unwrap();
             assert_eq!(surface_pixels(&view.surface)[y * width + center][3], 0);
 
+            // 锁定时默认隐藏锁定图标，悬停后只绘制解锁按钮。
+            let logical = width as f32 / view.scale;
+            let row = ((CONTROL_TOP + CONTROL_SIZE * 0.5) * view.scale).round() as usize;
+            let lock_x =
+                ((control_center(logical, Control::Lock) - CONTROL_SIZE * 0.5 + 4.0) * view.scale)
+                    .round() as usize;
+            let close_x = ((control_center(logical, Control::Close) - CONTROL_SIZE * 0.5 + 4.0)
+                * view.scale)
+                .round() as usize;
+            assert_eq!(surface_pixels(&view.surface)[row * width + lock_x][3], 0);
+            input.hovered.set(true);
+            view.render(&window, true).unwrap();
+            let pixels = surface_pixels(&view.surface);
+            assert!(pixels[row * width + lock_x][3] > 0);
+            assert_eq!(pixels[row * width + close_x][3], 0);
+            input.hovered.set(false);
+            view.render(&window, true).unwrap();
+            assert_eq!(surface_pixels(&view.surface)[row * width + lock_x][3], 0);
+
             view.settings.is_lock = false;
             input.locked.set(false);
             input.hovered.set(true);
@@ -985,6 +1048,7 @@ mod tests {
             let radius = (10.0 * view.scale).ceil() as usize;
             for control in [
                 Control::Color,
+                Control::TextColor,
                 Control::Translation,
                 Control::DisplayMode,
                 Control::Lock,
@@ -1008,7 +1072,7 @@ mod tests {
             let previous_layout = view.layouts[&0].text.clone();
             let previous_height = view.layouts[&0].metrics.height;
             let mut settings = view.settings.clone();
-            settings.theme = Theme::Light;
+            settings.text_color = "#111".into();
             settings.highlight_color = "#f00".into();
             view.set_settings(settings.clone()).unwrap();
             view.render(&window, true).unwrap();
@@ -1016,6 +1080,9 @@ mod tests {
             assert!(surface_pixels(&view.surface)
                 .iter()
                 .any(|[b, g, r, a]| *a > 180 && *r > 170 && *g < 60 && *b < 60));
+            assert!(surface_pixels(&view.surface)
+                .iter()
+                .any(|[b, g, r, a]| *a > 200 && *r < 60 && *g < 60 && *b < 60));
 
             settings.show_translation = false;
             settings.font_size = 36.0;

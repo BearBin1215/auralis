@@ -102,21 +102,12 @@ pub(super) struct Document {
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct Settings {
     pub(super) is_top: bool,
-    pub(super) theme: Theme,
     pub(super) is_lock: bool,
     pub(super) highlight_color: String,
+    pub(super) text_color: String,
     pub(super) show_translation: bool,
     pub(super) display_mode: DisplayMode,
     pub(super) font_size: f32,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Theme {
-    Light,
-    #[default]
-    #[serde(other)]
-    Dark,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -133,9 +124,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             is_top: true,
-            theme: Theme::Dark,
             is_lock: false,
             highlight_color: "#1ed760".into(),
+            text_color: "#e6e6e6".into(),
             show_translation: true,
             display_mode: DisplayMode::Scroll,
             font_size: 24.0,
@@ -161,14 +152,14 @@ impl Settings {
         if parse_color(&self.highlight_color).is_none() {
             self.highlight_color = "#1ed760".into();
         }
+        if parse_color(&self.text_color).is_none() {
+            self.text_color = "#e6e6e6".into();
+        }
     }
 
     pub(super) fn migrated(legacy: &Value, font_size: Option<f32>) -> Self {
         let mut settings = Self::default();
         // 旧版界面没有置顶开关，localStorage 中的 isTop 与实际置顶状态无关。
-        if let Some(value) = legacy.get("theme") {
-            settings.theme = serde_json::from_value(value.clone()).unwrap_or_default();
-        }
         if let Some(value) = legacy.get("isLock").and_then(Value::as_bool) {
             settings.is_lock = value;
         }
@@ -569,12 +560,12 @@ mod tests {
     #[test]
     fn migrates_legacy_settings_without_replacing_them_with_defaults() {
         let settings = Settings::migrated(
-            &json!({"theme":"light","displayMode":"double","showTranslation":false}),
+            &json!({"displayMode":"double","showTranslation":false}),
             Some(30.0),
         );
-        assert_eq!(settings.theme, Theme::Light);
         assert_eq!(settings.display_mode, DisplayMode::Double);
         assert_eq!(settings.font_size, 30.0);
+        assert_eq!(settings.text_color, "#e6e6e6");
         assert!(!settings.show_translation);
     }
 
@@ -582,17 +573,16 @@ mod tests {
     fn unknown_modes_preserve_other_saved_settings_and_serialize_as_strings() {
         let settings = Settings::from_config(&json!({
             "lyricSettings": {
-                "theme": "obsolete", "displayMode": "obsolete",
+                "displayMode": "obsolete", "textColor": "obsolete",
                 "fontSize": 32, "isLock": true, "highlightColor": "#abc"
             }
         }));
-        assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.display_mode, DisplayMode::Scroll);
         assert_eq!(settings.font_size, 32.0);
         assert!(settings.is_lock);
         assert_eq!(settings.highlight_color, "#abc");
+        assert_eq!(settings.text_color, "#e6e6e6");
         let serialized = json!(settings);
-        assert_eq!(serialized["theme"], "dark");
         assert_eq!(serialized["displayMode"], "scroll");
     }
 }

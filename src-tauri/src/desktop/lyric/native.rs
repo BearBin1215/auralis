@@ -314,10 +314,10 @@ unsafe fn run(
             if !input.locked.get() || control == Control::Lock {
                 let hide_tooltip = view.renderer.control_hover.update(None, Instant::now());
                 view.renderer.dirty |= hide_tooltip;
-                if control == Control::Color && hide_tooltip {
+                if matches!(control, Control::Color | Control::TextColor) && hide_tooltip {
                     view.renderer.render(&window, !view.song.is_null())?;
                 }
-                activate_control(app, hwnd, control, &view.renderer.settings.highlight_color);
+                activate_control(app, hwnd, control, &view.renderer.settings);
             }
         }
         let now = Instant::now();
@@ -410,7 +410,7 @@ impl Session {
     }
 }
 
-fn activate_control(app: &AppHandle, hwnd: HWND, control: Control, color: &str) {
+fn activate_control(app: &AppHandle, hwnd: HWND, control: Control, settings: &Settings) {
     match control {
         Control::FontSmaller => super::adjust_font_size(app, -2.0),
         Control::FontLarger => super::adjust_font_size(app, 2.0),
@@ -422,10 +422,14 @@ fn activate_control(app: &AppHandle, hwnd: HWND, control: Control, color: &str) 
             });
         }
         Control::Next => super::super::dispatch_action(app, "nexttrack"),
-        Control::Theme => super::cycle_theme(app),
         Control::Color => {
-            if let Some(color) = choose_color(hwnd, color) {
+            if let Some(color) = choose_color(hwnd, &settings.highlight_color) {
                 super::set_color(app, color);
+            }
+        }
+        Control::TextColor => {
+            if let Some(color) = choose_color(hwnd, &settings.text_color) {
+                super::set_text_color(app, color);
             }
         }
         Control::Translation => super::toggle_translation(app),

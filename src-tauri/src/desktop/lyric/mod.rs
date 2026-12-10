@@ -12,9 +12,7 @@ mod model;
 mod native;
 mod render;
 mod window;
-use self::model::{
-    DisplayMode, Settings, Theme, CORRECTION_KEY, SETTINGS_KEY, SETTINGS_VERSION_KEY,
-};
+use self::model::{DisplayMode, Settings, CORRECTION_KEY, SETTINGS_KEY, SETTINGS_VERSION_KEY};
 use crate::{ipc_util, AppState, MAIN_LABEL};
 
 const BOUNDS_KEY: &str = "lyricWindowBounds";
@@ -163,13 +161,8 @@ fn cycle_mode(app: &AppHandle) {
 fn adjust_font_size(app: &AppHandle, delta: f32) {
     update_settings(app, |s| s.font_size += delta);
 }
-fn cycle_theme(app: &AppHandle) {
-    update_settings(app, |s| {
-        s.theme = match s.theme {
-            Theme::Light => Theme::Dark,
-            Theme::Dark => Theme::Light,
-        };
-    });
+fn set_text_color(app: &AppHandle, color: String) {
+    update_settings(app, |s| s.text_color = color);
 }
 fn toggle_translation(app: &AppHandle) {
     update_settings(app, |s| s.show_translation = !s.show_translation);
