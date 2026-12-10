@@ -1022,9 +1022,9 @@ mod tests {
             // 锁定时默认隐藏锁定图标，悬停后只绘制解锁按钮。
             let logical = width as f32 / view.scale;
             let row = ((CONTROL_TOP + CONTROL_SIZE * 0.5) * view.scale).round() as usize;
-            let lock_x =
-                ((control_center(logical, Control::Lock) - CONTROL_SIZE * 0.5 + 4.0) * view.scale)
-                    .round() as usize;
+            let lock_x = ((control_center(logical, Control::Lock) - CONTROL_SIZE * 0.5 + 4.0)
+                * view.scale)
+                .round() as usize;
             let close_x = ((control_center(logical, Control::Close) - CONTROL_SIZE * 0.5 + 4.0)
                 * view.scale)
                 .round() as usize;
