@@ -37,15 +37,14 @@
       </s-btn>
     </setting-item>
 
-    <setting-item :title="t('settings.about.licenseTitle')">
-      <template #description>
-        <span>{{ t('settings.about.licenseDesc') }}</span>
-        <button
-          class="ml-1 underline underline-offset-2 transition-colors hover:text-primary"
-          @click.stop="openUpstream"
-        >
-          {{ t('settings.about.upstreamRepo') }}
-        </button>
+    <setting-item
+      :title="t('settings.about.licenseTitle')"
+      :description="t('settings.about.licenseDesc')"
+    >
+      <template #action>
+        <s-btn @click="openUpstream">
+          <i class="ri-github-line mr-1"></i>{{ t('settings.about.upstreamRepo') }}
+        </s-btn>
       </template>
     </setting-item>
   </setting-section>

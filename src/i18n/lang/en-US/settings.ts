@@ -277,13 +277,13 @@ export default {
     latest: 'Already latest version',
     hasUpdate: 'New version available',
     gotoUpdate: 'Go to Update',
-    // AURALIS-PATCH: 关于页精简为版本、本仓库与许可证三项，出处只保留一处上游链接
-    repoTitle: 'This repository',
+    // AURALIS-PATCH: 关于页精简为版本、开源仓库与许可证三项，出处只保留一处上游链接
+    repoTitle: 'Open-source repository',
     repoDesc: 'BearBin1215 / auralis',
-    gotoRepo: 'Open repository',
+    gotoRepo: 'Open GitHub',
     licenseTitle: 'License',
     licenseDesc:
-      'MIT. The UI and business logic are taken from upstream v5.1.0 with its copyright retained; newly added code is also released under MIT. See LICENSE and NOTICE.md in the install directory.',
+      'MIT. The Rust backend, Tauri configuration and scripts added by this project are released under MIT; the UI and business logic are carried over from upstream v5.1.0 with its copyright retained, also under MIT. See LICENSE, LICENSE.upstream and NOTICE.md in the install directory for the full texts.',
     upstreamRepo: 'algerkong/AlgerMusicPlayer',
     messages: {
       checkError: 'Failed to check for updates, please try again later'
