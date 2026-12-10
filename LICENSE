@@ -19,9 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-本文件覆盖 Auralis 新增的 Rust 后端、Tauri 配置与脚本部分。
-`src/renderer/**`、`src/i18n/**`、`src/shared/**` 与上游静态资源来自
-algerkong/AlgerMusicPlayer（MIT），版权归上游作者，许可全文见 LICENSE.upstream。
