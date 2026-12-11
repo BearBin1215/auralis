@@ -275,7 +275,7 @@ impl SourceReader {
 }
 
 /// 在「解码后的路径」和「原样路径」里挑一个真实存在的普通文件。
-fn pick_local_file(path: &Path, raw: &Path) -> Result<PathBuf, String> {
+pub(crate) fn pick_local_file(path: &Path, raw: &Path) -> Result<PathBuf, String> {
     for candidate in [path, raw] {
         if candidate.as_os_str().is_empty() {
             continue;

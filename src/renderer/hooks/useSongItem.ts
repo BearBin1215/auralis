@@ -1,5 +1,5 @@
 import { useMessage } from 'naive-ui';
-import { computed, ref } from 'vue';
+import { computed, inject, ref, type InjectionKey } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { usePlayerStore, useRecommendStore } from '@/store';
@@ -11,7 +11,12 @@ import { dislikeRecommendedSong } from '../api/music';
 import { useArtist } from './useArtist';
 import { useDownload } from './useDownload';
 
+// AURALIS-PATCH: 本地音乐页面可接管点播，在设置队列前完成目录授权。
+export const songPlayHandlerKey: InjectionKey<(song: SongResult) => Promise<boolean>> =
+  Symbol('songPlayHandler');
+
 export function useSongItem(props: { item: SongResult; canRemove?: boolean }) {
+  const playHandler = inject(songPlayHandlerKey, null);
   const { t } = useI18n();
   const playerStore = usePlayerStore();
   const recommendStore = useRecommendStore();
@@ -63,6 +68,7 @@ export function useSongItem(props: { item: SongResult; canRemove?: boolean }) {
   // 播放音乐
   const playMusicEvent = async (item: SongResult) => {
     try {
+      if (playHandler) return await playHandler(item);
       const result = await playerStore.setPlay(item);
       if (!result) {
         throw new Error('播放失败');

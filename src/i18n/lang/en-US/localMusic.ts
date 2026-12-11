@@ -7,7 +7,6 @@ export default {
   playAll: 'Play All',
   search: 'Search local music',
   emptyState: 'No local music found. Please select a folder to scan.',
-  fileNotFound: 'File not found or has been moved',
   rescan: 'Rescan',
   songCount: '{count} songs'
 };

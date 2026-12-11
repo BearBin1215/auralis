@@ -88,6 +88,28 @@ impl DirectoryGrants {
             .unwrap_or_default()
     }
 
+    /// 旧曲库缓存不代表目录授权；仅在原生选择框确认后恢复访问。
+    fn request_audio_directory(
+        &self,
+        path: &Path,
+        select_directory: impl FnOnce(&Path) -> Option<PathBuf>,
+    ) -> Result<bool, String> {
+        let resolved = paths::canonical_for_check(path)?;
+        let resolved = resolved.to_string_lossy();
+        let path = Path::new(resolved.strip_prefix(r"\\?\").unwrap_or(&resolved));
+        if !path.is_file() || !super::local::is_supported_audio(path) {
+            return Err("只能播放存在的本地音频文件".into());
+        }
+        let parent = path.parent().ok_or("无法确定音乐所在文件夹")?;
+        let Some(directory) = select_directory(parent) else {
+            return Ok(false);
+        };
+        paths::ensure_within_roots(path, std::slice::from_ref(&directory))
+            .map_err(|_| "所选文件夹不包含当前歌曲，请选择歌曲所在文件夹".to_string())?;
+        self.grant(&directory)?;
+        Ok(true)
+    }
+
     /// 仅供原生启动参数入口授权单个音频文件，不授权其父目录。
     pub fn grant_opened_file(&self, path: &Path) -> Result<PathBuf, String> {
         let resolved = paths::canonical_for_check(path)?;
@@ -136,6 +158,26 @@ pub fn ensure(app: &AppHandle, path: &Path) -> Result<PathBuf, String> {
     grants.ensure(path)
 }
 
+/// 仅由前台点播调用；探测、预加载和后台切歌仍直接校验已有授权。
+pub fn request_playback_access(app: &AppHandle, url: &str) -> Result<bool, String> {
+    use crate::audio::source::{classify_source, pick_local_file, SourceSpec};
+
+    let SourceSpec::Local { path, raw } = classify_source(url)? else {
+        return Err("只能为本地音频恢复访问权限".into());
+    };
+    let path = pick_local_file(&path, &raw)?;
+    if super::file_operation_target(app, &path.to_string_lossy()).is_ok() {
+        return Ok(true);
+    }
+    app.state::<DirectoryGrants>()
+        .request_audio_directory(&path, |parent| {
+            rfd::FileDialog::new()
+                .set_title("选择歌曲所在文件夹，恢复本地音乐播放权限")
+                .set_directory(parent)
+                .pick_folder()
+        })
+}
+
 pub fn validate_settings(app: &AppHandle, patch: &Value) -> Result<(), String> {
     if patch.get("localMusicDirs").is_some() {
         return Err("曲库授权只能由原生目录选择更新".into());
@@ -154,6 +196,79 @@ pub fn validate_settings(app: &AppHandle, patch: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn playback_fixture(name: &str) -> (PathBuf, PathBuf, DirectoryGrants) {
+        let root =
+            std::env::temp_dir().join(format!("auralis-access-{name}-{}", std::process::id()));
+        let library = root.join("library");
+        std::fs::create_dir_all(library.join("downloads")).unwrap();
+        let song = library.join("歌曲 %20.WAV");
+        std::fs::write(&song, b"audio").unwrap();
+        let grants = DirectoryGrants {
+            roots: Mutex::new(vec![library.join("downloads")]),
+            file: root.join("grants.json"),
+            opened_files: Mutex::new(Vec::new()),
+            opened_files_path: root.join("opened-files.json"),
+        };
+        (root, song, grants)
+    }
+
+    #[test]
+    fn cached_library_requires_selection_and_persists_the_selected_directory() {
+        let (root, song, grants) = playback_fixture("restore");
+        assert!(grants.ensure(&song).is_err());
+        assert!(grants
+            .request_audio_directory(&song, |parent| {
+                assert_eq!(parent, song.parent().unwrap());
+                Some(parent.to_path_buf())
+            })
+            .unwrap());
+
+        *grants.roots.lock().unwrap() =
+            serde_json::from_slice(&std::fs::read(&grants.file).unwrap()).unwrap();
+        let next = song.with_file_name("next.flac");
+        std::fs::write(&next, b"audio").unwrap();
+        assert!(grants.ensure(&next).is_ok());
+        assert!(grants.ensure(&root.join("outside.wav")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelling_library_selection_does_not_grant_access() {
+        let (root, song, grants) = playback_fixture("cancel");
+        assert!(!grants.request_audio_directory(&song, |_| None).unwrap());
+        assert!(grants.ensure(&song).is_err());
+        assert!(!grants.file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unrelated_selection_is_rejected_without_persisting_a_grant() {
+        let (root, song, grants) = playback_fixture("unrelated");
+        let unrelated = root.join("other");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(grants
+            .request_audio_directory(&song, |_| Some(unrelated.clone()))
+            .is_err());
+        assert!(grants.ensure(&unrelated).is_err());
+        assert!(!grants.file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_or_invalid_audio_never_opens_a_selection_dialog() {
+        let (root, song, grants) = playback_fixture("invalid");
+        let text_file = song.with_extension("txt");
+        std::fs::write(&text_file, b"text").unwrap();
+        for path in [&text_file, &song.with_file_name("missing.wav"), &root] {
+            assert!(grants
+                .request_audio_directory(path, |_| panic!("无效文件不应请求授权"))
+                .is_err());
+        }
+        assert!(!grants.file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn config_edits_cannot_expand_directory_grants() {
         let root = std::env::temp_dir().join(format!("auralis-grants-{}", std::process::id()));

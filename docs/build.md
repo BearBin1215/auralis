@@ -39,7 +39,7 @@ pnpm build        # 先构建：生成 auto-imports.d.ts / components.d.ts，typ
 pnpm typecheck
 ```
 
-前端状态与桥接回归：`node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs`。
+前端状态、本地播放与桥接回归：`node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs scripts/local-playback-test.mjs`。
 
 不干扰当前桌面操作的 Rust 回归可运行 `cargo test --bin auralis -- --skip native_window_mouse_messages_move_resize_and_close`，跳过需要捕获鼠标的拖动测试。队列重启恢复测试使用临时配置文件；按钮点击时序测试使用隐藏窗口和定向消息，不显示窗口、不捕获或移动鼠标。真实音频输出恢复测试默认忽略。
 

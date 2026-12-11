@@ -103,6 +103,13 @@ pub fn handle_invoke(
             Value::Bool(exists)
         }
         "select-directory" => paths::select_directory(app),
+        "request-local-playback-access" => {
+            let url = crate::ipc_util::str_at(args, 0).unwrap_or("");
+            match permissions::request_playback_access(app, url) {
+                Ok(granted) => serde_json::json!({ "granted": granted }),
+                Err(error) => serde_json::json!({ "granted": false, "error": error }),
+            }
+        }
         "scan-local-music" | "scan-local-music-with-stats" => {
             let directory = crate::ipc_util::str_at(args, 0).unwrap_or("");
             if let Err(error) = permissions::ensure(app, Path::new(directory)) {

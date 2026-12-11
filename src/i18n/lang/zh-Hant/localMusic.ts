@@ -7,7 +7,6 @@ export default {
   playAll: '播放全部',
   search: '搜尋本地音樂',
   emptyState: '暫無本地音樂，請先選擇資料夾進行掃描',
-  fileNotFound: '檔案不存在或已被移動',
   rescan: '重新掃描',
   songCount: '{count} 首歌曲'
 };

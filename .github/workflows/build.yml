@@ -50,7 +50,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --bin auralis
 
       - name: Renderer bridge regression
-        run: node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs
+        run: node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs scripts/local-playback-test.mjs
 
       - name: Build installer
         run: pnpm tauri build

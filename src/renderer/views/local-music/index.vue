@@ -157,7 +157,7 @@
             >
               <template #default="{ item, index }">
                 <div>
-                  <song-item :index="index" :item="item" @play="handlePlaySong" />
+                  <song-item :index="index" :item="item" />
                   <!-- 列表末尾留白 -->
                   <div v-if="index === filteredSongResults.length - 1" class="h-36"></div>
                 </div>
@@ -213,10 +213,11 @@
 
 <script setup lang="ts">
 import { createDiscreteApi } from 'naive-ui';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, provide, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import SongItem from '@/components/common/SongItem.vue';
+import { songPlayHandlerKey } from '@/hooks/useSongItem';
 import { useLocalMusicStore } from '@/store/modules/localMusic';
 import { usePlayerStore } from '@/store/modules/player';
 import type { SongResult } from '@/types/music';
@@ -286,45 +287,36 @@ async function handleScan(): Promise<void> {
   await localMusicStore.scanFolders();
 }
 
-/**
- * 播放单曲
- * SongItem 内部已通过 playMusicEvent 调用 playerStore.setPlay 触发播放
- * 此处只需设置播放列表上下文，确保上下一首切换正常
- * @param song SongItem 组件 emit 的 SongResult 对象
- */
-async function handlePlaySong(_song: SongResult): Promise<void> {
+// AURALIS-PATCH: 双击、按钮、右键与播放全部共用入口，授权取消时保留现有播放。
+let preparingPlayback = false;
+provide(songPlayHandlerKey, handlePlaySong);
+
+async function handlePlaySong(song: SongResult): Promise<boolean> {
+  if (preparingPlayback) return false;
+  preparingPlayback = true;
+  const playlist = filteredSongResults.value;
   try {
-    // 设置播放列表上下文，确保上下一首切换正常
-    playerStore.setPlayList(filteredSongResults.value);
+    const result = await window.electron.ipcRenderer.invoke(
+      'request-local-playback-access',
+      song.playMusicUrl
+    ) as { granted: boolean; error?: string };
+    if (result.error) throw new Error(result.error);
+    if (!result.granted) return false;
+
+    playerStore.setPlayList(playlist);
+    return (await playerStore.setPlay(song)) !== false;
   } catch (error) {
     console.error('播放本地音乐失败:', error);
+    message.error(error instanceof Error ? error.message : String(error));
+    return false;
+  } finally {
+    preparingPlayback = false;
   }
 }
 
-/**
- * 播放全部
- * 将完整列表转换为 SongResult[] 后设置为播放列表并从第一首开始播放
- */
 async function handlePlayAll(): Promise<void> {
-  if (filteredSongResults.value.length === 0) return;
-
-  try {
-    const firstSong = filteredSongResults.value[0];
-    const entry = filteredList.value[0];
-
-    // 检查第一首歌文件是否存在
-    const exists = await window.electron.ipcRenderer.invoke('check-file-exists', entry.filePath);
-    if (!exists) {
-      message.error(t('localMusic.fileNotFound'));
-      return;
-    }
-
-    // 设置播放列表并播放第一首
-    playerStore.setPlayList(filteredSongResults.value);
-    await playerStore.setPlay(firstSong);
-  } catch (error) {
-    console.error('播放全部失败:', error);
-  }
+  const firstSong = filteredSongResults.value[0];
+  if (firstSong) await handlePlaySong(firstSong);
 }
 
 // ==================== Lifecycle ====================

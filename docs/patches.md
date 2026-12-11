@@ -35,6 +35,7 @@
 
 ### 2. 播放适配
 
+- `views/local-music/index.vue`、`hooks/useSongItem.ts`：双击、按钮、右键与“播放全部”统一先申请原生授权，再同步点击时的筛选列表并播放；取消授权时保留当前歌曲和队列。授权规则见[安全边界](architecture.md#安全边界)。移除不再使用的 `localMusic.fileNotFound` 文案。
 - `services/audioService.ts`、`store/modules/playerCore.ts`：播放改走 Rust 内核命令，界面崩溃/销毁不中断；初始音量、倍速、EQ 与暂停态随播放命令一并提交，已失效的请求与旧音频对象不再干扰当前歌曲。
 - 输出设备恢复统一由 Rust 内核处理；前端同步 `audio-output-changed` 的实际选择，按 `recoveringOutput` 冻结失效输出的进度，避免设备恢复失败时重新取址或跳歌。窗口恢复沿用内核倍速，不再延迟重设。
 - `hooks/MusicHook.ts`：切歌、歌词推送与媒体会话元数据改为读取内核状态；内核数据缺失的字段按可选值处理。统一监听歌曲与歌词回填，解析完成且属于实际播放歌曲后才推送；主窗口重建期间保留桌面歌词已有内容，避免被「暂无歌词」或本地旧歌的歌词覆盖而闪烁。
