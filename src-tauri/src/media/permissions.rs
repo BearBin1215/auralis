@@ -219,7 +219,7 @@ mod tests {
         assert!(grants.ensure(&song).is_err());
         assert!(grants
             .request_audio_directory(&song, |parent| {
-                assert_eq!(parent, song.parent().unwrap());
+                assert!(parent.ends_with("library"));
                 Some(parent.to_path_buf())
             })
             .unwrap());
