@@ -1,6 +1,6 @@
 [package]
 name = "auralis"
-version = "0.2.1"
+version = "0.2.2"
 description = "Auralis - Alger Music Player 的 Tauri 重写版"
 authors = ["Auralis"]
 edition = "2021"
