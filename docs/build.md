@@ -36,22 +36,16 @@ cargo clippy --all-targets -- -D warnings
 cargo test --bin auralis
 cd ..
 pnpm build        # 先构建：生成 auto-imports.d.ts / components.d.ts，typecheck 依赖它们
-pnpm typecheck
+pnpm typecheck    # 渲染层与 TypeScript 测试类型检查
 ```
 
-前端状态、本地播放与桥接回归：`node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs scripts/local-playback-test.mjs`。
+前端状态、本地播放与桥接单元测试：`pnpm test`。真实应用测试见 [端到端测试](testing.md)。
 
 不干扰当前桌面操作的 Rust 回归可运行 `cargo test --bin auralis -- --skip native_window_mouse_messages_move_resize_and_close`，跳过需要捕获鼠标的拖动测试。队列重启恢复测试使用临时配置文件；按钮点击时序测试使用隐藏窗口和定向消息，不显示窗口、不捕获或移动鼠标。真实音频输出恢复测试默认忽略。
 
-真实应用回归使用独立标识 `com.auralis.app.regression`、临时 WebView profile 与测试下载/缓存目录，避免操作真实账号和曲库。以配置覆盖文件启动 `pnpm tauri dev --no-watch --config <override.json>`，并设置 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`、`AURALIS_DEBUG_IPC=1`、`WEBVIEW2_USER_DATA_FOLDER=<testRoot>/webview`。测试配置将 downloadPath/localMusicDirs 指向 `<testRoot>/music`、diskCacheDir 指向 `<testRoot>/cache`，首次启动建立授权。
+`pnpm test:e2e` 自动构建并启动隔离的真实应用，覆盖界面、权限、音源解析、播放、原生歌词与后台生命周期。测试不依赖远程音乐服务，使用本地生成的静音 WAV 与 HTTP 夹具。完整播放测试需要 Windows 音频输出设备；无音频设备时运行 `pnpm test:e2e --suite smoke`。
 
-运行 `node scripts/tauri-migration-test.mjs`；设置 `AURALIS_BACKGROUND_MODE=suspend` 再运行可测挂起。`AURALIS_TEST_ROOT` 默认是临时目录中的 `auralis-migration-regression`。脚本验证界面、目录/命令权限、加密会话、进程内 API、音源解析与前后台播放；外部 API 检查需要网络。默认忽略的输出恢复测试可用 `cargo test --bin auralis recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。
-
-原生歌词回归使用 debug 构建并设置 `AURALIS_DEBUG_IPC=1`，运行 `node scripts/native-lyric-test.mjs`。启动应用时额外设置 `AURALIS_LYRIC_STATUS_FILE=<testRoot>/lyric-status.json`、`AURALIS_AUDIO_STATUS_FILE=<testRoot>/audio-status.json`，脚本侧设置相同的 `AURALIS_TEST_ROOT`。默认测试目录为临时目录中的 `auralis-native-lyric-regression`。脚本验证歌词与译文加载、主窗口开关同步、暂停定位、校正、关闭重开时保留进度和锁定状态，以及后台自然切歌与定时暂停。分别以 `destroy` 与 `suspend` 运行。歌词状态文件与 `debug-lyric-lock` 测试通道仅编译进 debug 构建；音频状态文件仅在设置对应环境变量时写入。Rust 测试还通过 Win32 窗口消息验证拖动、缩放和关闭，并检查 Direct2D 输出中的透明度与逐字高亮。
-
-后台测试通过再次启动同一程序触发单实例恢复。测试程序不是默认 debug 路径时，设置 `AURALIS_TEST_EXE`；发布版启动检查使用空白 profile。
-
-验证打包后的界面时，执行 `pnpm tauri build --no-bundle --config <override.json>`，以相同的隔离配置和空白 WebView profile 启动生成的程序，再运行 `node scripts/tauri-migration-test.mjs --startup-only`。该检查覆盖启动、恢复保存的播放列表以及原生切歌后界面状态的同步。
+默认忽略的输出恢复测试可用 `cargo test --bin auralis recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。Rust 测试还通过 Win32 窗口消息验证歌词窗口拖动、缩放和关闭，并检查 Direct2D 输出中的透明度与逐字高亮。
 
 同时更新 `CHANGELOG.md` 与 `src-tauri/tauri.conf.json` 的 `version`（`package.json` / `Cargo.toml` 保持一致）。
 
@@ -65,7 +59,7 @@ pnpm typecheck
 
 ## CI
 
-`.github/workflows/build.yml`，推 `v*` tag 触发，自动执行类型检查、Clippy、Rust 单元测试、渲染层桥接与安装注册回归，打包并把安装包/便携包/校验和挂到 Release。
+`.github/workflows/build.yml`，推 `v*` tag 触发，自动执行类型检查、Clippy、Rust 单元测试、前端单元测试、E2E 冒烟测试与安装注册回归，打包并把安装包/便携包/校验和挂到 Release。E2E 失败时上传 `test-results/` 中的日志、截图和状态快照。
 
 ## 安装包行为
 

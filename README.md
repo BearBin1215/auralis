@@ -70,4 +70,5 @@ pnpm tauri build   # 打 Windows 安装包，产物在 src-tauri/target/release/
 - [docs/architecture.md](docs/architecture.md)：分层、播放内核、桌面外壳、线程与窗口纪律
 - [docs/patches.md](docs/patches.md)：上游基线、渲染层补丁与同步方式
 - [docs/build.md](docs/build.md)：构建、打包与发布流程
+- [docs/testing.md](docs/testing.md)：单元测试、真实应用 E2E 与运行环境
 - [CHANGELOG.md](CHANGELOG.md)：版本记录

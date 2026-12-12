@@ -19,3 +19,4 @@
 | [docs/architecture.md](docs/architecture.md) | 架构文档，分层、安全边界等 |
 | [docs/patches.md](docs/patches.md) | 上游基线、对上游渲染进程的改动清单（带 `AURALIS-PATCH` 注释）与同步上游流程；改渲染层或同步上游时看 |
 | [docs/build.md](docs/build.md) | 构建、安装包、发布流程、离线 NSIS、CSP 与权限约束 |
+| [docs/testing.md](docs/testing.md) | 单元测试、WebdriverIO 端到端测试、隔离机制与运行环境 |

@@ -40,7 +40,7 @@ jobs:
       - name: Build frontend (generates auto-imports.d.ts / components.d.ts)
         run: pnpm build
 
-      - name: Typecheck
+      - name: Typecheck renderer and tests
         run: pnpm typecheck
 
       - name: Clippy
@@ -49,8 +49,19 @@ jobs:
       - name: Unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --bin auralis
 
-      - name: Renderer bridge regression
-        run: node --test scripts/ipc-sync-test.mjs scripts/playback-rate-test.mjs scripts/local-playback-test.mjs
+      - name: Renderer unit tests
+        run: pnpm test
+
+      - name: E2E smoke tests
+        run: pnpm test:e2e --suite smoke
+
+      - name: Upload E2E diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: auralis-e2e-diagnostics
+          path: test-results/
+          if-no-files-found: ignore
 
       - name: Build installer
         run: pnpm tauri build

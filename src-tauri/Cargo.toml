@@ -6,6 +6,9 @@ authors = ["Auralis"]
 edition = "2021"
 rust-version = "1.77.2"
 
+[features]
+e2e = ["dep:tauri-plugin-wdio-webdriver"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -22,6 +25,7 @@ winreg = "0.56.0"
 rodio = "0.21.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tauri-plugin-single-instance = "2.4.5"
+tauri-plugin-wdio-webdriver = { version = "=2.0.0-next.1", optional = true }
 windows-core = "0.62"
 windows-future = "0.3"
 windows = { version = "0.62", features = ["Win32_System_LibraryLoader"] }

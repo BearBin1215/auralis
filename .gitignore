@@ -15,3 +15,4 @@ src/renderer/components.d.ts
 
 # 本地日志
 docs/logs/
+test-results/

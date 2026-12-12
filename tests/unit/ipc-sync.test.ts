@@ -1,5 +1,5 @@
 // 原生边界模拟；执行实际 shim、Pinia store 和镜像模块，控制回复顺序。
-// node --test scripts/ipc-sync-test.mjs
+// pnpm test
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -9,31 +9,57 @@ import { createPinia, defineStore } from 'pinia';
 import ts from 'typescript';
 import { computed, effectScope, nextTick, reactive, ref, watch } from 'vue';
 
-const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
-const compile = (source) => ts.transpileModule(source, {
+const read = (path: string) => readFileSync(new URL('../../' + path, import.meta.url), 'utf8');
+const compile = (source: string) => ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 }).outputText;
 const quiet = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
 const settle = async () => { await nextTick(); await new Promise(setImmediate); };
+interface BridgeIpc {
+  on(channel: string, callback: () => void): () => void;
+  ready(): Promise<void>;
+  removeAllListeners(): void;
+}
+interface TimerState { type: string; value: number; revision?: number; endTime?: number }
+interface TestSettings {
+  language: string;
+  proxyConfig: { enabled: boolean };
+  localMusicDirs: string[];
+}
+type SettingsCall = [command: string, args: { patch: Partial<TestSettings> }];
+interface QueuePayload {
+  songs?: { id: number; lyric?: string }[];
+  index?: number;
+  sources?: string[];
+  level?: string;
+}
 
 function shim() {
   let nextId = 0;
-  const callbacks = new Map();
-  const listens = [];
-  const unlistens = [];
-  const window = { __AURALIS_BOOTSTRAP__: { set: {} }, addEventListener() {} };
-  const deps = {
+  const callbacks = new Map<number, (event: { payload: unknown }) => void>();
+  const listens: {
+    args: { event: string; target: { kind: string; label: string }; handler: number };
+    resolve(eventId: number): void;
+    reject(error: Error): void;
+  }[] = [];
+  const unlistens: { eventId: number }[] = [];
+  const window = { __AURALIS_BOOTSTRAP__: { set: {} }, addEventListener() {} } as {
+    __AURALIS_BOOTSTRAP__: { set: object };
+    addEventListener(): void;
+    electron: { ipcRenderer: BridgeIpc };
+  };
+  const deps: Record<string, unknown> = {
     '@tauri-apps/api/core': { isTauri: () => true, invoke: async () => null },
     '@tauri-apps/api/window': { getCurrentWindow: () => ({ label: 'main' }) },
-    '@tauri-apps/api/event': { listen: (event, callback, options) => {
+    '@tauri-apps/api/event': { listen: (event: string, callback: (event: { payload: unknown }) => void, options: { target: { kind: string; label: string } }) => {
       const id = ++nextId; callbacks.set(id, callback);
-      return new Promise((resolve, reject) => listens.push({ args: { event, target: options.target, handler: id },
+      return new Promise<() => void>((resolve, reject) => listens.push({ args: { event, target: options.target, handler: id },
         resolve: (eventId) => resolve(() => { callbacks.delete(id); if (eventId !== 0) unlistens.push({ eventId }); }),
         reject: (error) => { callbacks.delete(id); reject(error); } }));
     } }
   };
   runInNewContext(compile(read('src/renderer/platform/bridge.ts')), { exports: {},
-    require: (name) => deps[name], window, console: quiet,
+    require: (name: string) => deps[name], window, console: quiet,
     location: { href: 'http://tauri.localhost/' }, navigator: {},
     document: { readyState: 'loading', addEventListener() {} }, setTimeout() {}, URL });
   // 配置和登录状态是常驻订阅，不参与每个业务通道的资源计数。
@@ -51,7 +77,7 @@ test('同一通道同时订阅只注册一次，两个回调各收到一次，�
   assert.equal(listens[0].args.target.label, 'main');
   listens[0].resolve(10);
   await ipc.ready();
-  callbacks.get(listens[0].args.handler)({ payload: 'done' });
+  callbacks.get(listens[0].args.handler)!({ payload: 'done' });
   assert.equal(count, 2);
 });
 
@@ -85,18 +111,22 @@ test('注册失败清理资源，之后允许重新订阅', async () => {
 });
 
 test('Tauri 定时器只发送最终设置，不创建前端计时器；后台完成后按快照清除', async () => {
-  const calls = [];
-  const handlers = new Map();
-  const deps = { pinia: { defineStore }, vue: { computed, ref }, '@tauri-apps/api/core': { isTauri: () => true },
+  const calls: { channel: string; payload: TimerState }[] = [];
+  const handlers = new Map<string, (event: object, payload: TimerState) => void>();
+  const deps: Record<string, unknown> = { pinia: { defineStore }, vue: { computed, ref }, '@tauri-apps/api/core': { isTauri: () => true },
     '@/../i18n/renderer': { default: {} },
-    '@/utils/playerUtils': { getLocalStorageItem: (_, fallback) => fallback } };
-  const exports = {};
+    '@/utils/playerUtils': { getLocalStorageItem: <T>(_: string, fallback: T) => fallback } };
+  const exports = {} as { useSleepTimerStore(pinia: ReturnType<typeof createPinia>): {
+    setSleepTimerByTime(minutes: number): void;
+    hasSleepTimerActive: boolean;
+    applyKernelSleepTimer(state: TimerState): void;
+  } };
   runInNewContext(compile(read('src/renderer/store/modules/sleepTimer.ts')), { exports,
-    require: (name) => deps[name], console: quiet, localStorage: {},
+    require: (name: string) => deps[name], console: quiet, localStorage: {},
     window: { __TAURI_INTERNALS__: {},
       setInterval() { assert.fail('原生定时器不应启动 JS interval'); }, clearInterval() {},
-      electron: { ipcRenderer: { on: (name, callback) => handlers.set(name, callback),
-        invoke: async (channel, payload) => { calls.push({ channel, payload }); return payload; } } } }
+      electron: { ipcRenderer: { on: (name: string, callback: (event: object, payload: TimerState) => void) => handlers.set(name, callback),
+        invoke: async (channel: string, payload: TimerState) => { calls.push({ channel, payload }); return payload; } } } }
   });
   const store = exports.useSleepTimerStore(createPinia());
   store.setSleepTimerByTime(10);
@@ -104,31 +134,34 @@ test('Tauri 定时器只发送最终设置，不创建前端计时器；后台�
   assert.equal(calls.length, 1);
   assert.equal(calls[0].payload.type, 'time');
   assert.equal(store.hasSleepTimerActive, true);
-  handlers.get('sleep-timer:state')({}, { type: 'none', value: 0, revision: 2 });
+  handlers.get('sleep-timer:state')!({}, { type: 'none', value: 0, revision: 2 });
   store.applyKernelSleepTimer({ type: 'time', value: 10, endTime: Date.now() + 60000, revision: 1 });
   assert.equal(store.hasSleepTimerActive, false);
   assert.equal(calls.length, 1, '接收原生状态不应回传');
 });
 
-function settingsFixture(invokeOverride) {
-  const calls = [];
-  const handlers = new Map();
-  const exports = {};
-  const deps = { lodash, pinia: { defineStore }, vue: { ref, watch },
-    '@tauri-apps/api/core': { invoke: async (command, args) => { calls.push(JSON.parse(JSON.stringify([command, args]))); return invokeOverride?.(command, args); } },
+function settingsFixture(invokeOverride?: (command: string, args: SettingsCall[1]) => unknown) {
+  const calls: SettingsCall[] = [];
+  const handlers = new Map<string, (event: object, settings: Partial<TestSettings>) => void>();
+  const exports = {} as { useSettingsStore(pinia: ReturnType<typeof createPinia>): {
+    setData: TestSettings;
+    setSetData(patch: Partial<TestSettings>): void;
+  } };
+  const deps: Record<string, unknown> = { lodash, pinia: { defineStore }, vue: { ref, watch },
+    '@tauri-apps/api/core': { invoke: async (command: string, args: SettingsCall[1]) => { calls.push(JSON.parse(JSON.stringify([command, args]))); return invokeOverride?.(command, args); } },
     '@shared/set.json': { default: { language: 'en', proxyConfig: { enabled: false } } },
     '@/router/home': { default: [] }, '@/store/modules/menu': { useMenuStore: () => ({ setMenus() {} }) }, '@/utils': { isElectron: true },
     '@/utils/theme': { getCurrentTheme: () => 'dark' },
     '../../../shared/appUpdate': { createDefaultAppUpdateState: () => ({}) } };
   runInNewContext(compile(read('src/renderer/store/modules/settings.ts')), { exports,
-    require: (name) => deps[name], console: quiet, localStorage: {}, navigator: { userAgent: '' },
+    require: (name: string) => deps[name], console: quiet, localStorage: {}, navigator: { userAgent: '' },
     document: { documentElement: { classList: { add() {}, remove() {} } } },
     window: { innerWidth: 1200, addEventListener() {}, electron: { ipcRenderer: {
       sendSync: () => ({ language: 'en', proxyConfig: { enabled: false } }),
-      on: (name, handler) => handlers.set(name, handler), send: (...args) => calls.push(JSON.parse(JSON.stringify(args)))
+      on: (name: string, handler: (event: object, settings: Partial<TestSettings>) => void) => handlers.set(name, handler), send: (...args: SettingsCall) => calls.push(JSON.parse(JSON.stringify(args)))
     } } } });
   const store = exports.useSettingsStore(createPinia());
-  return { store, calls, emit: (settings) => handlers.get('settings:changed')({}, settings) };
+  return { store, calls, emit: (settings: Partial<TestSettings>) => handlers.get('settings:changed')!({}, settings) };
 }
 
 test('设置初始化不回写整份配置，原地修改嵌套字段也能提交差量', async () => {
@@ -145,8 +178,8 @@ test('设置初始化不回写整份配置，原地修改嵌套字段也能提�
 });
 
 test('设置保存的旧回复和事件不能覆盖更新的待提交值，失败后允许重试', async () => {
-  const pending = [];
-  const { store, calls, emit } = settingsFixture((_command, args) => new Promise((resolve, reject) => pending.push({ ...args, resolve, reject })));
+  const pending: { patch: Partial<TestSettings>; resolve(settings: Partial<TestSettings>): void; reject(error: Error): void }[] = [];
+  const { store, calls, emit } = settingsFixture((_command, args) => new Promise<Partial<TestSettings>>((resolve, reject) => pending.push({ ...args, resolve, reject })));
   store.setSetData({ language: 'zh-CN' });
   store.setSetData({ language: 'ja' });
   await settle();
@@ -174,13 +207,13 @@ test('曲库目录由原生维护，设置页整份保存不能提交目录授�
 });
 
 test('队列索引只发送轻量更新，音源设置不重复镜像，首次失败后重发列表', async (t) => {
-  const calls = [];
+  const calls: QueuePayload[] = [];
   let fail = true;
-  let flush;
+  let flush!: () => Promise<void>;
   const playlist = reactive({ playList: [{ id: 1, lyric: 'large' }, { id: 2 }], playListIndex: 0, playMode: 0 });
   const player = reactive({ playMusic: { id: 1 }, isFmPlaying: false });
   const settings = reactive({ setData: { enabledMusicSources: ['kuwo'] } });
-  const deps = { lodash: { throttle: (callback) => { flush = callback; callback.cancel = () => {}; return callback; } },
+  const deps: Record<string, unknown> = { lodash: { throttle: (callback: (() => Promise<void>) & { cancel?: () => void }) => { flush = callback; callback.cancel = () => {}; return callback; } },
     vue: { watch }, '@/utils': { isElectron: true },
     './SongSourceConfigManager': { SongSourceConfigManager: { getConfig: () => null } },
     '@/utils/playerUtils': { isLocalPlaybackUrl: () => false },
@@ -188,27 +221,27 @@ test('队列索引只发送轻量更新，音源设置不重复镜像，首次�
     '@/store/modules/playerCore': { usePlayerCoreStore: () => player },
     '@/store/modules/settings': { useSettingsStore: () => settings },
     '@/store/modules/user': { useUserStore: () => reactive({ user: null }) } };
-  const exports = {};
+  const exports = {} as { initQueueMirror(): void };
   runInNewContext(compile(read('src/renderer/services/queueMirror.ts')), { exports, console: quiet,
-    require: (name) => deps[name], console: quiet, localStorage: { getItem: () => null },
+    require: (name: string) => deps[name], localStorage: { getItem: () => null },
     document: { addEventListener() {} }, window: { addEventListener() {}, electron: { ipcRenderer: {
-      invoke: async (_, payload) => { calls.push(JSON.parse(JSON.stringify(payload)));
+      invoke: async (_: string, payload: QueuePayload) => { calls.push(JSON.parse(JSON.stringify(payload)));
         if (fail) { fail = false; throw new Error('failed'); } } } } } });
   const scope = effectScope();
   t.after(() => scope.stop());
   scope.run(() => exports.initQueueMirror());
   await settle();
   await flush();
-  assert.equal(calls[0].songs.length, 2);
-  assert.equal(calls[1].songs.length, 2);
-  assert.equal(calls[1].songs[0].lyric, undefined);
+  assert.equal(calls[0].songs!.length, 2);
+  assert.equal(calls[1].songs!.length, 2);
+  assert.equal(calls[1].songs![0].lyric, undefined);
   player.playMusic.id = 2;
   playlist.playListIndex = 1;
   await settle();
-  assert.equal(calls.at(-1).index, 1);
-  assert.equal(calls.at(-1).songs, undefined);
+  assert.equal(calls.at(-1)!.index, 1);
+  assert.equal(calls.at(-1)!.songs, undefined);
   settings.setData.enabledMusicSources = ['migu'];
   await settle();
-  assert.equal(calls.at(-1).sources, undefined);
-  assert.equal(calls.at(-1).level, undefined);
+  assert.equal(calls.at(-1)!.sources, undefined);
+  assert.equal(calls.at(-1)!.level, undefined);
 });

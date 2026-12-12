@@ -895,6 +895,9 @@ fn main() {
             smtc_debug
         ]);
 
+    #[cfg(feature = "e2e")]
+    let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
+
     let app = builder
         .setup(|app| {
             let handle = app.handle().clone();
