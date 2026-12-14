@@ -1,6 +1,7 @@
 //! Win32 窗口、鼠标输入与 DPI 坐标处理。
 
 use super::model::{self, Settings};
+use super::raw_mouse::{self, RawMouseCapture};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use tauri::AppHandle;
@@ -13,8 +14,7 @@ use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINI
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_LBUTTON,
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -116,6 +116,7 @@ pub(super) struct WindowInput {
     pub(super) pressed: Cell<Option<Control>>,
     pub(super) control: Cell<Option<Control>>,
     pub(super) drag: Cell<Option<Drag>>,
+    raw_mouse: Cell<Option<RawMouseCapture>>,
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +205,7 @@ impl Drop for ViewWindow<'_> {
         // HWND 与窗口过程借用的 WindowInput 均由当前线程持有。
         unsafe {
             if IsWindow(Some(self.hwnd)).as_bool() {
+                finish_drag(self.hwnd, self.input);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -302,6 +304,9 @@ unsafe extern "system" fn wndproc(
         let input = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowInput).as_ref();
         match message {
             WM_DESTROY => {
+                if let Some(input) = input {
+                    finish_drag(hwnd, input);
+                }
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 return LRESULT(0);
@@ -320,7 +325,8 @@ unsafe extern "system" fn wndproc(
             }
             WM_MOUSEMOVE => {
                 // 后台窗口在区域外松键时可能收不到 WM_LBUTTONUP；以消息携带的按键状态取消残留按下。
-                if wparam.0 & MK_LBUTTON.0 as usize == 0 && input.pressed.take().is_some() {
+                if wparam.0 & MK_LBUTTON.0 as usize == 0 {
+                    input.pressed.set(None);
                     finish_drag(hwnd, input);
                 }
                 if let Some(drag) = input.drag.get() {
@@ -347,6 +353,8 @@ unsafe extern "system" fn wndproc(
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
+                input.pressed.set(None);
+                finish_drag(hwnd, input);
                 let mut bounds = RECT::default();
                 let mut cursor = mouse_point(lparam);
                 if GetWindowRect(hwnd, &mut bounds).is_ok()
@@ -356,6 +364,15 @@ unsafe extern "system" fn wndproc(
                         input.pressed.set(Some(control));
                         let _ = SetCapture(hwnd);
                     } else if !input.locked.get() {
+                        // 异步按键查询受前台进程权限影响；拖动期间直接接收后台鼠标松键事件。
+                        let capture = match RawMouseCapture::start(hwnd) {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                eprintln!("[lyric] 后台鼠标输入注册失败: {error}");
+                                return LRESULT(0);
+                            }
+                        };
+                        input.raw_mouse.set(Some(capture));
                         input.drag.set(Some(Drag {
                             start: cursor,
                             bounds,
@@ -365,6 +382,15 @@ unsafe extern "system" fn wndproc(
                     }
                 }
                 return LRESULT(0);
+            }
+            WM_INPUT => {
+                if input.drag.get().is_some() {
+                    if let Some(flags) = raw_mouse::button_flags(lparam) {
+                        release_raw_drag(hwnd, input, flags);
+                    }
+                }
+                // 前台 Raw Input 消息需要 DefWindowProc 完成系统资源清理。
+                return DefWindowProcW(hwnd, message, wparam, lparam);
             }
             WM_LBUTTONUP => {
                 let mut cursor = mouse_point(lparam);
@@ -549,7 +575,7 @@ unsafe fn update_drag(hwnd: HWND, input: &WindowInput, drag: Drag, cursor: POINT
     }
 }
 
-pub(super) unsafe fn finish_drag(hwnd: HWND, input: &WindowInput) {
+unsafe fn finish_drag(hwnd: HWND, input: &WindowInput) {
     input.end_drag();
     if GetCapture() == hwnd {
         let _ = ReleaseCapture();
@@ -558,6 +584,7 @@ pub(super) unsafe fn finish_drag(hwnd: HWND, input: &WindowInput) {
 
 impl WindowInput {
     fn end_drag(&self) {
+        drop(self.raw_mouse.take());
         if self.drag.take().is_some() {
             self.save_bounds.set(true);
             self.dirty.set(true);
@@ -571,13 +598,10 @@ pub(super) unsafe fn update_pointer(hwnd: HWND, input: &WindowInput) -> Option<C
     let mut cursor = POINT::default();
     let has_cursor =
         (locked || input.hovered.get() || dragging) && GetCursorPos(&mut cursor).is_ok();
-    if dragging {
-        poll_drag(
-            hwnd,
-            input,
-            has_cursor.then_some(cursor),
-            GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0,
-        );
+    if let Some(drag) = input.drag.get() {
+        if has_cursor {
+            update_drag(hwnd, input, drag, cursor);
+        }
     }
     let mut rect = RECT::default();
     let has_bounds = GetWindowRect(hwnd, &mut rect).is_ok();
@@ -610,15 +634,19 @@ pub(super) unsafe fn update_pointer(hwnd: HWND, input: &WindowInput) -> Option<C
     })
 }
 
-unsafe fn poll_drag(hwnd: HWND, input: &WindowInput, cursor: Option<POINT>, button_down: bool) {
-    // 异步按键状态可能先于 WM_LBUTTONUP 更新，只用于结束拖动，按钮由窗口消息完成或取消。
-    if let Some(drag) = input.drag.get() {
-        if !button_down {
-            finish_drag(hwnd, input);
-        } else if let Some(cursor) = cursor {
-            update_drag(hwnd, input, drag, cursor);
-        }
+unsafe fn release_raw_drag(hwnd: HWND, input: &WindowInput, flags: u16) {
+    let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    if !raw_mouse::primary_button_up(flags, swapped) {
+        return;
     }
+    let Some(drag) = input.drag.get() else {
+        return;
+    };
+    let mut cursor = POINT::default();
+    if GetCursorPos(&mut cursor).is_ok() {
+        update_drag(hwnd, input, drag, cursor);
+    }
+    finish_drag(hwnd, input);
 }
 
 #[cfg(test)]
@@ -629,7 +657,63 @@ mod tests {
     };
 
     #[test]
-    fn button_release_survives_polling_before_queued_mouse_up() {
+    fn background_drag_survives_pointer_polling_and_stops_on_raw_release() {
+        unsafe {
+            let input = WindowInput::default();
+            let window =
+                ViewWindow::create(&input, (100, 100, 1200, 300), &Settings::default()).unwrap();
+            let mut bounds = RECT::default();
+            GetWindowRect(window.hwnd, &mut bounds).unwrap();
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor).unwrap();
+            for resize in [false, true] {
+                // 直接建立状态，不捕获鼠标或注册全局输入；仅移动隐藏测试窗口。
+                input.drag.set(Some(Drag {
+                    start: cursor,
+                    bounds,
+                    resize,
+                }));
+                input.save_bounds.set(false);
+                update_pointer(window.hwnd, &input);
+                assert!(input.drag.get().is_some());
+                release_raw_drag(window.hwnd, &input, 0);
+                assert!(input.drag.get().is_some());
+                release_raw_drag(window.hwnd, &input, 0xffff);
+                assert!(input.drag.get().is_none());
+                assert!(input.save_bounds.take());
+
+                let mut released = RECT::default();
+                GetWindowRect(window.hwnd, &mut released).unwrap();
+                update_pointer(window.hwnd, &input);
+                let mut after_poll = RECT::default();
+                GetWindowRect(window.hwnd, &mut after_poll).unwrap();
+                assert_eq!(released, after_poll);
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_move_without_primary_button_cancels_drag_without_a_pressed_control() {
+        unsafe {
+            let input = WindowInput::default();
+            let window =
+                ViewWindow::create(&input, (100, 100, 1200, 300), &Settings::default()).unwrap();
+            for message in [WM_MOUSEMOVE, WM_CANCELMODE, WM_CAPTURECHANGED] {
+                input.drag.set(Some(Drag {
+                    start: POINT::default(),
+                    bounds: RECT::default(),
+                    resize: false,
+                }));
+                assert!(input.pressed.get().is_none());
+                SendMessageW(window.hwnd, message, None, None);
+                assert!(input.drag.get().is_none());
+                assert!(input.save_bounds.take());
+            }
+        }
+    }
+
+    #[test]
+    fn button_release_survives_raw_input_before_queued_mouse_up() {
         unsafe {
             let input = WindowInput::default();
             // 隐藏窗口仅接收测试消息，不显示窗口、不捕获或移动鼠标。
@@ -644,7 +728,7 @@ mod tests {
                 let x = (control_center(width, control) * scale).round() as i32;
                 let y = ((CONTROL_TOP + CONTROL_SIZE * 0.5) * scale).round() as i32;
                 input.pressed.set(Some(control));
-                poll_drag(window.hwnd, &input, None, false);
+                release_raw_drag(window.hwnd, &input, 0xffff);
                 assert_eq!(input.pressed.get(), Some(control));
                 let point = LPARAM(((y << 16) | x) as isize);
                 SendMessageW(window.hwnd, WM_LBUTTONUP, None, Some(point));
@@ -703,6 +787,7 @@ mod tests {
 
     #[test]
     fn native_window_mouse_messages_move_resize_and_close() {
+        let _registration_lock = raw_mouse::REGISTRATION_TEST_LOCK.lock().unwrap();
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let input = WindowInput::default();

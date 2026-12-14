@@ -10,6 +10,7 @@ use tauri::{AppHandle, Manager};
 mod diagnostics;
 mod model;
 mod native;
+mod raw_mouse;
 mod render;
 mod window;
 use self::model::{DisplayMode, Settings, CORRECTION_KEY, SETTINGS_KEY, SETTINGS_VERSION_KEY};
