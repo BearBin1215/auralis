@@ -68,6 +68,7 @@ export function prepareFixtures(root: string, appDataDir: string) {
   mkdirSync(appDataDir, { recursive: true });
   const defaults = JSON.parse(readFileSync(new URL('../../src/shared/set.json', import.meta.url), 'utf8'));
   writeFileSync(join(appDataDir, 'config.json'), JSON.stringify({
+    lyricWindowOpen: true,
     set: {
       ...defaults,
       autoPlay: false,

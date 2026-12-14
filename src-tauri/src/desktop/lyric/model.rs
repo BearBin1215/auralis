@@ -8,6 +8,11 @@ use std::time::Instant;
 pub(super) const SETTINGS_KEY: &str = "lyricSettings";
 pub(super) const CORRECTION_KEY: &str = "lyricCorrectionMap";
 pub(super) const SETTINGS_VERSION_KEY: &str = "lyricSettingsVersion";
+pub(super) const WINDOW_OPEN_KEY: &str = "lyricWindowOpen";
+
+pub(super) fn should_restore_window(config: &Value) -> bool {
+    config[WINDOW_OPEN_KEY].as_bool().unwrap_or(false)
+}
 
 pub(super) fn song_key(id: &Value) -> String {
     id.as_str()
@@ -451,6 +456,14 @@ pub(super) fn migrate_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicitly_enabled_lyrics_are_restored() {
+        assert!(!should_restore_window(&json!({})));
+        assert!(!should_restore_window(&json!({"lyricWindowOpen": "true"})));
+        assert!(!should_restore_window(&json!({"lyricWindowOpen": false})));
+        assert!(should_restore_window(&json!({"lyricWindowOpen": true})));
+    }
 
     #[test]
     fn stopped_and_empty_snapshots_preserve_position_until_valid_seek_or_new_playback() {

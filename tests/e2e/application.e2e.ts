@@ -3,11 +3,34 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { $, browser } from '@wdio/globals';
 
-import { channel, invoke, ready, reset, root, until } from './app.ts';
+import { channel, invoke, ready, reset, root, setQueue, until } from './app.ts';
 import { duration, songsAt, startFixtureServer } from './fixtures.ts';
 
+const songs = songsAt(root);
+const readConfig = () => JSON.parse(readFileSync(join(process.env.AURALIS_E2E_APP_DATA!, 'config.json'), 'utf8'));
+
+describe('桌面歌词冷启动', () => {
+  it('恢复上次的开关状态，并保存播放栏的后续切换', async () => {
+    await ready();
+    await setQueue(songs);
+    const button = $('.music-play-bar .ri-netease-cloud-music-line');
+    const checkState = async (open: boolean) => {
+      const expected = open ? '开启' : '关闭';
+      await until(async () => (await channel<boolean>('lyric:is-open')) === open, `桌面歌词未${expected}`);
+      await until(async () => (await button.getAttribute('class'))?.includes('text-green-500') === open,
+        `播放栏未同步${expected}状态`);
+      await until(() => readConfig().lyricWindowOpen === open, `${expected}状态未写入配置`);
+    };
+
+    await checkState(true);
+    await button.click();
+    await checkState(false);
+    await button.click();
+    await checkState(true);
+  });
+});
+
 describe('真实应用与原生边界', () => {
-  const songs = songsAt(root);
   let server: Awaited<ReturnType<typeof startFixtureServer>>;
 
   before(async () => {
@@ -32,7 +55,7 @@ describe('真实应用与原生边界', () => {
     await browser.refresh();
     await ready();
     assert.equal(await browser.execute(() => location.hash), '#/set');
-    assert.equal(JSON.parse(readFileSync(join(process.env.AURALIS_E2E_APP_DATA!, 'config.json'), 'utf8')).set.musicQuality, 'higher');
+    assert.equal(readConfig().set.musicQuality, 'higher');
   });
 
   it('授权目录可读取，页面不能扩大授权或删除未登记文件', async () => {

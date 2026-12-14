@@ -15,8 +15,8 @@ mod webview_ext;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use audio::AudioEngine;
 use serde_json::{json, Value};
@@ -73,26 +73,49 @@ impl AppState {
     }
 }
 
+enum ConfigJob {
+    Save(tauri::AppHandle, &'static str, Value),
+    Flush(mpsc::Sender<()>),
+}
+
+static CONFIG_JOBS: OnceLock<mpsc::Sender<ConfigJob>> = OnceLock::new();
+
 /// 窗口事件只提交配置字段，写盘在同一工作队列中按顺序执行。
-pub(crate) fn save_native_config(app: &tauri::AppHandle, key: &str, value: Value) {
-    type SaveJob = (tauri::AppHandle, String, Value);
-    static SAVES: std::sync::OnceLock<std::sync::mpsc::Sender<SaveJob>> =
-        std::sync::OnceLock::new();
-    let sender = SAVES.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<SaveJob>();
+pub(crate) fn save_native_config(app: &tauri::AppHandle, key: &'static str, value: Value) {
+    let sender = CONFIG_JOBS.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("auralis-config".into())
             .spawn(move || {
-                while let Ok((app, key, value)) = rx.recv() {
-                    app.state::<AppState>()
-                        .mutate_config(|config| config[key] = value);
+                for job in rx {
+                    match job {
+                        ConfigJob::Save(app, key, value) => app
+                            .state::<AppState>()
+                            .mutate_config(|config| config[key] = value),
+                        ConfigJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
                 }
             })
             .expect("配置线程启动失败");
         tx
     });
-    if sender.send((app.clone(), key.into(), value)).is_err() {
+    let job = ConfigJob::Save(app.clone(), key, value);
+    if sender.send(job).is_err() {
         eprintln!("[config] 配置线程已退出");
+    }
+}
+
+fn flush_native_config() {
+    let Some(sender) = CONFIG_JOBS.get() else {
+        return;
+    };
+    let (done, saved) = mpsc::channel();
+    if sender.send(ConfigJob::Flush(done)).is_err()
+        || saved.recv_timeout(Duration::from_secs(2)).is_err()
+    {
+        eprintln!("[config] 退出前未能确认配置队列已处理完毕");
     }
 }
 
@@ -306,12 +329,11 @@ fn apply_webview_flags(config: &Value) {
 /// 专用线程按到达顺序处理，既不占界面线程，也保住同类通道之间的先后关系。
 type SendJob = (tauri::AppHandle, String, Value);
 
-static SEND_JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<SendJob>> =
-    std::sync::OnceLock::new();
+static SEND_JOBS: OnceLock<mpsc::Sender<SendJob>> = OnceLock::new();
 
-fn send_jobs() -> &'static std::sync::mpsc::Sender<SendJob> {
+fn send_jobs() -> &'static mpsc::Sender<SendJob> {
     SEND_JOBS.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<SendJob>();
+        let (tx, rx) = mpsc::channel::<SendJob>();
         std::thread::Builder::new()
             .name("auralis-ipc-send".into())
             .spawn(move || {
@@ -922,7 +944,7 @@ fn main() {
                 quitting: AtomicBool::new(false),
                 mini_mode: AtomicBool::new(false),
                 pre_mini: Mutex::new(None),
-                last_window_save: Mutex::new(Instant::now() - std::time::Duration::from_secs(1)),
+                last_window_save: Mutex::new(Instant::now() - Duration::from_secs(1)),
                 app_data_dir,
             });
 
@@ -949,6 +971,7 @@ fn main() {
             if let Err(err) = desktop::tray::init(&handle) {
                 eprintln!("[tray] 初始化失败: {err}");
             }
+            desktop::lyric::restore(&handle);
             desktop::shortcuts::init(&handle);
             // 初始化下载、曲库目录、扩展与更新状态。
             media::init(&handle);
@@ -966,7 +989,7 @@ fn main() {
             {
                 let handle = handle.clone();
                 std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_secs(5));
                     if handle.get_webview_window(MAIN_LABEL).is_none() {
                         println!("[smtc-debug] 界面已销毁");
                     }
@@ -993,11 +1016,11 @@ fn main() {
                         .map(|v| v == "1")
                         .unwrap_or(false);
                     std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(secs));
+                        std::thread::sleep(Duration::from_secs(secs));
                         desktop::window::hide_to_tray(&handle);
                         println!("[perf] 已隐藏窗口（{secs}s 后）");
                         if suspend {
-                            std::thread::sleep(std::time::Duration::from_millis(1200));
+                            std::thread::sleep(Duration::from_millis(1200));
                             if let Some(win) = handle.get_webview_window(MAIN_LABEL) {
                                 let ok = webview_ext::try_suspend(&win);
                                 println!("[perf] try_suspend 已发起={ok}");
@@ -1012,14 +1035,16 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build Auralis");
 
-    app.run(|handle, event| {
-        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+    app.run(|handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
             let state = handle.state::<AppState>();
-            // 窗口关掉不等于退出：托盘还在，播放内核还要继续跑。
+            // 关闭主窗口后，托盘与播放内核仍需运行。
             if code.is_none() && !state.quitting.load(Ordering::SeqCst) {
                 api.prevent_exit();
             }
         }
+        tauri::RunEvent::Exit => flush_native_config(),
+        _ => {}
     });
 }
 
@@ -1038,13 +1063,10 @@ mod sync_tests {
         assert!(config["set"]["activeLxMusicApiId"].is_null());
     }
 
-    #[test]
-    fn concurrent_config_changes_persist_latest_memory_state() {
-        let path =
-            std::env::temp_dir().join(format!("auralis-config-order-{}.json", std::process::id()));
-        let state = std::sync::Arc::new(AppState {
-            config: Mutex::new(json!({"counter": 0})),
-            config_path: path.clone(),
+    fn config_state(path: &std::path::Path, config: Value) -> AppState {
+        AppState {
+            config: Mutex::new(config),
+            config_path: path.to_owned(),
             seen_unknown: Mutex::default(),
             now_playing: Mutex::default(),
             playing: Mutex::new(false),
@@ -1053,7 +1075,32 @@ mod sync_tests {
             pre_mini: Mutex::default(),
             last_window_save: Mutex::new(Instant::now()),
             app_data_dir: String::new(),
-        });
+        }
+    }
+
+    #[test]
+    fn exit_flush_preserves_the_last_queued_lyric_switch() {
+        let path =
+            std::env::temp_dir().join(format!("auralis-lyric-exit-{}.json", std::process::id()));
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(config_state(&path, json!({})))
+            .build(tauri::generate_context!())
+            .unwrap();
+        for open in [true, false, true, false] {
+            save_native_config(app.handle(), "lyricWindowOpen", json!(open));
+        }
+        flush_native_config();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(saved["lyricWindowOpen"], false);
+    }
+
+    #[test]
+    fn concurrent_config_changes_persist_latest_memory_state() {
+        let path =
+            std::env::temp_dir().join(format!("auralis-config-order-{}.json", std::process::id()));
+        let state = std::sync::Arc::new(config_state(&path, json!({"counter": 0})));
         let writers: Vec<_> = (0..8)
             .map(|_| {
                 let state = state.clone();

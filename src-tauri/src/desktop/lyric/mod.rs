@@ -14,6 +14,7 @@ mod raw_mouse;
 mod render;
 mod window;
 use self::model::{DisplayMode, Settings, CORRECTION_KEY, SETTINGS_KEY, SETTINGS_VERSION_KEY};
+use self::native::VisibilityRequest;
 use crate::{ipc_util, AppState, MAIN_LABEL};
 
 const BOUNDS_KEY: &str = "lyricWindowBounds";
@@ -21,6 +22,18 @@ const BOUNDS_KEY: &str = "lyricWindowBounds";
 pub fn init(app: &AppHandle) {
     let _ = app.manage(native::NativeState::default());
 }
+
+pub fn restore(app: &AppHandle) {
+    if app
+        .state::<AppState>()
+        .config
+        .lock()
+        .is_ok_and(|config| model::should_restore_window(&config))
+    {
+        native::set_visibility(app, VisibilityRequest::Restore);
+    }
+}
+
 pub fn is_open(app: &AppHandle) -> bool {
     native::is_open(app)
 }
@@ -32,12 +45,8 @@ pub fn unlock(app: &AppHandle) {
     tauri::async_runtime::spawn_blocking(move || set_locked(&app, false));
 }
 
-pub fn open(app: &AppHandle) {
-    native::set_visibility(app, Some(true));
-}
-
-pub fn close(app: &AppHandle) {
-    native::set_visibility(app, Some(false));
+pub fn toggle(app: &AppHandle) {
+    native::set_visibility(app, VisibilityRequest::Toggle);
 }
 
 fn notify_window_state(app: &AppHandle) {
@@ -55,13 +64,10 @@ fn notify_window_state(app: &AppHandle) {
     });
 }
 
-pub fn toggle(app: &AppHandle) {
-    native::set_visibility(app, None);
-}
-
 pub fn handle_send(app: &AppHandle, channel: &str, args: &Value) -> bool {
     match channel {
-        "open-lyric" => open(app),
+        "open-lyric" => native::set_visibility(app, VisibilityRequest::Open),
+        "close-lyric" => native::set_visibility(app, VisibilityRequest::Close),
         "toggle-lyric" => toggle(app),
         "send-lyric" => {
             if let Some((document, song)) =
@@ -70,7 +76,6 @@ pub fn handle_send(app: &AppHandle, channel: &str, args: &Value) -> bool {
                 native::set_document(app, document, song);
             }
         }
-        "close-lyric" => close(app),
         #[cfg(debug_assertions)]
         "debug-lyric-lock" if crate::debug_ipc_enabled() => {
             if let Some(locked) = ipc_util::bool_at(args, 0) {

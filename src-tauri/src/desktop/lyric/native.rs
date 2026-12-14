@@ -25,24 +25,40 @@ pub(super) fn is_open(app: &AppHandle) -> bool {
     app.state::<NativeState>().is_open()
 }
 
-pub(super) fn set_visibility(app: &AppHandle, open: Option<bool>) {
+pub(super) enum VisibilityRequest {
+    Restore,
+    Open,
+    Close,
+    Toggle,
+}
+
+pub(super) fn set_visibility(app: &AppHandle, request: VisibilityRequest) {
     let state = app.state::<NativeState>();
     let Ok(mut window) = state.0.lock() else {
         return;
     };
-    window.requested = open.unwrap_or(!window.requested);
+    let requested = match request {
+        VisibilityRequest::Restore | VisibilityRequest::Open => true,
+        VisibilityRequest::Close => false,
+        VisibilityRequest::Toggle => !window.requested,
+    };
+    if requested == window.requested {
+        return;
+    }
     if let Some(sender) = &window.actions {
         sender.wake.signal();
-    } else if window.requested {
+    } else if requested {
         if let Err(error) = state.start(app, &mut window) {
-            window.requested = false;
             eprintln!("[lyric] 原生歌词窗口线程启动失败: {error}");
             drop(window);
             super::notify_window_state(app);
+            return;
         }
-    } else {
-        drop(window);
-        super::notify_window_state(app);
+    }
+    window.requested = requested;
+    // 按请求顺序保存用户选择，窗口线程退出或重建时不回写可见状态。
+    if !matches!(request, VisibilityRequest::Restore) {
+        crate::save_native_config(app, model::WINDOW_OPEN_KEY, json!(requested));
     }
 }
 
@@ -290,12 +306,8 @@ unsafe fn run(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if input.closing.get() {
-            if let Ok(mut window) = state.0.lock() {
-                window.requested = false;
-            }
-            state.save_bounds(app, hwnd);
-            return Ok(());
+        if input.closing.take() {
+            set_visibility(app, VisibilityRequest::Close);
         }
         if !state.requested() {
             state.save_bounds(app, hwnd);
@@ -435,7 +447,7 @@ fn activate_control(app: &AppHandle, hwnd: HWND, control: Control, settings: &Se
         Control::Translation => super::toggle_translation(app),
         Control::DisplayMode => super::cycle_mode(app),
         Control::Lock => super::toggle_lock(app),
-        Control::Close => super::close(app),
+        Control::Close => set_visibility(app, VisibilityRequest::Close),
     }
 }
 
