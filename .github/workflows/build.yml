@@ -1,15 +1,14 @@
 name: build
 
 # 自用/小圈子发布：手动触发或推 v* tag 时在 Windows 上打包，产物挂到 Release。
-# 推 main 也运行同一流程，用于维护默认分支的 Rust 构建缓存：GitHub Actions 缓存按 ref 隔离，
-# tag 运行只能读取默认分支的缓存，读不到其他 tag 写入的缓存。
+# 需要预热依赖编译缓存时，可在 main 分支手动触发一次：GitHub Actions 缓存按 ref 隔离，
+# tag 运行只能读取默认分支的缓存，读不到其他 tag 写入的缓存；缓存 key 不含版本号，
+# 依赖未变时一次预热可供后续多个版本复用。
 # pnpm 版本由 package.json 的 packageManager 字段决定；Node 使用当前 LTS。
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
     tags:
       - "v*"
 
@@ -34,7 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "src-tauri -> target"
-          # 只写入分支作用域的缓存；tag 运行写入的缓存其他 tag 无法复用
+          # 只写入分支作用域（main 手动触发）的缓存；tag 运行写入的缓存其他 tag 无法复用
           save-if: ${{ github.ref_type == 'branch' }}
 
       - name: Install dependencies
@@ -91,7 +90,6 @@ jobs:
           Get-Content "SHA256SUMS.txt"
 
       - name: Upload workflow artifacts
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: auralis-windows-x64

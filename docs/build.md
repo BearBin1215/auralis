@@ -59,7 +59,7 @@ pnpm typecheck    # 渲染层与 TypeScript 测试类型检查
 
 ## CI
 
-`.github/workflows/build.yml`，推 `main` 或 `v*` tag 触发，自动执行类型检查、Clippy、Rust 单元测试、前端单元测试、E2E 冒烟测试与安装注册回归。`main` 运行用于校验并维护默认分支的 Rust 构建缓存（GitHub Actions 缓存按 ref 隔离，tag 运行只能读取默认分支的缓存，读不到其他 tag 的缓存，因此 `main` 上预热后发版构建可复用依赖产物）；tag 运行额外把安装包/便携包/校验和挂到 Release，自动的 `main` 运行不上传工作流产物。Release 正文由工作流从 `CHANGELOG.md` 提取对应版本小节生成，缺少该版本小节时回退为更新日志链接。E2E 失败时上传 `test-results/` 中的日志、截图和状态快照。
+`.github/workflows/build.yml`，推 `v*` tag 或手动触发，自动执行类型检查、Clippy、Rust 单元测试、前端单元测试、E2E 冒烟测试与安装注册回归，打包并把 tag 运行的安装包/便携包/校验和挂到 Release。GitHub Actions 缓存按 ref 隔离，tag 运行只能读取默认分支（`main`）的缓存，读不到其他 tag 的缓存；缓存 key 按依赖锁定文件计算且不含版本号，因此在 `main` 上手动触发一次后，依赖未变时后续多个版本的 tag 构建都可复用依赖编译产物（依赖变化或缓存 7 天未被访问后需重新预热），tag 运行本身不写入缓存。Release 正文由工作流从 `CHANGELOG.md` 提取对应版本小节生成，缺少该版本小节时回退为更新日志链接。E2E 失败时上传 `test-results/` 中的日志、截图和状态快照。
 
 ## 安装包行为
 
