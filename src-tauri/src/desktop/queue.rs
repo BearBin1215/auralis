@@ -797,6 +797,14 @@ fn truncate(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect::<String>() + "..."
 }
 
+/// 仅返回队列长度，不克隆歌曲列表；供远程状态等只需要数量的调用方使用。
+pub fn length() -> usize {
+    queue_state()
+        .lock()
+        .map(|slot| slot.songs.len())
+        .unwrap_or(0)
+}
+
 /// 当前队列 + 内核播放状态的快照。
 ///
 /// 两个用途：

@@ -41,11 +41,16 @@ const MAX_CACHE_SIZE_MB: u64 = 102_400;
 const DEFAULT_POLICY: &str = "lru";
 /// 同时只允许一首歌在写缓存，避免多次重开同一首时互相覆盖。
 const MAX_TRACKED_URLS: usize = 512;
+/// 命中时刷新访问时间并回写索引的最小间隔；短时间内重复探测或播放不必反复写整份索引。
+const ACCESS_TOUCH_INTERVAL_MS: u64 = 60_000;
 /// 网易云直链的稳定分界标记；标记之前的路径段（时间戳、随机串）每次取址都会变。
 const NETEASE_STABLE_MARKERS: [&str; 2] = ["/jd-musicrep-ts/", "/jdymusic/"];
 
 /// 缓存索引的读改写串行执行（多个 IPC 调用、播放线程都可能同时改它）。
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+/// 最近一次读写的索引副本，避免每次命中查询都重新读取并解析整份 `disk-cache.json`。
+/// 只反映本进程的读写，外部直接修改磁盘索引不会被感知。
+static STORE_MEMORY: Mutex<Option<(PathBuf, CacheStore)>> = Mutex::new(None);
 
 /// 缓存「代次」：清理 / 迁移目录时加一。
 ///
@@ -78,7 +83,7 @@ struct CacheEntry {
 }
 
 /// 缓存索引。
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct CacheStore {
     music_entries: BTreeMap<String, CacheEntry>,
@@ -152,15 +157,30 @@ fn cleanup_partials(dir: &Path) {
 }
 
 fn load_store(config: &CacheConfig) -> CacheStore {
-    let Ok(text) = fs::read_to_string(&config.store_path) else {
-        return CacheStore::default();
-    };
-    match serde_json::from_str(&text) {
-        Ok(store) => store,
-        Err(err) => {
-            eprintln!("[cache] 缓存索引解析失败，按空索引处理: {err}");
-            CacheStore::default()
+    if let Ok(cache) = STORE_MEMORY.lock() {
+        if let Some((path, store)) = cache.as_ref() {
+            if *path == config.store_path {
+                return store.clone();
+            }
         }
+    }
+    let store = match fs::read_to_string(&config.store_path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!("[cache] 缓存索引解析失败，按空索引处理: {err}");
+                CacheStore::default()
+            }
+        },
+        Err(_) => CacheStore::default(),
+    };
+    remember_store(config, &store);
+    store
+}
+
+fn remember_store(config: &CacheConfig, store: &CacheStore) {
+    if let Ok(mut cache) = STORE_MEMORY.lock() {
+        *cache = Some((config.store_path.clone(), store.clone()));
     }
 }
 
@@ -186,7 +206,9 @@ fn save_store(config: &CacheConfig, store: &CacheStore) {
     if let Err(err) = fs::rename(&temp, &config.store_path) {
         eprintln!("[cache] 缓存索引替换失败: {err}");
         let _ = fs::remove_file(&temp);
+        return;
     }
+    remember_store(config, store);
 }
 
 fn store_lock() -> MutexGuard<'static, ()> {
@@ -200,6 +222,16 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 访问时间超过节流间隔时才刷新并需要回写索引。
+fn touch_entry(entry: &mut CacheEntry, now: u64) -> bool {
+    if now.saturating_sub(entry.last_access_at) >= ACCESS_TOUCH_INTERVAL_MS {
+        entry.last_access_at = now;
+        true
+    } else {
+        false
+    }
 }
 
 // ============================================================================
@@ -413,10 +445,13 @@ fn lookup_in(config: &CacheConfig, key: &str) -> Option<PathBuf> {
             .map(|meta| meta.is_file() && meta.len() == entry.size)
             .unwrap_or(false);
     if valid {
-        if let Some(slot) = store.music_entries.get_mut(key) {
-            slot.last_access_at = now_ms();
+        let refreshed = store
+            .music_entries
+            .get_mut(key)
+            .is_some_and(|slot| touch_entry(slot, now_ms()));
+        if refreshed {
+            save_store(config, &store);
         }
-        save_store(config, &store);
         return Some(path);
     }
 
@@ -754,10 +789,13 @@ pub fn get_cached_lyric(app: &AppHandle, args: &Value) -> Value {
         return Value::Null;
     };
 
-    if let Some(entry) = store.lyric_entries.get_mut(&key) {
-        entry.last_access_at = now_ms();
+    let refreshed = store
+        .lyric_entries
+        .get_mut(&key)
+        .is_some_and(|entry| touch_entry(entry, now_ms()));
+    if refreshed {
+        save_store(&config, &store);
     }
-    save_store(&config, &store);
     value
 }
 

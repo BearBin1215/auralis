@@ -99,7 +99,9 @@ struct Session {
     artist: String,
     album: String,
     playing: bool,
+    closed: bool,
     duration_secs: f64,
+    position_secs: f64,
     last_timeline: std::time::Instant,
 }
 
@@ -233,7 +235,9 @@ fn attach_session(app: &AppHandle, hwnd: HWND) -> Result<Session, String> {
             artist: String::new(),
             album: String::new(),
             playing: false,
+            closed: false,
             duration_secs: 0.0,
+            position_secs: 0.0,
             last_timeline: std::time::Instant::now() - Duration::from_secs(5),
         })
     }
@@ -296,7 +300,9 @@ fn refresh(app: &AppHandle, engine: &Arc<AudioEngine>, session: &mut Session) {
         .unwrap_or("")
         .to_string();
 
-    if title != session.title || artist != session.artist || album != session.album {
+    let track_changed =
+        title != session.title || artist != session.artist || album != session.album;
+    if track_changed {
         session.title = title.clone();
         session.artist = artist.clone();
         session.album = album.clone();
@@ -323,16 +329,24 @@ fn refresh(app: &AppHandle, engine: &Arc<AudioEngine>, session: &mut Session) {
     } else {
         MediaPlaybackStatus::Paused
     };
-    if playing != session.playing || next_status == MediaPlaybackStatus::Closed {
+    let is_closed = next_status == MediaPlaybackStatus::Closed;
+    if is_closed != session.closed || (!is_closed && playing != session.playing) {
+        session.closed = is_closed;
         session.playing = playing;
         let _ = session.controls.SetPlaybackStatus(next_status);
     }
 
-    if has_track && (duration - session.duration_secs).abs() > 0.5 {
+    let duration_changed = has_track && (duration - session.duration_secs).abs() > 0.5;
+    if duration_changed {
         session.duration_secs = duration;
     }
-    if has_track && session.last_timeline.elapsed() >= Duration::from_millis(900) {
+    let position_changed = (position - session.position_secs).abs() > 0.05;
+    let timeline_due = session.last_timeline.elapsed() >= Duration::from_millis(900);
+    if has_track
+        && (track_changed || (timeline_due && (playing || duration_changed || position_changed)))
+    {
         session.last_timeline = std::time::Instant::now();
+        session.position_secs = position;
         if let Ok(timeline) = SystemMediaTransportControlsTimelineProperties::new() {
             let _ = timeline.SetStartTime(TimeSpan { Duration: 0 });
             let _ = timeline.SetEndTime(TimeSpan {

@@ -1,8 +1,9 @@
-//! 播放内核：rodio 输出 + 自建解码链（HTTP Range 流 + symphonia + 10 段 EQ）。
+//! 播放内核：rodio 输出 + 自建解码链（HTTP Range 流 + local 文件 + symphonia + 10 段 EQ）。
 //!
-//! 线程模型：所有 rodio / cpal 对象（`OutputStream`、`Sink` 都不保证 Send）只活在
-//! 一条名为 `auralis-audio` 的线程里，命令通过 mpsc 送进去、用一次性通道回收结果。
-//! 渲染层只跟 `AudioEngine` 交互，因此窗口隐藏、WebView 挂起都不会打断播放。
+//! 线程模型：rodio / cpal 对象（`OutputStream` 等）只活在名为 `auralis-audio` 的线程里，
+//! 命令通过 mpsc 送进去、用一次性通道回收结果；解码与 DSP 在独立的 `auralis-decode`
+//! 线程完成，声卡回调只读取有界 PCM 缓冲。渲染层只跟 `AudioEngine` 交互，因此窗口隐藏、
+//! WebView 挂起都不会打断播放。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -10,12 +11,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::eq::{EqHandle, EqParams, EqSource};
+use super::session::{self, PlaybackSession};
 use super::source::SourceReader;
 
 /// 播放进度事件的推送间隔。
@@ -27,17 +29,12 @@ const IDLE_SLICE: Duration = Duration::from_millis(60);
 /// symphonia 估出的总时长和真实解码帧数之间可能差零点几秒（mp3 尤其明显），
 /// 最后一秒内都算播到结尾；再收紧会把真正播完的歌误判成解码失败。
 const END_POSITION_TOLERANCE: f64 = 1.0;
-/// 解码链刚挂上时的启动宽限。
-///
-/// 极少数设备上 sink 刚 append 时会有一个很短的空窗口，这段时间内位置还在起点附近
-/// 就先不下结论，避免把「还没开始出声」误判成异常中止。
-const STARTUP_GRACE: Duration = Duration::from_secs(2);
-/// 启动宽限内认为「位置还在起点」的阈值（秒）。
-const STARTUP_POSITION: f64 = 0.2;
 /// 默认设备检查与输出失败后的重试间隔；暂停和前台状态也参与检查。
 const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// 指定设备只在低频检查时枚举，避免反复激活蓝牙端点。
 const SPECIFIC_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// 共享模式输出缓冲的目标时长；提高单次回调的容错空间。
+const OUTPUT_BUFFER_MS: u64 = 30;
 
 /// 歌曲结束后将结束时的 revision 交给原生队列，防止旧事件推进已经切换的曲目。
 ///
@@ -80,6 +77,8 @@ struct Snapshot {
     /// 当前输出流实际打开的设备名，供状态查询与排障。
     device_name: Option<String>,
     recovering_output: bool,
+    /// 当前输出缓冲帧数，供状态查询与排障。
+    buffer_frames: u32,
 }
 
 enum Cmd {
@@ -145,13 +144,12 @@ impl AudioEngine {
             snap: snap.clone(),
             eq: eq.clone(),
             stream: None,
-            sink: None,
+            session: None,
             url: None,
             duration: Duration::ZERO,
             sample_rate: 44100,
             channels: 2,
             base_secs: 0.0,
-            opened_at: Instant::now(),
             rate: 1.0,
             volume: 1.0,
             paused: false,
@@ -159,6 +157,7 @@ impl AudioEngine {
             device_id: String::new(),
             device_name: None,
             output_failed: Arc::new(AtomicBool::new(false)),
+            buffer_frames: 0,
             recovering_output: false,
             next_output_check: Instant::now(),
             next_specific_check: Instant::now() + SPECIFIC_CHECK_INTERVAL,
@@ -301,6 +300,8 @@ impl AudioEngine {
             "deviceId": snap.device_id,
             "deviceName": snap.device_name,
             "recoveringOutput": snap.recovering_output,
+            "underruns": session::total_underruns(),
+            "bufferFrames": snap.buffer_frames,
         })
     }
 
@@ -315,16 +316,14 @@ struct Worker {
     snap: Arc<Mutex<Snapshot>>,
     eq: Arc<EqHandle>,
     stream: Option<OutputStream>,
-    sink: Option<Sink>,
+    session: Option<PlaybackSession>,
     url: Option<String>,
     duration: Duration,
     /// 解码器给的采样率与声道数（用于回报给渲染层）。
     sample_rate: u32,
     channels: u16,
-    /// 当前链从哪一秒开始（重建/跳转后 sink 位置归零，用它换算真实进度）。
+    /// 当前链从哪一秒开始（重建/跳转后计数归零，用它换算真实进度）。
     base_secs: f64,
-    /// 当前解码链挂到输出上的时刻（用于启动宽限，见 `STARTUP_GRACE`）。
-    opened_at: Instant,
     rate: f32,
     volume: f32,
     paused: bool,
@@ -335,6 +334,8 @@ struct Worker {
     device_name: Option<String>,
     /// 每条输出流独立持有错误标志；旧流的迟到回调不会污染新流。
     output_failed: Arc<AtomicBool>,
+    /// 当前输出流的缓冲帧数；0 表示回退到系统默认周期。
+    buffer_frames: u32,
     recovering_output: bool,
     next_output_check: Instant,
     next_specific_check: Instant,
@@ -438,8 +439,8 @@ impl Worker {
             }
             Cmd::SetVolume(volume) => {
                 self.volume = volume;
-                if let Some(sink) = &self.sink {
-                    sink.set_volume(volume);
+                if let Some(session) = &self.session {
+                    session.set_volume(volume);
                 }
                 self.emit_state();
             }
@@ -473,12 +474,16 @@ impl Worker {
         }
     }
 
-    /// 建解码链并挂到输出上；`start_secs` 是媒体时间（秒）。
-    fn open_chain(&mut self, url: &str, start_secs: f64, paused: bool) -> Result<PlayInfo, String> {
-        self.ensure_stream()?;
-        // 地址形态（在线流 / 本地 local://、file://、裸路径）由 source 模块识别，
-        // 解码链看到的只是一个 Read + Seek 数据源。在线地址在这里先查磁盘缓存：
-        // 命中就开本地文件（毫秒级、可精确 seek），未命中才建 HTTP 连接并边读边写缓存。
+    fn is_playing(&self) -> bool {
+        self.session.is_some() && !self.paused && !self.recovering_output
+    }
+
+    /// 打开数据源并构造解码链；定位与格式识别仍在命令线程完成。
+    fn build_chain(
+        &self,
+        url: &str,
+        start_secs: f64,
+    ) -> Result<(Chain, Duration, u32, u16), String> {
         let reader = SourceReader::open_cached(&self.app, url)?;
         let mut decoder = reader
             .into_decoder()
@@ -496,24 +501,42 @@ impl Worker {
 
         let eq_source = EqSource::new(decoder, self.eq.clone());
         let chain: Chain = eq_source.speed(self.rate);
+        Ok((chain, duration, sample_rate, channels))
+    }
 
+    fn start_session(
+        &self,
+        chain: Chain,
+        output: &OutputStream,
+        paused: bool,
+    ) -> Result<PlaybackSession, String> {
+        let config = output.config();
+        PlaybackSession::start(
+            chain,
+            config.channel_count(),
+            config.sample_rate(),
+            self.volume,
+            paused,
+            output.mixer(),
+        )
+    }
+
+    /// 建解码链并挂到输出上；`start_secs` 是媒体时间（秒）。
+    fn open_chain(&mut self, url: &str, start_secs: f64, paused: bool) -> Result<PlayInfo, String> {
+        self.session = None;
+        self.ensure_stream()?;
+        let (chain, duration, sample_rate, channels) = self.build_chain(url, start_secs)?;
         let Some(stream) = &self.stream else {
             return Err("音频输出未就绪".into());
         };
-        let sink = Sink::connect_new(stream.mixer());
-        if paused {
-            sink.pause();
-        }
-        sink.set_volume(self.volume);
-        sink.append(chain);
+        let session = self.start_session(chain, stream, paused)?;
 
-        self.sink = Some(sink);
+        self.session = Some(session);
         self.url = Some(url.to_string());
         self.duration = duration;
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.base_secs = start_secs;
-        self.opened_at = Instant::now();
         self.paused = paused;
         self.ended = false;
         self.recovering_output = false;
@@ -538,14 +561,16 @@ impl Worker {
         }
         let output = open_output(&self.device_id)?;
         println!(
-            "[audio] 输出流已打开 sr={} ch={} device={}",
+            "[audio] 输出流已打开 sr={} ch={} buffer_frames={} device={}",
             output.stream.config().sample_rate(),
             output.stream.config().channel_count(),
+            output.buffer_frames,
             output.name
         );
         self.device_id = output.id;
         self.device_name = Some(output.name);
         self.output_failed = output.failed;
+        self.buffer_frames = output.buffer_frames;
         self.stream = Some(output.stream);
         self.sync_device_selection();
         if let Ok(mut snap) = self.snap.lock() {
@@ -555,8 +580,8 @@ impl Worker {
     }
 
     fn pause(&mut self) -> Result<(), String> {
-        if let Some(sink) = &self.sink {
-            sink.pause();
+        if let Some(session) = &self.session {
+            session.pause();
         }
         if self.url.is_some() {
             self.paused = true;
@@ -574,7 +599,7 @@ impl Worker {
         if self.output_failed.load(Ordering::Acquire)
             || self.recovering_output
             || self.stream.is_none()
-            || self.sink.is_none()
+            || self.session.is_none()
             || default_changed
         {
             self.begin_output_recovery();
@@ -586,8 +611,8 @@ impl Worker {
             }
             return result;
         }
-        if let Some(sink) = &self.sink {
-            sink.play();
+        if let Some(session) = &self.session {
+            session.resume();
             self.paused = false;
             self.ended = false;
             self.last_progress = Instant::now();
@@ -597,7 +622,7 @@ impl Worker {
     }
 
     fn stop_playback(&mut self) {
-        self.sink = None;
+        self.session = None;
         self.url = None;
         self.duration = Duration::ZERO;
         self.base_secs = 0.0;
@@ -632,7 +657,6 @@ impl Worker {
             return Ok(target);
         }
         let was_paused = self.paused;
-        self.sink = None;
         self.open_chain(&url, target, was_paused)?;
         self.emit_state();
         Ok(target)
@@ -650,7 +674,7 @@ impl Worker {
             self.update_snapshot(position);
             return Ok(());
         }
-        if self.sink.is_none() {
+        if self.session.is_none() {
             self.update_snapshot(0.0);
             return Ok(());
         }
@@ -658,7 +682,6 @@ impl Worker {
             return Ok(());
         };
         let was_paused = self.paused;
-        self.sink = None;
         if let Err(err) = self.open_chain(&url, position, was_paused) {
             self.rate = old;
             return Err(err);
@@ -713,53 +736,35 @@ impl Worker {
             return Ok(());
         };
         let was_paused = self.paused;
-
-        let reader = SourceReader::open_cached(&self.app, &url)?;
-        let mut decoder = reader
-            .into_decoder()
-            .map_err(|err| format!("解码器初始化失败: {err}"))?;
-        let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
-        let sample_rate = decoder.sample_rate();
-        let channels = decoder.channels();
-        let output = open_output(device_id)?;
         let position = self.position_secs();
-        if position > 0.5 {
-            decoder
-                .try_seek(Duration::from_secs_f64(position))
-                .map_err(|err| format!("跳转失败: {err}"))?;
-        }
-        let eq_source = EqSource::new(decoder, self.eq.clone());
-        let chain: Chain = eq_source.speed(self.rate);
-        let sink = Sink::connect_new(output.stream.mixer());
-        // 新链先保持暂停，避免新旧输出短暂叠加或重复消耗进度。
-        sink.pause();
-        sink.set_volume(self.volume);
-        sink.append(chain);
+        let (chain, duration, sample_rate, channels) = self.build_chain(&url, position)?;
+        let output = open_output(device_id)?;
+        // 新链保持暂停：既避免新旧输出短暂叠加，也让解码线程先把缓冲填满。
+        let session = self.start_session(chain, &output.stream, true)?;
         if output.failed.load(Ordering::Acquire) {
             return Err("新音频输出已失效，等待设备就绪后重试".into());
         }
 
         // 新链已经就绪：从这里开始替换旧输出流，不再有失败分支。
-        self.sink = None;
         self.stream = Some(output.stream);
-        self.sink = Some(sink);
+        self.session = Some(session);
         self.device_id = output.id;
         self.device_name = Some(output.name);
         self.output_failed = output.failed;
+        self.buffer_frames = output.buffer_frames;
         self.recovering_output = false;
         self.duration = duration;
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.base_secs = position;
-        self.opened_at = Instant::now();
         self.paused = was_paused;
         self.ended = false;
         self.last_progress = Instant::now();
         self.next_output_check = Instant::now() + OUTPUT_CHECK_INTERVAL;
         self.next_specific_check = Instant::now() + SPECIFIC_CHECK_INTERVAL;
         if !was_paused {
-            if let Some(sink) = &self.sink {
-                sink.play();
+            if let Some(session) = &self.session {
+                session.resume();
             }
         }
         self.sync_device_selection();
@@ -776,9 +781,7 @@ impl Worker {
             return;
         }
         let position = self.position_secs();
-        if let Some(sink) = &self.sink {
-            sink.pause();
-        }
+        self.session = None;
         self.base_secs = position;
         self.recovering_output = true;
         self.next_output_check = Instant::now();
@@ -853,14 +856,18 @@ impl Worker {
         if self.recovering_output {
             return self.base_secs;
         }
-        match &self.sink {
-            Some(sink) => self.base_secs + sink.get_pos().as_secs_f64() * self.rate as f64,
+        match &self.session {
+            Some(session) => {
+                self.base_secs
+                    + session.frames_played() as f64 / session.output_rate() as f64
+                        * self.rate as f64
+            }
             None => 0.0,
         }
     }
 
     fn update_snapshot(&mut self, position: f64) {
-        let playing = self.sink.is_some() && !self.paused && !self.recovering_output;
+        let playing = self.is_playing();
         if let Ok(mut snap) = self.snap.lock() {
             snap.playing = playing;
             snap.paused = self.paused;
@@ -869,30 +876,29 @@ impl Worker {
             snap.rate = self.rate;
             snap.url = self.url.clone();
             snap.recovering_output = self.recovering_output;
+            snap.buffer_frames = self.buffer_frames;
         }
     }
 
     fn tick(&mut self) {
         self.check_output();
-        if self.sink.is_none() || self.recovering_output {
+        if self.session.is_none() || self.recovering_output {
             return;
         }
         let position = self.position_secs();
         let duration = self.duration_secs();
 
-        // 输出队列耗尽检测：正常播完和「解码/网络中断」在这里长得很像，
-        // 必须用「位置是否到了结尾」区分，不能一律当成 end 发出去。
+        // 解码线程写完且缓冲已全部输出才判定结束；按位置区分自然播完与异常中止。
         if !self.paused && !self.ended {
-            let empty = self.sink.as_ref().map(Sink::empty).unwrap_or(true);
-            if empty {
-                // 启动宽限内位置还在起点：先观察，避免把「还没开始出声」判成失败。
-                let warming_up =
-                    position <= STARTUP_POSITION && self.opened_at.elapsed() < STARTUP_GRACE;
-                if !warming_up {
-                    let kind = classify_stop(duration, position);
-                    self.finish_playback(kind, position);
-                    return;
-                }
+            let drained = self
+                .session
+                .as_ref()
+                .map(PlaybackSession::is_drained)
+                .unwrap_or(true);
+            if drained {
+                let kind = classify_stop(duration, position);
+                self.finish_playback(kind, position);
+                return;
             }
         }
 
@@ -926,7 +932,7 @@ impl Worker {
             StopKind::Finished => duration.max(position),
             StopKind::Aborted => position,
         };
-        self.sink = None;
+        self.session = None;
         self.url = None;
         let revision = if let Ok(mut snap) = self.snap.lock() {
             snap.playing = false;
@@ -980,7 +986,7 @@ impl Worker {
         }
         self.dump_status(position);
         if let Some(state) = self.app.try_state::<crate::AppState>() {
-            let playing = self.sink.is_some() && !self.paused && !self.recovering_output;
+            let playing = self.is_playing();
             let changed = if let Ok(mut value) = state.playing.lock() {
                 let changed = *value != playing;
                 *value = playing;
@@ -998,7 +1004,7 @@ impl Worker {
         let status = json!({
             "type": "state",
             "rate": self.rate,
-            "playing": self.sink.is_some() && !self.paused && !self.recovering_output,
+            "playing": self.is_playing(),
             "paused": self.paused,
             "recoveringOutput": self.recovering_output,
             "positionSecs": position,
@@ -1014,13 +1020,15 @@ impl Worker {
             return;
         };
         let payload = json!({
-            "playing": self.sink.is_some() && !self.paused && !self.recovering_output,
+            "playing": self.is_playing(),
             "paused": self.paused,
             "recoveringOutput": self.recovering_output,
             "positionSecs": position,
             "durationSecs": self.duration_secs(),
             "rate": self.rate,
             "url": self.url,
+            "underruns": session::total_underruns(),
+            "bufferFrames": self.buffer_frames,
         });
         if let Err(err) = std::fs::write(path, payload.to_string()) {
             eprintln!("[audio] 状态文件写入失败: {err}");
@@ -1034,26 +1042,28 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.sink = None;
-        self.stream = None;
-    }
-}
-
 struct OpenedOutput {
     stream: OutputStream,
     id: String,
     name: String,
     failed: Arc<AtomicBool>,
+    buffer_frames: u32,
 }
 
 fn open_output_device(device: rodio::Device, specific: bool) -> Result<OpenedOutput, String> {
+    use rodio::cpal::traits::DeviceTrait;
     let name = device_label(&device);
     let failed = Arc::new(AtomicBool::new(false));
     let callback_flag = failed.clone();
-    let stream = OutputStreamBuilder::from_device(device)
-        .map_err(|err| format!("读取音频输出配置失败: {err}"))?
+    let config = device
+        .default_output_config()
+        .map_err(|err| format!("读取音频输出配置失败: {err}"))?;
+    let buffer_frames =
+        (config.sample_rate().0 as u64 * OUTPUT_BUFFER_MS / 1000).clamp(256, 8192) as u32;
+    let stream = OutputStreamBuilder::default()
+        .with_device(device)
+        .with_supported_config(&config)
+        .with_buffer_size(rodio::cpal::BufferSize::Fixed(buffer_frames))
         .with_error_callback(move |err| {
             // WASAPI 在设备失效后可能终止输出线程；这里只置位，由 auralis-audio 重建。
             callback_flag.store(true, Ordering::Release);
@@ -1061,6 +1071,13 @@ fn open_output_device(device: rodio::Device, specific: bool) -> Result<OpenedOut
         })
         .open_stream_or_fallback()
         .map_err(|err| format!("打开音频输出失败: {err}"))?;
+    let actual_buffer = match stream.config().buffer_size() {
+        rodio::cpal::BufferSize::Fixed(frames) => *frames,
+        rodio::cpal::BufferSize::Default => 0,
+    };
+    if actual_buffer == 0 {
+        eprintln!("[audio] 固定输出缓冲不可用，已回退为系统默认周期");
+    }
     Ok(OpenedOutput {
         stream,
         id: if specific {
@@ -1070,6 +1087,7 @@ fn open_output_device(device: rodio::Device, specific: bool) -> Result<OpenedOut
         },
         name,
         failed,
+        buffer_frames: actual_buffer,
     })
 }
 
@@ -1324,8 +1342,10 @@ mod tests {
         SPECIFIC_CHECK_INTERVAL,
     };
     use crate::audio::eq::EqHandle;
+    use crate::audio::session::PlaybackSession;
     use crate::audio::source::write_test_wav;
-    use rodio::{buffer::SamplesBuffer, Sink};
+    use rodio::buffer::SamplesBuffer;
+    use rodio::mixer::{mixer, MixerSource};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1350,21 +1370,34 @@ mod tests {
         assert!(worker.snap.lock().unwrap().url.is_none());
     }
 
+    /// 模拟声卡回调：解码线程完成预缓冲后应能取到非静音样本。
     #[cfg(windows)]
-    fn test_worker(
-        app: &tauri::AppHandle,
-        rate: f32,
-        paused: bool,
-    ) -> (Worker, rodio::queue::SourcesQueueOutput) {
+    fn next_audible(samples: &mut MixerSource) -> bool {
+        for _ in 0..5_000 {
+            if samples.next().is_some_and(|sample| sample != 0.0) {
+                for _ in 0..300 {
+                    let _ = samples.next();
+                }
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn test_worker(app: &tauri::AppHandle, rate: f32, paused: bool) -> (Worker, MixerSource) {
         crate::desktop::lyric::init(app);
-        let (sink, mut samples) = Sink::new();
-        sink.append(SamplesBuffer::new(1, 8_000, vec![0.5; 80_000]));
-        for _ in 0..4_000 {
-            assert_eq!(samples.next(), Some(0.5));
-        }
-        if paused {
-            sink.pause();
-        }
+        let (controller, samples) = mixer(1, 8_000);
+        let session = PlaybackSession::start(
+            SamplesBuffer::new(1, 8_000, vec![0.5; 80_000]),
+            1,
+            8_000,
+            0.5,
+            paused,
+            &controller,
+        )
+        .expect("创建测试会话失败");
         let worker = Worker {
             app: app.clone(),
             snap: Arc::new(Mutex::new(Snapshot {
@@ -1373,13 +1406,12 @@ mod tests {
             })),
             eq: Arc::new(EqHandle::default()),
             stream: None,
-            sink: Some(sink),
+            session: Some(session),
             url: Some("local:///C:/definitely-not-here/rate-test.wav".into()),
             duration: Duration::from_secs(10),
             sample_rate: 8_000,
             channels: 1,
             base_secs: 2.0,
-            opened_at: Instant::now(),
             rate,
             volume: 0.5,
             paused,
@@ -1387,6 +1419,7 @@ mod tests {
             device_id: String::new(),
             device_name: None,
             output_failed: Arc::new(AtomicBool::new(false)),
+            buffer_frames: 0,
             recovering_output: false,
             next_output_check: Instant::now() + OUTPUT_CHECK_INTERVAL,
             next_specific_check: Instant::now() + SPECIFIC_CHECK_INTERVAL,
@@ -1407,23 +1440,40 @@ mod tests {
 
         for rate in [1.0, 1.5] {
             for paused in [false, true] {
-                let (mut worker, samples) = test_worker(app.handle(), rate, paused);
+                let (mut worker, mut samples) = test_worker(app.handle(), rate, paused);
+                if !paused {
+                    assert!(next_audible(&mut samples));
+                }
                 let position = worker.position_secs();
-                let opened_at = worker.opened_at;
+                let session = worker
+                    .session
+                    .as_ref()
+                    .expect("现有会话应保留")
+                    .instance_id();
                 worker.set_rate(rate).expect("相同倍速应直接成功");
                 assert!(worker.stream.is_none(), "不应重新打开系统输出流");
-                assert_eq!(worker.opened_at, opened_at);
+                assert_eq!(
+                    worker
+                        .session
+                        .as_ref()
+                        .expect("现有会话应保留")
+                        .instance_id(),
+                    session
+                );
                 assert_eq!(worker.position_secs(), position);
-                let sink = worker.sink.as_ref().expect("现有播放队列应保留");
-                assert_eq!(sink.is_paused(), paused);
-                sink.play();
-                // 足够多的样本会经过 rodio 的控制轮询，已被丢弃的 Sink 会变成静音。
-                assert!(samples.take(4_000).all(|sample| sample == 0.5));
+                let session = worker.session.as_ref().expect("现有会话应保留");
+                assert_eq!(session.is_paused(), paused);
+                session.resume();
+                // 非暂停时暂停位应解除，源保持可用并继续输出样本。
+                assert!(next_audible(&mut samples));
             }
         }
 
         for paused in [false, true] {
-            let (mut worker, _samples) = test_worker(app.handle(), 1.5, paused);
+            let (mut worker, mut samples) = test_worker(app.handle(), 1.5, paused);
+            if !paused {
+                assert!(next_audible(&mut samples));
+            }
             let url = worker.url.clone();
             let position = worker.position_secs();
             worker.device_name = Some("同名蓝牙耳机".into());
@@ -1457,26 +1507,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn waiting_for_source_data_does_not_invalidate_output() {
+    fn pending_buffer_is_not_treated_as_finished() {
         let app = tauri::Builder::default()
             .any_thread()
             .build(tauri::generate_context!())
             .unwrap();
         let (mut worker, mut samples) = test_worker(app.handle(), 1.0, false);
-        worker.device_id = "test-output".into();
-        worker.check_output();
         let position = worker.position_secs();
-        let opened_at = worker.opened_at;
+        let session = worker.session.as_ref().unwrap().instance_id();
 
-        // 模拟音源等待数据，保留队列超过三秒后恢复消费。
-        std::thread::sleep(Duration::from_millis(3100));
+        // 预缓冲尚未输出时，状态检查不应把会话当成播放结束。
         worker.tick();
-        assert!(!worker.output_failed.load(Ordering::Acquire));
+        assert!(!worker.ended);
         assert!(!worker.recovering_output);
         assert_eq!(worker.position_secs(), position);
-        assert!(samples.by_ref().take(4_000).all(|sample| sample == 0.5));
+        assert!(next_audible(&mut samples));
         worker.tick();
-        assert_eq!(worker.opened_at, opened_at);
+        assert!(!worker.ended);
+        assert_eq!(worker.session.as_ref().unwrap().instance_id(), session);
         assert!(worker.position_secs() > position);
     }
 
@@ -1520,7 +1568,11 @@ mod tests {
             assert_eq!(worker.rate, 1.5);
             assert!(!Arc::ptr_eq(&old_flag, &worker.output_failed));
             assert!((worker.position_secs() - 2.0).abs() < 1.0);
-            assert_eq!(worker.sink.as_ref().unwrap().is_paused(), paused);
+            assert_eq!(
+                worker.session.as_ref().unwrap().is_paused(),
+                paused,
+                "重建后应保持原有暂停状态"
+            );
             let position = worker.position_secs();
             std::thread::sleep(Duration::from_millis(200));
             if paused {
@@ -1531,10 +1583,14 @@ mod tests {
                     "重建后实际输出应继续推进"
                 );
             }
-            let opened_at = worker.opened_at;
+            let session = worker.session.as_ref().unwrap().instance_id();
             old_flag.store(true, Ordering::Release);
             worker.check_output();
-            assert_eq!(worker.opened_at, opened_at, "旧流错误不能触发新流重建");
+            assert_eq!(
+                worker.session.as_ref().unwrap().instance_id(),
+                session,
+                "旧流错误不能触发新流重建"
+            );
 
             // 重建暂时失败后，恢复源并重试仍能继续同一首。
             worker.url = Some("local:///C:/definitely-not-here/recovery.wav".into());

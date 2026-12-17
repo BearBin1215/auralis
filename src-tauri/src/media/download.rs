@@ -1239,9 +1239,14 @@ fn load_store_aligned(app: &AppHandle) -> (DownloadStore, PathBuf, bool) {
     let mut store = load_store(app);
     let config = config_snapshot(app);
     let dir = paths::download_dir(app, &config);
-    let mut changed = align_missing_paths(&mut store, &dir);
-    changed |= restore_from_history(&mut store, &dir);
+    let changed = align_store(&mut store, &dir);
     (store, dir, changed)
+}
+
+fn align_store(store: &mut DownloadStore, dir: &Path) -> bool {
+    let mut changed = align_missing_paths(store, dir);
+    changed |= restore_from_history(store, dir);
+    changed
 }
 
 /// 在下载目录里找与 `old_path` 同名的可用文件，找到时返回新路径和更新过 `path` 的记录。
@@ -1406,7 +1411,14 @@ pub fn downloaded_path(app: &AppHandle, args: &Value) -> Value {
     }
 
     let _guard = store_lock();
-    let (store, _, _) = load_store_aligned(app);
+    // 常见情况是记录与文件都有效：先按原始记录查询，避免每次切歌都做失效迁移与历史回扫。
+    let mut store = load_store(app);
+    if let Some(path) = latest_downloaded_path(&store, song_id) {
+        return Value::String(path);
+    }
+    let config = config_snapshot(app);
+    let dir = paths::download_dir(app, &config);
+    align_store(&mut store, &dir);
     match latest_downloaded_path(&store, song_id) {
         Some(path) => Value::String(path),
         None => Value::Null,

@@ -436,10 +436,7 @@ fn build_state(app: &AppHandle) -> Value {
         .lock()
         .ok()
         .and_then(|slot| slot.clone());
-    let queue_length = desktop::queue::snapshot(app)
-        .get("songs")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+    let queue_length = desktop::queue::length();
 
     // 内核快照记录桌面端（滑块/后台快捷键）与远程页设置过的音量。
     let volume = kernel
