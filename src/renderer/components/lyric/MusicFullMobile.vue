@@ -404,8 +404,7 @@ import {
   playMusic,
   setAudioTime,
   sound,
-  textColors,
-  useLyricProgress
+  textColors
 } from '@/hooks/MusicHook';
 import { useArtist } from '@/hooks/useArtist';
 import { usePlayMode } from '@/hooks/usePlayMode';
@@ -1123,38 +1122,11 @@ watch(isVisible, (newVal) => {
   }
 });
 
-// 添加getLrcStyle函数
-const { getLrcStyle: originalLrcStyle } = useLyricProgress();
-
-// 修改 getLrcStyle 函数
+// AURALIS-PATCH: 普通 LRC 不做按句时长的模拟扫光，当前句整句高亮；逐字歌词仍由 getWordStyle 处理。
 const getLrcStyle = (index: number) => {
-  const colors = textColors.value || getTextColors;
-  const originalStyle = originalLrcStyle(index);
-
-  if (index === nowIndex.value) {
-    // 当前播放的歌词，使用渐变效果
-    // 只有原始样式包含 backgroundImage 时才设置 color: transparent
-    // 否则前奏阶段文字会因 transparent 而不可见
-    if (originalStyle.backgroundImage) {
-      return {
-        ...originalStyle,
-        backgroundImage: originalStyle.backgroundImage
-          .replace(/#ffffff/g, colors.active)
-          .replace(/#ffffff8a/g, `${colors.primary}`),
-        backgroundClip: 'text',
-        WebkitBackgroundClip: 'text',
-        color: 'transparent'
-      };
-    }
-    // 当前行但播放时间未到（前奏/间奏），用高亮色显示
-    return {
-      color: colors.active
-    };
-  }
-
-  // 非当前播放的歌词，使用普通颜色
+  const colors = textColors.value || getTextColors();
   return {
-    color: colors.primary
+    color: index === nowIndex.value ? colors.active : colors.primary
   };
 };
 

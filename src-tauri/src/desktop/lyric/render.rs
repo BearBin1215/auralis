@@ -581,6 +581,7 @@ impl Renderer {
                     1.0
                 };
                 self.surface.normal.SetOpacity(opacity);
+                self.surface.highlight.SetOpacity(opacity);
                 self.surface.shadow.SetOpacity(opacity);
                 self.surface.secondary.SetOpacity(opacity * 0.76);
                 let origin = Vector2 { X: 20.0, Y: y };
@@ -593,51 +594,41 @@ impl Renderer {
                     &self.surface.shadow,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
-                target.DrawTextLayout(
-                    origin,
-                    &layout.text,
-                    &self.surface.normal,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
+                if index != current || !layout.words.is_empty() {
+                    target.DrawTextLayout(
+                        origin,
+                        &layout.text,
+                        &self.surface.normal,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
                 if index == current {
-                    for word in &layout.words {
-                        let progress =
-                            ((now - word.start) / word.duration.max(1.0)).clamp(0.0, 1.0) as f32;
-                        if progress <= 0.0 {
-                            continue;
-                        }
-                        let width = (word.rect.right - word.rect.left) * progress;
-                        let (left, right) = if word.right_to_left {
-                            (word.rect.right - width, word.rect.right)
-                        } else {
-                            (word.rect.left, word.rect.left + width)
-                        };
-                        let clip = D2D_RECT_F {
-                            left: origin.X + left,
-                            top: origin.Y + word.rect.top,
-                            right: origin.X + right,
-                            bottom: origin.Y + word.rect.bottom,
-                        };
-                        target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                    if layout.words.is_empty() {
+                        // 没有逐字时间时不做按句时长的模拟扫光，当前句直接整句高亮。
                         target.DrawTextLayout(
                             origin,
                             &layout.text,
                             &self.surface.highlight,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         );
-                        target.PopAxisAlignedClip();
-                    }
-                    if layout.words.is_empty() {
-                        let line = &self.doc.lines[index];
-                        let progress = ((now - line.start_time) / line.duration.max(1.0))
-                            .clamp(0.0, 1.0) as f32;
-                        if progress > 0.0 {
-                            let metrics = &layout.metrics;
+                    } else {
+                        for word in &layout.words {
+                            let progress = ((now - word.start) / word.duration.max(1.0))
+                                .clamp(0.0, 1.0) as f32;
+                            if progress <= 0.0 {
+                                continue;
+                            }
+                            let width = (word.rect.right - word.rect.left) * progress;
+                            let (left, right) = if word.right_to_left {
+                                (word.rect.right - width, word.rect.right)
+                            } else {
+                                (word.rect.left, word.rect.left + width)
+                            };
                             let clip = D2D_RECT_F {
-                                left: origin.X + metrics.left,
-                                top: origin.Y + metrics.top,
-                                right: origin.X + metrics.left + metrics.width * progress,
-                                bottom: origin.Y + metrics.top + metrics.height,
+                                left: origin.X + left,
+                                top: origin.Y + word.rect.top,
+                                right: origin.X + right,
+                                bottom: origin.Y + word.rect.bottom,
                             };
                             target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
                             target.DrawTextLayout(
@@ -972,6 +963,41 @@ mod tests {
         assert!(hover.update(Some(Control::Lock), moved + TOOLTIP_DELAY));
         assert!(hover.update(None, moved + TOOLTIP_DELAY));
         assert_eq!(hover.deadline(), None);
+    }
+
+    #[test]
+    fn native_surface_highlights_lrc_line_without_word_timings_as_a_whole() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let _apartment = ComApartment;
+            let settings = Settings::default();
+            let input = WindowInput::default();
+            let window = ViewWindow::create(&input, (100, 100, 900, 220), &settings).unwrap();
+            let mut view = Renderer::new(window.hwnd, settings, Playback::default()).unwrap();
+            view.doc = model::parse_api_document(&json!({
+                "lrc":{"lyric":"[00:00.00]整句高亮效果测试"}
+            }));
+            let highlight_pixels = |view: &Renderer| {
+                surface_pixels(&view.surface)
+                    .iter()
+                    .filter(|[b, g, r, a]| *a > 180 && *g > 170 && *r < 60 && *b < 120)
+                    .count()
+            };
+            view.playback
+                .apply(&json!({"paused": true, "positionSecs": 0.0}));
+            view.render(&window, true).unwrap();
+            assert!(view.layouts[&0].words.is_empty());
+            let at_start = highlight_pixels(&view);
+            view.playback
+                .apply(&json!({"paused": true, "positionSecs": 2.0}));
+            view.render(&window, true).unwrap();
+            let at_two_seconds = highlight_pixels(&view);
+            assert!(at_start > 50, "当前句开场即应整句高亮");
+            assert_eq!(
+                at_start, at_two_seconds,
+                "没有逐字时间时不应随时间推进逐段变色"
+            );
+        }
     }
 
     #[test]

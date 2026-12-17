@@ -491,35 +491,6 @@ const currentLrcTiming = computed(() => {
   return { start, end };
 });
 
-// 获取歌词样式
-export const getLrcStyle = (index: number) => {
-  const currentTime = nowTime.value + correctionTime.value;
-  const start = lrcTimeArray.value[index];
-  const end = lrcTimeArray.value[index + 1] ?? start + 1;
-
-  if (currentTime >= start && currentTime < end) {
-    // 当前句，显示进度
-    const progress = ((currentTime - start) / (end - start)) * 100;
-    return {
-      backgroundImage: `linear-gradient(to right, #ffffff ${progress}%, #ffffff8a ${progress}%)`,
-      backgroundClip: 'text',
-      WebkitBackgroundClip: 'text',
-      color: 'transparent',
-      transition: 'background-image 0.1s linear'
-    };
-  }
-  // 其它句
-  return {};
-};
-
-// 播放进度
-export const useLyricProgress = () => {
-  // 如果已经在全局更新进度，立即返回
-  return {
-    getLrcStyle
-  };
-};
-
 // 设置当前播放时间
 export const setAudioTime = (index: number) => {
   const currentSound = sound.value;

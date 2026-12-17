@@ -198,8 +198,7 @@ import {
   nowTime,
   playMusic,
   setAudioTime,
-  textColors,
-  useLyricProgress
+  textColors
 } from '@/hooks/MusicHook';
 import { useArtist } from '@/hooks/useArtist';
 import { usePlayerStore } from '@/store/modules/player';
@@ -440,35 +439,11 @@ watch(
   { immediate: true }
 );
 
-const { getLrcStyle: originalLrcStyle } = useLyricProgress();
-
+// AURALIS-PATCH: 普通 LRC 不做按句时长的模拟扫光，当前句整句高亮；逐字歌词仍由 getWordStyle 处理。
 const getLrcStyle = (index: number) => {
   const colors = textColors.value || getTextColors();
-  const originalStyle = originalLrcStyle(index);
-
-  if (index === nowIndex.value) {
-    // 当前播放的歌词
-    if (originalStyle.backgroundImage) {
-      // 有渐变进度时，使用渐变效果
-      return {
-        ...originalStyle,
-        backgroundImage: originalStyle.backgroundImage
-          .replace(/#ffffff/g, colors.active)
-          .replace(/#ffffff8a/g, `${colors.primary}`),
-        backgroundClip: 'text',
-        WebkitBackgroundClip: 'text',
-        color: 'transparent'
-      };
-    } else {
-      return {
-        color: colors.primary
-      };
-    }
-  }
-
-  // 非当前播放的歌词，使用普通颜色
   return {
-    color: colors.primary
+    color: index === nowIndex.value ? colors.active : colors.primary
   };
 };
 

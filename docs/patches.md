@@ -65,6 +65,7 @@
 - `views/download/DownloadPage.vue`：已下载列表分批渲染（首屏 60 条，滚动或按钮每批 +60），动画延迟 clamp。
 - 删除 `components/common/UpdateModal.vue` 与 `sanitizeHtml.ts`：更新提醒不再弹窗，改为进入关于页时检查并以文字提示新版本，「前往更新」用系统浏览器打开发布页；随之移除弹窗状态、`comp.update` 文案、桥接层的下载/安装接口，以及 Rust 侧 `app-update:download` / `app-update:quit-and-install` 下载链路与共享状态里的下载字段。浏览器预览没有更新源，`utils/update.ts` 一并删除。
 - 全局：不再使用 `v-html`，歌名/歌手简介一律文本插值。
+- `components/lyric/MusicFull.vue`、`MusicFullMobile.vue`、`hooks/MusicHook.ts`：普通歌词当前句改为整句高亮，不再按句时长做模拟扫光；YRC 提供真实逐字时间时保留逐字高亮。
 
 ### 5. Tauri 兼容层
 

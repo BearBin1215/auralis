@@ -45,7 +45,7 @@ pnpm typecheck    # 渲染层与 TypeScript 测试类型检查
 
 `pnpm test:e2e` 自动构建并启动隔离的真实应用，覆盖界面、权限、音源解析、播放、原生歌词与后台生命周期。测试不依赖远程音乐服务，使用本地生成的静音 WAV 与 HTTP 夹具。完整播放测试需要 Windows 音频输出设备；无音频设备时运行 `pnpm test:e2e --suite smoke`。
 
-默认忽略的输出恢复测试可用 `cargo test --bin auralis recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。Rust 测试还通过 Win32 窗口消息验证歌词窗口拖动、缩放和关闭，并检查 Direct2D 输出中的透明度与逐字高亮。
+默认忽略的输出恢复测试可用 `cargo test --bin auralis recovers_invalidated_output_on_real_device -- --ignored` 单独运行，需要真实音频设备。Rust 测试还通过 Win32 窗口消息验证歌词窗口拖动、缩放和关闭，并检查 Direct2D 输出中的透明度、整句与逐字高亮。
 
 同时更新 `CHANGELOG.md` 与 `src-tauri/tauri.conf.json` 的 `version`（`package.json` / `Cargo.toml` 保持一致）。
 
