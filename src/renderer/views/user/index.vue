@@ -2,7 +2,7 @@
   <div class="user-page">
     <template v-if="infoLoading">
       <div
-        class="left-skeleton flex-1 max-w-[600px] rounded-2xl overflow-hidden p-4 bg-light-200 dark:bg-dark-100"
+        class="left-skeleton flex-1 max-w-[600px] rounded-2xl overflow-hidden p-4 bg-light dark:bg-black"
       >
         <div class="flex flex-col gap-6">
           <div class="flex justify-between">
@@ -19,7 +19,7 @@
             </div>
           </div>
           <div class="h-4 w-3/4 skeleton-shimmer rounded-lg" />
-          <div class="mt-4 rounded-xl bg-light p-4 dark:bg-black">
+          <div class="mt-4 rounded-xl bg-light-100 p-4 dark:bg-dark-100">
             <div class="mb-4 h-8 w-full skeleton-shimmer rounded-xl" />
             <div class="space-y-4">
               <div v-for="i in 5" :key="i" class="flex gap-3">
@@ -54,11 +54,11 @@
       </div>
     </template>
     <template v-else>
+      <!-- AURALIS-PATCH: 用户页不再使用 backgroundUrl 作背景图 -->
       <div
         v-if="userDetail && user"
         class="left"
         :class="setAnimationClass('animate__fadeIn')"
-        :style="{ backgroundImage: `url(${getImgUrl(user.backgroundUrl)})` }"
       >
         <div class="page">
           <div class="user-name">
@@ -468,35 +468,34 @@ const currentLoginType = computed(() => userStore.loginType);
   @apply flex h-full;
   .left {
     max-width: 600px;
-    @apply flex-1 rounded-2xl overflow-hidden relative bg-no-repeat h-full;
-    @apply bg-gray-900 dark:bg-gray-800;
+    @apply flex-1 rounded-2xl overflow-hidden relative h-full;
+    @apply bg-light dark:bg-black;
 
     .page {
       @apply p-4 w-full z-10 flex flex-col h-full;
-      @apply bg-black bg-opacity-40;
     }
     .title {
       @apply text-lg font-bold flex items-center justify-between;
       @apply text-gray-900 dark:text-white;
     }
     .user-name {
-      @apply text-xl font-bold mb-4 flex justify-between;
-      @apply text-white text-opacity-70;
+      @apply text-xl font-bold mb-4 flex justify-between items-center;
+      @apply text-gray-900 dark:text-white;
     }
 
     .uesr-signature {
       @apply mt-4;
-      @apply text-white text-opacity-70;
+      @apply text-gray-500 dark:text-gray-400;
     }
 
     .user-info {
       @apply flex items-center;
       &-list {
         @apply flex justify-around w-2/5 text-center;
-        @apply text-white text-opacity-70;
+        @apply text-gray-500 dark:text-gray-400;
 
         .label {
-          @apply text-xl font-bold text-white;
+          @apply text-xl font-bold text-gray-900 dark:text-white;
         }
       }
 
@@ -535,8 +534,8 @@ const currentLoginType = computed(() => userStore.loginType);
 }
 
 .play-list {
-  @apply mt-4 py-4 px-2 rounded-xl flex-1 overflow-hidden;
-  @apply bg-light dark:bg-black;
+  @apply mt-4 py-2 px-2 rounded-xl flex-1 overflow-hidden;
+  @apply bg-light-100 dark:bg-dark-100;
 
   &-title {
     @apply text-lg;
@@ -582,7 +581,9 @@ const currentLoginType = computed(() => userStore.loginType);
 }
 
 .login-type {
-  @apply text-sm text-green-500 dark:text-green-400;
+  @apply inline-flex items-center self-center px-2 rounded-full text-xs font-medium;
+  @apply bg-primary/10 text-green-600 dark:bg-primary/15 dark:text-green-400;
+  @apply border border-primary/20 dark:border-primary/30;
 }
 
 .mobile {
