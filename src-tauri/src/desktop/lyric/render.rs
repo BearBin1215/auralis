@@ -18,13 +18,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow, ULW_ALPHA};
 use windows_numerics::Vector2;
 
-/// 逐字高亮与滚动过渡的帧间隔。
-pub(super) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const TOOLTIP_DELAY: Duration = Duration::from_millis(450);
 const TOOLTIP_TOP: f32 = CONTROL_HEIGHT + 5.0;
 const TOOLTIP_HEIGHT: f32 = 26.0;
-/// 判定滚动收敛的阈值；低于该值直接落到目标行，不再持续请求新帧。
-const SCROLL_EPSILON: f32 = 0.01;
 
 struct Dib {
     dc: HDC,
@@ -380,77 +376,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// 计算下一次需要重绘的时刻。连续高亮或滚动收敛期间按帧返回；
-    /// 长前奏、间奏或行末静默期间只等到下一行、下一词开始，避免无变化重绘。
-    pub(super) fn next_animation_deadline(&self) -> Option<Instant> {
-        if !self.playback.playing || self.doc.lines.is_empty() {
-            return None;
-        }
-        let count = self.doc.lines.len();
-        let now_ms = (self.playback.current_time() + self.correction) * 1000.0;
-        let current = self
-            .doc
-            .lines
-            .partition_point(|line| line.start_time <= now_ms)
-            .saturating_sub(1)
-            .min(count - 1);
-        if self.settings.display_mode == DisplayMode::Scroll
-            && (current as f32 - self.smooth_index).abs() > SCROLL_EPSILON
-        {
-            return Some(Instant::now() + FRAME_INTERVAL);
-        }
-        let line = &self.doc.lines[current];
-        // 与绘制阶段保持一致：优先采用布局后实际匹配到的词区域，缺失时退回整行时间。
-        let words = self
-            .layouts
-            .get(&current)
-            .map(|layout| layout.words.as_slice())
-            .unwrap_or(&[]);
-        let animating = if words.is_empty() {
-            now_ms >= line.start_time && now_ms < line.start_time + line.duration.max(1.0)
-        } else {
-            words
-                .iter()
-                .any(|word| now_ms >= word.start && now_ms < word.start + word.duration.max(1.0))
-        };
-        if animating {
-            return Some(Instant::now() + FRAME_INTERVAL);
-        }
-        let next_line = if current == 0 && now_ms < line.start_time {
-            Some(line.start_time)
-        } else {
-            self.doc.lines.get(current + 1).map(|line| line.start_time)
-        };
-        let next_word = words
-            .iter()
-            .filter_map(|word| (word.start > now_ms).then_some(word.start))
-            .min_by(f64::total_cmp);
-        let next_ms = [next_line, next_word]
-            .into_iter()
-            .flatten()
-            .min_by(f64::total_cmp)?;
-        let rate = self.playback.rate.max(0.05);
-        let wait_secs = ((next_ms - now_ms).max(0.0) / 1000.0 / rate).min(3600.0);
-        Some(Instant::now() + Duration::from_secs_f64(wait_secs))
-    }
-
-    unsafe fn draw_highlight(
-        &self,
-        target: &ID2D1DCRenderTarget,
-        origin: Vector2,
-        layout: &IDWriteTextLayout,
-        clip: D2D_RECT_F,
-    ) {
-        target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-        target.DrawTextLayout(
-            origin,
-            layout,
-            &self.surface.highlight,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
-        target.PopAxisAlignedClip();
-    }
-
     unsafe fn layout(&self, line: &Line, width: f32) -> WinResult<Layout> {
         let text: Vec<u16> = line.text.encode_utf16().collect();
         let font_size = self.settings.font_size;
@@ -599,15 +524,11 @@ impl Renderer {
                 .partition_point(|line| line.start_time <= now)
                 .saturating_sub(1)
                 .min(count - 1);
-            if self.settings.display_mode == DisplayMode::Scroll {
-                let delta = current as f32 - self.smooth_index;
-                if delta.abs() > 2.0 || !self.playback.playing || delta.abs() <= SCROLL_EPSILON {
-                    self.smooth_index = current as f32;
-                } else {
-                    self.smooth_index += delta * 0.24;
-                }
-            } else {
+            let delta = current as f32 - self.smooth_index;
+            if delta.abs() > 2.0 || !self.playback.playing {
                 self.smooth_index = current as f32;
+            } else {
+                self.smooth_index += delta * 0.24;
             }
             let visible = match self.settings.display_mode {
                 DisplayMode::Single => current..current + 1,
@@ -679,6 +600,33 @@ impl Renderer {
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
                 if index == current {
+                    for word in &layout.words {
+                        let progress =
+                            ((now - word.start) / word.duration.max(1.0)).clamp(0.0, 1.0) as f32;
+                        if progress <= 0.0 {
+                            continue;
+                        }
+                        let width = (word.rect.right - word.rect.left) * progress;
+                        let (left, right) = if word.right_to_left {
+                            (word.rect.right - width, word.rect.right)
+                        } else {
+                            (word.rect.left, word.rect.left + width)
+                        };
+                        let clip = D2D_RECT_F {
+                            left: origin.X + left,
+                            top: origin.Y + word.rect.top,
+                            right: origin.X + right,
+                            bottom: origin.Y + word.rect.bottom,
+                        };
+                        target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                        target.DrawTextLayout(
+                            origin,
+                            &layout.text,
+                            &self.surface.highlight,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                        target.PopAxisAlignedClip();
+                    }
                     if layout.words.is_empty() {
                         let line = &self.doc.lines[index];
                         let progress = ((now - line.start_time) / line.duration.max(1.0))
@@ -691,64 +639,14 @@ impl Renderer {
                                 right: origin.X + metrics.left + metrics.width * progress,
                                 bottom: origin.Y + metrics.top + metrics.height,
                             };
-                            self.draw_highlight(target, origin, &layout.text, clip);
-                        }
-                    } else {
-                        // 已唱完的词合并为同一行内的连续裁剪区，当前词单独裁剪，
-                        // 避免词数越多整行重画次数越多。
-                        let mut done_run: Option<D2D_RECT_F> = None;
-                        for word in &layout.words {
-                            let progress = ((now - word.start) / word.duration.max(1.0))
-                                .clamp(0.0, 1.0) as f32;
-                            let rect = D2D_RECT_F {
-                                left: origin.X + word.rect.left,
-                                top: origin.Y + word.rect.top,
-                                right: origin.X + word.rect.right,
-                                bottom: origin.Y + word.rect.bottom,
-                            };
-                            if progress >= 1.0 {
-                                done_run = Some(match done_run {
-                                    Some(run)
-                                        if (run.top - rect.top).abs() < 0.5
-                                            && (run.bottom - rect.bottom).abs() < 0.5 =>
-                                    {
-                                        D2D_RECT_F {
-                                            left: run.left.min(rect.left),
-                                            top: run.top.min(rect.top),
-                                            right: run.right.max(rect.right),
-                                            bottom: run.bottom.max(rect.bottom),
-                                        }
-                                    }
-                                    Some(run) => {
-                                        self.draw_highlight(target, origin, &layout.text, run);
-                                        rect
-                                    }
-                                    None => rect,
-                                });
-                                continue;
-                            }
-                            if let Some(run) = done_run.take() {
-                                self.draw_highlight(target, origin, &layout.text, run);
-                            }
-                            if progress <= 0.0 {
-                                continue;
-                            }
-                            let width = (word.rect.right - word.rect.left) * progress;
-                            let (left, right) = if word.right_to_left {
-                                (word.rect.right - width, word.rect.right)
-                            } else {
-                                (word.rect.left, word.rect.left + width)
-                            };
-                            let clip = D2D_RECT_F {
-                                left: origin.X + left,
-                                top: origin.Y + word.rect.top,
-                                right: origin.X + right,
-                                bottom: origin.Y + word.rect.bottom,
-                            };
-                            self.draw_highlight(target, origin, &layout.text, clip);
-                        }
-                        if let Some(run) = done_run {
-                            self.draw_highlight(target, origin, &layout.text, run);
+                            target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                            target.DrawTextLayout(
+                                origin,
+                                &layout.text,
+                                &self.surface.highlight,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                            target.PopAxisAlignedClip();
                         }
                     }
                 }
@@ -1074,42 +972,6 @@ mod tests {
         assert!(hover.update(Some(Control::Lock), moved + TOOLTIP_DELAY));
         assert!(hover.update(None, moved + TOOLTIP_DELAY));
         assert_eq!(hover.deadline(), None);
-    }
-
-    #[test]
-    fn animation_deadline_skips_static_intro_and_runs_during_word_highlight() {
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-            let _apartment = ComApartment;
-            let settings = Settings::default();
-            let input = WindowInput::default();
-            let window = ViewWindow::create(&input, (100, 100, 900, 220), &settings).unwrap();
-            let mut view = Renderer::new(window.hwnd, settings, Playback::default()).unwrap();
-            view.doc = model::parse_api_document(&json!({
-                "yrc":{"lyric":"[5000,4000](5000,2000,0)歌词 (7000,2000,0)测试"}
-            }));
-            view.playback
-                .apply(&json!({"playing": true, "positionSecs": 0.0}));
-            view.render(&window, true).unwrap();
-            let deadline = view.next_animation_deadline().unwrap();
-            assert!(
-                deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(4),
-                "长前奏期间不应持续请求重绘"
-            );
-            view.playback
-                .apply(&json!({"playing": true, "positionSecs": 6.0}));
-            let deadline = view.next_animation_deadline().unwrap();
-            assert!(
-                deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(30),
-                "逐字高亮期间应按帧重绘"
-            );
-            view.playback
-                .apply(&json!({"playing": true, "positionSecs": 9.5}));
-            assert!(view.next_animation_deadline().is_none());
-            view.playback
-                .apply(&json!({"paused": true, "positionSecs": 6.0}));
-            assert_eq!(view.next_animation_deadline(), None);
-        }
     }
 
     #[test]

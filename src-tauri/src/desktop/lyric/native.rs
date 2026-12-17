@@ -1,7 +1,7 @@
 //! 原生歌词线程、播放时钟与歌词加载调度。
 
 use super::model::{self, Document, Playback, Settings};
-use super::render::{Renderer, FRAME_INTERVAL};
+use super::render::Renderer;
 use super::window::{
     capture_bounds, choose_color, initial_bounds, update_pointer, Control, ViewWindow, WindowInput,
 };
@@ -18,6 +18,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const UNLOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(super) fn is_open(app: &AppHandle) -> bool {
@@ -296,6 +297,7 @@ unsafe fn run(
     super::notify_window_state(app);
 
     let mut msg = MSG::default();
+    let mut next_frame = Instant::now() + FRAME_INTERVAL;
     loop {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
@@ -340,11 +342,10 @@ unsafe fn run(
         if input.save_bounds.take() {
             state.save_bounds(app, hwnd);
         }
-        let animation_at = view.renderer.next_animation_deadline();
-        let animation_due = animation_at.is_some_and(|deadline| deadline <= now);
-        let rendered = view.renderer.dirty || input.dirty.get() || animation_due;
-        if rendered {
+        let animate = view.renderer.playback.playing && !view.renderer.doc.lines.is_empty();
+        if view.renderer.dirty || input.dirty.get() || (animate && now >= next_frame) {
             view.renderer.render(&window, !view.song.is_null())?;
+            next_frame = now + FRAME_INTERVAL;
         }
         #[cfg(debug_assertions)]
         status_writer.write(&view.song, &view.renderer);
@@ -355,14 +356,8 @@ unsafe fn run(
         if let Some(next) = status_writer.deadline() {
             deadline = Some(deadline.map_or(next, |previous| next.min(previous)));
         }
-        // 未重绘时上一次计算仍然有效；仅重绘后重新计算下一帧或下一时间点。
-        let animation_at = if rendered {
-            view.renderer.next_animation_deadline()
-        } else {
-            animation_at
-        };
         for next in [
-            animation_at,
+            animate.then_some(next_frame),
             view.renderer.control_hover.deadline(),
             input.locked.get().then_some(now + UNLOCK_POLL_INTERVAL),
             input.drag.get().is_some().then_some(now + FRAME_INTERVAL),
