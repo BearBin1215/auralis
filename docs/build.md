@@ -59,7 +59,7 @@ pnpm typecheck    # 渲染层与 TypeScript 测试类型检查
 
 ## CI
 
-`.github/workflows/build.yml`，推 `v*` tag 触发，自动执行类型检查、Clippy、Rust 单元测试、前端单元测试、E2E 冒烟测试与安装注册回归，打包并把安装包/便携包/校验和挂到 Release。E2E 失败时上传 `test-results/` 中的日志、截图和状态快照。
+`.github/workflows/build.yml`，推 `v*` tag 触发，自动执行类型检查、Clippy、Rust 单元测试、前端单元测试、E2E 冒烟测试与安装注册回归，打包并把安装包/便携包/校验和挂到 Release。Release 正文由工作流从 `CHANGELOG.md` 提取对应版本小节生成，缺少该版本小节时回退为更新日志链接。E2E 失败时上传 `test-results/` 中的日志、截图和状态快照。
 
 ## 安装包行为
 
